@@ -4,12 +4,14 @@ mod config;
 mod desktop;
 mod icon;
 mod ipc;
+mod monitor;
 mod player;
 mod tray;
 
 use std::cell::RefCell;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
@@ -22,14 +24,17 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, PostQuitMessage,
     RegisterClassExW, RegisterWindowMessageW, SetTimer, TranslateMessage, MSG, WM_APP, WM_COMMAND,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSEXW, WS_OVERLAPPED,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP,
+    WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_OVERLAPPED,
 };
 
 use config::AppConfig;
 use desktop::host::{probe_desktop_anchor, DesktopTopology, WallpaperHostWindow};
 use desktop::{enumerate_monitors, MonitorDescriptor};
 use ipc::{DaemonTelemetry, IpcCommand, MonitorStatusSnapshot};
+use monitor::occlusion::compute_per_monitor_occlusion;
+use monitor::power::PowerWatcher;
+use monitor::{evaluate_eco_state, WinEventWatcher, WM_OCCLUSION_DIRTY};
 use player::gpu::GpuContext;
 use player::worker::MonitorPlayer;
 use player::{current_working_set_mb, set_eco_qos, PlaybackState};
@@ -41,11 +46,14 @@ use tray::{
 const CTRL_CLASS: PCWSTR = w!("TinyFlowControllerWindow");
 const WM_IPC_WAKE: u32 = WM_APP + 20;
 const TIMER_TELEMETRY: usize = 1;
+const TIMER_OCCLUSION_DEBOUNCE: usize = 2;
+const TIMER_HIBERNATE_CHECK: usize = 3;
 
 struct MonitorSlot {
     desc: MonitorDescriptor,
-    _host: WallpaperHostWindow,
+    host: WallpaperHostWindow,
     player: MonitorPlayer,
+    occluded_since: Option<Instant>,
 }
 
 struct DaemonState {
@@ -55,9 +63,13 @@ struct DaemonState {
     topology: DesktopTopology,
     slots: Vec<MonitorSlot>,
     tray: TrayIcon,
+    power_watcher: PowerWatcher,
+    _event_watcher: WinEventWatcher,
     ipc_rx: Receiver<IpcCommand>,
     telemetry: Arc<RwLock<DaemonTelemetry>>,
     taskbar_created_msg: u32,
+    debounce_armed: bool,
+    hibernate_timer_armed: bool,
 }
 
 thread_local! {
@@ -67,7 +79,6 @@ thread_local! {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
-    // CLI helper mode: pass a video path directly via `tinyflow.exe --video <path>`
     if let Some(pos) = args.iter().position(|a| a == "--video") {
         if let Some(path) = args.get(pos + 1) {
             let mut cfg = AppConfig::load();
@@ -91,7 +102,6 @@ fn main() {
 
 fn run_daemon() {
     unsafe {
-        // Single-instance guard: if already running, tell daemon to open settings & exit cleanly.
         let mutex = CreateMutexW(None, true, w!("Local\\TinyFlow_Daemon_Mutex_v1"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let _ = ipc::send_command("OPEN_SETTINGS");
@@ -150,10 +160,17 @@ fn run_daemon() {
 
         let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
         let tray = TrayIcon::new(ctrl_hwnd);
+        let power_watcher = PowerWatcher::register(ctrl_hwnd);
+        let event_watcher = WinEventWatcher::install(ctrl_hwnd);
 
         let (ipc_tx, ipc_rx) = mpsc::channel();
         let telemetry = Arc::new(RwLock::new(DaemonTelemetry::default()));
-        ipc::spawn_ipc_server(ipc_tx, Arc::clone(&telemetry), ctrl_hwnd.0 as isize, WM_IPC_WAKE);
+        ipc::spawn_ipc_server(
+            ipc_tx,
+            Arc::clone(&telemetry),
+            ctrl_hwnd.0 as isize,
+            WM_IPC_WAKE,
+        );
 
         let (topology, slots) = build_monitor_slots(&gpu, &config);
 
@@ -164,17 +181,21 @@ fn run_daemon() {
             topology,
             slots,
             tray,
+            power_watcher,
+            _event_watcher: event_watcher,
             ipc_rx,
             telemetry,
             taskbar_created_msg,
+            debounce_armed: false,
+            hibernate_timer_armed: false,
         };
+        state.evaluate_all_monitors();
         state.refresh_telemetry();
 
         DAEMON.with(|cell| {
             *cell.borrow_mut() = Some(state);
         });
 
-        // Light 2s telemetry heartbeat (idle when Paused/Hibernated; negligible cost).
         let _ = SetTimer(ctrl_hwnd, TIMER_TELEMETRY, 2000, None);
 
         let mut msg = MSG::default();
@@ -184,6 +205,8 @@ fn run_daemon() {
         }
 
         let _ = KillTimer(ctrl_hwnd, TIMER_TELEMETRY);
+        let _ = KillTimer(ctrl_hwnd, TIMER_OCCLUSION_DEBOUNCE);
+        let _ = KillTimer(ctrl_hwnd, TIMER_HIBERNATE_CHECK);
         DAEMON.with(|cell| {
             *cell.borrow_mut() = None;
         });
@@ -225,8 +248,9 @@ fn build_monitor_slots(
             );
             slots.push(MonitorSlot {
                 desc,
-                _host: host,
+                host,
                 player,
+                occluded_since: None,
             });
         }
     }
@@ -235,6 +259,79 @@ fn build_monitor_slots(
 }
 
 impl DaemonState {
+    fn schedule_occlusion_eval(&mut self) {
+        if !self.debounce_armed {
+            self.debounce_armed = true;
+            unsafe {
+                let _ = SetTimer(self.ctrl_hwnd, TIMER_OCCLUSION_DEBOUNCE, 150, None);
+            }
+        }
+    }
+
+    fn evaluate_all_monitors(&mut self) {
+        let now = Instant::now();
+        let descs: Vec<MonitorDescriptor> = self.slots.iter().map(|s| s.desc.clone()).collect();
+        let mut ignore: Vec<HWND> = self.slots.iter().map(|s| s.host.hwnd).collect();
+        ignore.push(self.ctrl_hwnd);
+
+        let occlusions =
+            compute_per_monitor_occlusion(&descs, self.config.occlusion_mode, &ignore);
+
+        let mut any_waiting_hibernate = false;
+        let power = self.power_watcher.state;
+
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            let occ = occlusions
+                .get(i)
+                .copied()
+                .unwrap_or(monitor::occlusion::OcclusionResult {
+                    occluded: false,
+                    any_fullscreen: false,
+                });
+
+            if occ.occluded {
+                if slot.occluded_since.is_none() {
+                    slot.occluded_since = Some(now);
+                }
+            } else {
+                slot.occluded_since = None;
+            }
+
+            let has_video = !self.config.video_for_monitor(&slot.desc.device_name).is_empty();
+            let (desired, fps_cap) = evaluate_eco_state(
+                &self.config,
+                has_video,
+                power,
+                occ,
+                slot.occluded_since,
+                now,
+            );
+
+            if desired == PlaybackState::Paused
+                && occ.occluded
+                && self.config.hibernate_delay_secs > 0
+                && !self.config.manual_paused
+            {
+                any_waiting_hibernate = true;
+            }
+
+            slot.player.set_state(desired, fps_cap);
+        }
+
+        // Only keep the 1s hibernate countdown timer alive when at least one monitor is waiting.
+        if any_waiting_hibernate && !self.hibernate_timer_armed {
+            self.hibernate_timer_armed = true;
+            unsafe {
+                let _ = SetTimer(self.ctrl_hwnd, TIMER_HIBERNATE_CHECK, 1000, None);
+            }
+        } else if !any_waiting_hibernate && self.hibernate_timer_armed {
+            self.hibernate_timer_armed = false;
+            unsafe {
+                let _ = KillTimer(self.ctrl_hwnd, TIMER_HIBERNATE_CHECK);
+            }
+        }
+    }
+
     fn apply_config(&mut self, new_cfg: AppConfig) {
         let gpu_pref_changed = self.config.prefer_igpu != new_cfg.prefer_igpu;
         let eco_changed = self.config.eco_qos != new_cfg.eco_qos;
@@ -251,22 +348,22 @@ impl DaemonState {
                 let (topology, slots) = build_monitor_slots(&self.gpu, &self.config);
                 self.topology = topology;
                 self.slots = slots;
+                self.evaluate_all_monitors();
                 self.refresh_telemetry();
                 return;
             }
         }
-
-        let state = if self.config.manual_paused {
-            PlaybackState::Paused
-        } else {
-            PlaybackState::Active
-        };
 
         for slot in &self.slots {
             let video = self
                 .config
                 .video_for_monitor(&slot.desc.device_name)
                 .to_string();
+            let state = if self.config.manual_paused {
+                PlaybackState::Paused
+            } else {
+                PlaybackState::Active
+            };
             slot.player.update(
                 video,
                 self.config.scale_mode,
@@ -276,6 +373,7 @@ impl DaemonState {
                 slot.desc.height() as u32,
             );
         }
+        self.evaluate_all_monitors();
         self.refresh_telemetry();
     }
 
@@ -284,6 +382,7 @@ impl DaemonState {
         let (topology, slots) = build_monitor_slots(&self.gpu, &self.config);
         self.topology = topology;
         self.slots = slots;
+        self.evaluate_all_monitors();
         self.refresh_telemetry();
     }
 
@@ -314,7 +413,6 @@ impl DaemonState {
                     self.apply_config(cfg);
                 }
                 IpcCommand::OpenSettings => {
-                    // Temporary in M1 until M3 visual settings window lands: open quick video picker.
                     self.handle_pick_video();
                 }
                 IpcCommand::TogglePause => self.toggle_pause(),
@@ -369,6 +467,8 @@ impl DaemonState {
             t.topology = self.topology.label().to_string();
             t.adapter_name = self.gpu.adapter_name.clone();
             t.is_low_power_gpu = self.gpu.is_low_power_gpu;
+            t.on_battery = self.power_watcher.state.on_battery;
+            t.battery_saver = self.power_watcher.state.battery_saver;
             t.eco_qos_active = self.config.eco_qos;
             t.manual_paused = self.config.manual_paused;
             t.working_set_mb = mem_mb;
@@ -421,13 +521,37 @@ unsafe extern "system" fn ctrl_wnd_proc(
                 state.drain_ipc();
                 true
             }
+            WM_OCCLUSION_DIRTY => {
+                state.schedule_occlusion_eval();
+                true
+            }
+            WM_POWERBROADCAST | WM_WTSSESSION_CHANGE => {
+                if state.power_watcher.handle_message(msg, wparam, lparam) {
+                    state.evaluate_all_monitors();
+                    state.refresh_telemetry();
+                }
+                true
+            }
             WM_DISPLAYCHANGE => {
                 state.rebuild_hosts();
                 true
             }
             WM_TIMER => {
-                if wparam.0 == TIMER_TELEMETRY {
-                    state.refresh_telemetry();
+                match wparam.0 {
+                    TIMER_OCCLUSION_DEBOUNCE => {
+                        let _ = KillTimer(hwnd, TIMER_OCCLUSION_DEBOUNCE);
+                        state.debounce_armed = false;
+                        state.evaluate_all_monitors();
+                        state.refresh_telemetry();
+                    }
+                    TIMER_HIBERNATE_CHECK => {
+                        state.evaluate_all_monitors();
+                        state.refresh_telemetry();
+                    }
+                    TIMER_TELEMETRY => {
+                        state.refresh_telemetry();
+                    }
+                    _ => {}
                 }
                 true
             }
