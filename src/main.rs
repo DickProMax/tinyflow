@@ -7,6 +7,7 @@ mod ipc;
 mod monitor;
 mod player;
 mod tray;
+mod ui;
 
 use std::cell::RefCell;
 use std::sync::mpsc::{self, Receiver};
@@ -92,12 +93,140 @@ fn main() {
     }
 
     if args.iter().any(|a| a == "--settings") {
-        // M3 will launch the isolated Win11 Mica visual settings window here.
-        let _ = ipc::send_command("OPEN_SETTINGS");
+        ui::run_settings_window();
+        return;
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--self-test") {
+        let video = args.get(pos + 1).map(|s| s.as_str()).unwrap_or("");
+        run_self_test(video);
         return;
     }
 
     run_daemon();
+}
+
+/// Spawns `tinyflow.exe --settings` as an isolated short-lived process so closing the
+/// Settings window reclaims 100% of UI memory via OS process exit.
+fn launch_settings_process() {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).arg("--settings").spawn();
+    }
+}
+
+/// Non-invasive hardware pipeline verification (prints GPU, D3D11VA decode, MPO/VPBlt path & RAM).
+fn run_self_test(video_path: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if MFStartup(MF_VERSION, MFSTARTUP_LITE).is_err() {
+            eprintln!("MFStartup failed");
+            CoUninitialize();
+            return;
+        }
+    }
+
+    let eco_ok = set_eco_qos(true);
+    let anchor = probe_desktop_anchor();
+    let monitors = enumerate_monitors();
+    println!("=== TinyFlow Self-Test ===");
+    println!("EcoQoS applied : {eco_ok}");
+    println!("Desktop topo   : {}", anchor.topology.label());
+    println!("Monitors found : {}", monitors.len());
+    for m in &monitors {
+        println!(
+            "  [{}] {} {}x{} primary={} dpi={}",
+            m.index,
+            m.device_name,
+            m.width(),
+            m.height(),
+            m.is_primary,
+            m.dpi
+        );
+    }
+
+    let gpu = match GpuContext::new(true) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("GpuContext::new failed: {e}");
+            unsafe {
+                let _ = MFShutdown();
+                CoUninitialize();
+            }
+            return;
+        }
+    };
+    println!(
+        "GPU Adapter    : {} (low_power={})",
+        gpu.adapter_name, gpu.is_low_power_gpu
+    );
+    println!("Idle RAM       : {:.1} MB", current_working_set_mb());
+
+    if !video_path.is_empty() {
+        match player::decoder::VideoDecoder::open(video_path, &gpu) {
+            Ok(mut dec) => {
+                println!(
+                    "Video opened   : {}x{} @ {:.2} fps",
+                    dec.width, dec.height, dec.native_fps
+                );
+                unsafe {
+                    let hinst = GetModuleHandleW(None).unwrap_or_default();
+                    let hwnd = CreateWindowExW(
+                        WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW,
+                        w!("STATIC"),
+                        w!("TinyFlow SelfTest"),
+                        WS_POPUP,
+                        -2000,
+                        -2000,
+                        320,
+                        180,
+                        None,
+                        None,
+                        hinst,
+                        None,
+                    );
+                    if let Ok(hwnd) = hwnd {
+                        if let Ok(mut pres) = player::presenter::DirectCompPresenter::new(
+                            &gpu,
+                            hwnd,
+                            320,
+                            180,
+                            config::ScaleMode::Cover,
+                        ) {
+                            let mut hw_frames = 0u32;
+                            let mut sw_frames = 0u32;
+                            for _ in 0..15 {
+                                if let Ok(Some(frame)) = dec.read_next_frame(&gpu) {
+                                    if frame.is_hw_decode {
+                                        hw_frames += 1;
+                                    } else {
+                                        sw_frames += 1;
+                                    }
+                                    let _ = pres.present(&gpu, &frame);
+                                }
+                            }
+                            println!("Decoded frames : hw={hw_frames}, sw={sw_frames}");
+                            println!("Render path    : {}", pres.active_path().label());
+                            println!("Active RAM     : {:.1} MB", current_working_set_mb());
+                            drop(dec);
+                            pres.release_surfaces(&gpu);
+                            gpu.trim_vram();
+                            println!("Post-Trim RAM  : {:.1} MB", current_working_set_mb());
+                        }
+                        let _ = DestroyWindow(hwnd);
+                    }
+                }
+            }
+            Err(e) => eprintln!("VideoDecoder::open failed: {e}"),
+        }
+    }
+
+    unsafe {
+        let _ = MFShutdown();
+        CoUninitialize();
+    }
 }
 
 fn run_daemon() {
@@ -413,7 +542,7 @@ impl DaemonState {
                     self.apply_config(cfg);
                 }
                 IpcCommand::OpenSettings => {
-                    self.handle_pick_video();
+                    launch_settings_process();
                 }
                 IpcCommand::TogglePause => self.toggle_pause(),
                 IpcCommand::ReattachDesktop => self.rebuild_hosts(),
@@ -501,14 +630,15 @@ unsafe extern "system" fn ctrl_wnd_proc(
                 if ev == WM_RBUTTONUP {
                     state.tray.show_context_menu(state.config.manual_paused);
                 } else if ev == WM_LBUTTONDBLCLK || ev == WM_LBUTTONUP {
-                    state.handle_pick_video();
+                    launch_settings_process();
                 }
                 true
             }
             WM_COMMAND => {
                 let id = wparam.0 & 0xFFFF;
                 match id {
-                    CMD_OPEN_SETTINGS | CMD_PICK_VIDEO => state.handle_pick_video(),
+                    CMD_OPEN_SETTINGS => launch_settings_process(),
+                    CMD_PICK_VIDEO => state.handle_pick_video(),
                     CMD_TOGGLE_PAUSE => state.toggle_pause(),
                     CMD_REATTACH => state.rebuild_hosts(),
                     CMD_TRIM_VRAM => state.gpu.trim_vram(),

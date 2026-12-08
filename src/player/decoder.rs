@@ -22,9 +22,9 @@ pub struct DecodedFrame {
     pub subresource_index: u32,
     pub display_width: u32,
     pub display_height: u32,
-    pub timestamp_hns: i64,
+    pub _timestamp_hns: i64,
     pub is_hw_decode: bool,
-    pub format_changed: bool,
+    pub _format_changed: bool,
 }
 
 /// Zero-dependency Media Foundation video-only hardware decoder.
@@ -142,9 +142,9 @@ impl VideoDecoder {
                         subresource_index,
                         display_width: self.width,
                         display_height: self.height,
-                        timestamp_hns: timestamp,
+                        _timestamp_hns: timestamp,
                         is_hw_decode: true,
-                        format_changed,
+                        _format_changed: format_changed,
                     }));
                 }
             }
@@ -158,9 +158,9 @@ impl VideoDecoder {
                     subresource_index: 0,
                     display_width: self.width,
                     display_height: self.height,
-                    timestamp_hns: timestamp,
+                    _timestamp_hns: timestamp,
                     is_hw_decode: false,
-                    format_changed,
+                    _format_changed: format_changed,
                 }));
             }
         }

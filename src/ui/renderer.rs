@@ -1,0 +1,473 @@
+use std::collections::HashMap;
+
+use windows::core::{w, Interface, Result};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+    D2D_SIZE_U,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
+    ID2D1SolidColorBrush, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
+    D2D1_BITMAP_PROPERTIES1, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_ROUNDED_RECT, D2D1_UNIT_MODE_DIPS,
+};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP,
+    D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+};
+use windows::Win32::Graphics::DirectComposition::{
+    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory2, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory2, IDXGIFactory6,
+    IDXGISurface, IDXGISwapChain1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS,
+    DXGI_GPU_PREFERENCE_MINIMUM_POWER, DXGI_PRESENT, DXGI_SCALING_STRETCH,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+};
+
+/// On-demand Direct2D + DirectWrite + DirectComposition renderer with per-pixel alpha
+/// so Windows 11 Mica shines cleanly through the window background.
+pub struct D2DRenderer {
+    _d3d: ID3D11Device,
+    _d2d_factory: ID2D1Factory1,
+    _d2d_device: ID2D1Device,
+    pub dc: ID2D1DeviceContext,
+    dcomp: IDCompositionDevice,
+    _target: IDCompositionTarget,
+    visual: IDCompositionVisual,
+    swapchain: IDXGISwapChain1,
+    target_bmp: Option<ID2D1Bitmap1>,
+    brush: ID2D1SolidColorBrush,
+    _dwrite: IDWriteFactory,
+    pub font_title: IDWriteTextFormat,
+    pub font_heading: IDWriteTextFormat,
+    pub font_body: IDWriteTextFormat,
+    pub font_body_semi: IDWriteTextFormat,
+    pub font_small: IDWriteTextFormat,
+    pub font_caption: IDWriteTextFormat,
+    bitmaps: HashMap<String, ID2D1Bitmap1>,
+    pub width_px: u32,
+    pub height_px: u32,
+    pub dpi: f32,
+}
+
+impl D2DRenderer {
+    pub fn new(hwnd: HWND, width_px: u32, height_px: u32, dpi: f32) -> Result<Self> {
+        unsafe {
+            // Prefer lowest-power iGPU so opening Settings never wakes a hybrid laptop's dGPU.
+            let factory6: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let mut low_power_adapter: Option<IDXGIAdapter> = None;
+            for i in 0..8u32 {
+                let Ok(a1) =
+                    factory6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(i, DXGI_GPU_PREFERENCE_MINIMUM_POWER)
+                else {
+                    break;
+                };
+                if let Ok(desc) = a1.GetDesc1() {
+                    if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0 {
+                        low_power_adapter = a1.cast::<IDXGIAdapter>().ok();
+                        break;
+                    }
+                }
+            }
+
+            let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+            let mut d3d = None;
+            let hr = if low_power_adapter.is_some() {
+                D3D11CreateDevice(
+                    low_power_adapter.as_ref(),
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    None,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut d3d),
+                    None,
+                    None,
+                )
+            } else {
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_HARDWARE,
+                    None,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut d3d),
+                    None,
+                    None,
+                )
+            };
+            if hr.is_err() {
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_WARP,
+                    None,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut d3d),
+                    None,
+                    None,
+                )?;
+            }
+            let d3d = d3d.unwrap();
+            let dxgi_device: IDXGIDevice = d3d.cast()?;
+
+            let d2d_factory: ID2D1Factory1 =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let d2d_device = d2d_factory.CreateDevice(&dxgi_device)?;
+            let dc = d2d_device.CreateDeviceContext(Default::default())?;
+            dc.SetUnitMode(D2D1_UNIT_MODE_DIPS);
+            dc.SetDpi(dpi, dpi);
+
+            let factory2: IDXGIFactory2 = factory6.cast()?;
+            let w = width_px.max(64);
+            let h = height_px.max(64);
+            let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: w,
+                Height: h,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Stereo: false.into(),
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                Flags: 0,
+            };
+            let swapchain = factory2.CreateSwapChainForComposition(&d3d, &sc_desc, None)?;
+
+            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)?;
+            let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
+            let visual = dcomp.CreateVisual()?;
+            visual.SetContent(&swapchain)?;
+            target.SetRoot(&visual)?;
+            dcomp.Commit()?;
+
+            let brush = dc.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 1.0,
+                },
+                None,
+            )?;
+
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let font_title = make_font(&dwrite, 20.0, DWRITE_FONT_WEIGHT_BOLD, false)?;
+            let font_heading = make_font(&dwrite, 14.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?;
+            let font_body = make_font(&dwrite, 13.0, DWRITE_FONT_WEIGHT_NORMAL, false)?;
+            let font_body_semi = make_font(&dwrite, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?;
+            let font_small = make_font(&dwrite, 11.5, DWRITE_FONT_WEIGHT_NORMAL, false)?;
+            let font_caption = make_font(&dwrite, 11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?;
+
+            let mut renderer = Self {
+                _d3d: d3d,
+                _d2d_factory: d2d_factory,
+                _d2d_device: d2d_device,
+                dc,
+                dcomp,
+                _target: target,
+                visual,
+                swapchain,
+                target_bmp: None,
+                brush,
+                _dwrite: dwrite,
+                font_title,
+                font_heading,
+                font_body,
+                font_body_semi,
+                font_small,
+                font_caption,
+                bitmaps: HashMap::new(),
+                width_px: w,
+                height_px: h,
+                dpi,
+            };
+            renderer.bind_backbuffer()?;
+            Ok(renderer)
+        }
+    }
+
+    pub fn resize(&mut self, width_px: u32, height_px: u32, dpi: f32) -> Result<()> {
+        let w = width_px.max(64);
+        let h = height_px.max(64);
+        self.dpi = dpi;
+        unsafe {
+            self.dc.SetDpi(dpi, dpi);
+            if w != self.width_px || h != self.height_px {
+                self.dc.SetTarget(None);
+                self.target_bmp = None;
+                self.swapchain
+                    .ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Default::default())?;
+                self.width_px = w;
+                self.height_px = h;
+                self.bind_backbuffer()?;
+                let _ = self.visual.SetContent(&self.swapchain);
+                let _ = self.dcomp.Commit();
+            }
+        }
+        Ok(())
+    }
+
+    fn bind_backbuffer(&mut self) -> Result<()> {
+        unsafe {
+            let surface: IDXGISurface = self.swapchain.GetBuffer(0)?;
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: self.dpi,
+                dpiY: self.dpi,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                ..Default::default()
+            };
+            let bmp = self.dc.CreateBitmapFromDxgiSurface(&surface, Some(&props))?;
+            self.dc.SetTarget(&bmp);
+            self.target_bmp = Some(bmp);
+        }
+        Ok(())
+    }
+
+    pub fn width_dip(&self) -> f32 {
+        self.width_px as f32 * 96.0 / self.dpi
+    }
+
+    pub fn height_dip(&self) -> f32 {
+        self.height_px as f32 * 96.0 / self.dpi
+    }
+
+    pub fn upload_thumbnail(&mut self, path: &str, width: u32, height: u32, bgra: &[u8]) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        unsafe {
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            if let Ok(bmp) = self.dc.CreateBitmap(
+                D2D_SIZE_U { width, height },
+                Some(bgra.as_ptr() as *const _),
+                width * 4,
+                &props,
+            ) {
+                self.bitmaps.insert(path.to_string(), bmp);
+            }
+        }
+    }
+
+    pub fn begin_frame(&self) {
+        unsafe {
+            self.dc.BeginDraw();
+            // Clear to fully transparent so Win11 DWM Mica shows right through.
+            self.dc.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+        }
+    }
+
+    pub fn end_frame(&self) {
+        unsafe {
+            let _ = self.dc.EndDraw(None, None);
+            let _ = self.swapchain.Present(1, DXGI_PRESENT(0));
+            let _ = self.dcomp.Commit();
+        }
+    }
+
+    pub fn fill_round_rect(&self, rect: D2D_RECT_F, radius: f32, color: D2D1_COLOR_F) {
+        unsafe {
+            self.brush.SetColor(&color);
+            let rr = D2D1_ROUNDED_RECT {
+                rect,
+                radiusX: radius,
+                radiusY: radius,
+            };
+            self.dc.FillRoundedRectangle(&rr, &self.brush);
+        }
+    }
+
+    pub fn stroke_round_rect(
+        &self,
+        rect: D2D_RECT_F,
+        radius: f32,
+        color: D2D1_COLOR_F,
+        width: f32,
+    ) {
+        unsafe {
+            self.brush.SetColor(&color);
+            let rr = D2D1_ROUNDED_RECT {
+                rect,
+                radiusX: radius,
+                radiusY: radius,
+            };
+            self.dc.DrawRoundedRectangle(&rr, &self.brush, width, None);
+        }
+    }
+
+    pub fn fill_circle(&self, cx: f32, cy: f32, r: f32, color: D2D1_COLOR_F) {
+        unsafe {
+            self.brush.SetColor(&color);
+            let ell = windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: r,
+                radiusY: r,
+            };
+            self.dc.FillEllipse(&ell, &self.brush);
+        }
+    }
+
+    pub fn draw_line(&self, x1: f32, y1: f32, x2: f32, y2: f32, color: D2D1_COLOR_F, width: f32) {
+        unsafe {
+            self.brush.SetColor(&color);
+            self.dc.DrawLine(
+                D2D_POINT_2F { x: x1, y: y1 },
+                D2D_POINT_2F { x: x2, y: y2 },
+                &self.brush,
+                width,
+                None,
+            );
+        }
+    }
+
+    pub fn draw_text(
+        &self,
+        text: &str,
+        rect: D2D_RECT_F,
+        format: &IDWriteTextFormat,
+        color: D2D1_COLOR_F,
+        align_center: bool,
+        align_right: bool,
+        v_center: bool,
+    ) {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let _ = format.SetTextAlignment(if align_center {
+                DWRITE_TEXT_ALIGNMENT_CENTER
+            } else if align_right {
+                DWRITE_TEXT_ALIGNMENT_TRAILING
+            } else {
+                DWRITE_TEXT_ALIGNMENT_LEADING
+            });
+            let _ = format.SetParagraphAlignment(if v_center {
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+            } else {
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR
+            });
+            self.brush.SetColor(&color);
+            self.dc.DrawText(
+                &wide,
+                format,
+                &rect,
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
+    pub fn draw_thumbnail(&self, path: &str, dst: D2D_RECT_F) -> bool {
+        let Some(bmp) = self.bitmaps.get(path) else {
+            return false;
+        };
+        unsafe {
+            let size = bmp.GetSize();
+            let sw = size.width.max(1.0);
+            let sh = size.height.max(1.0);
+            let dw = (dst.right - dst.left).max(1.0);
+            let dh = (dst.bottom - dst.top).max(1.0);
+            let sar = sw / sh;
+            let dar = dw / dh;
+
+            // Cover crop thumbnail cleanly into 16:9 card slot
+            let src = if sar > dar {
+                let cw = sh * dar;
+                let x = (sw - cw) * 0.5;
+                D2D_RECT_F {
+                    left: x,
+                    top: 0.0,
+                    right: x + cw,
+                    bottom: sh,
+                }
+            } else {
+                let ch = sw / dar;
+                let y = (sh - ch) * 0.5;
+                D2D_RECT_F {
+                    left: 0.0,
+                    top: y,
+                    right: sw,
+                    bottom: y + ch,
+                }
+            };
+
+            self.dc.DrawBitmap(
+                bmp,
+                Some(&dst),
+                1.0,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                Some(&src),
+                None,
+            );
+        }
+        true
+    }
+}
+
+unsafe fn make_font(
+    dwrite: &IDWriteFactory,
+    size: f32,
+    weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT,
+    wrap: bool,
+) -> Result<IDWriteTextFormat> {
+    let fmt = dwrite.CreateTextFormat(
+        w!("Microsoft YaHei UI"),
+        None,
+        weight,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL,
+        size,
+        w!("zh-CN"),
+    )?;
+    let _ = fmt.SetWordWrapping(if wrap {
+        DWRITE_WORD_WRAPPING_WRAP
+    } else {
+        DWRITE_WORD_WRAPPING_NO_WRAP
+    });
+    let trimming = DWRITE_TRIMMING {
+        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+        delimiter: 0,
+        delimiterCount: 0,
+    };
+    let _ = fmt.SetTrimming(&trimming, None);
+    Ok(fmt)
+}

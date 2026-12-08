@@ -156,8 +156,6 @@ pub fn probe_desktop_anchor() -> DesktopAnchor {
 
 pub struct WallpaperHostWindow {
     pub hwnd: HWND,
-    pub monitor: MonitorDescriptor,
-    pub topology: DesktopTopology,
 }
 
 impl WallpaperHostWindow {
@@ -236,11 +234,7 @@ impl WallpaperHostWindow {
             );
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
-            Ok(Self {
-                hwnd,
-                monitor: monitor.clone(),
-                topology: anchor.topology,
-            })
+            Ok(Self { hwnd })
         }
     }
 }

@@ -10,7 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
 #[derive(Debug, Clone)]
 pub struct MonitorDescriptor {
     pub index: usize,
-    pub hmonitor: isize,
+    pub _hmonitor: isize,
     pub device_name: String,
     pub rect: RECT,
     pub work_rect: RECT,
@@ -57,7 +57,7 @@ pub fn enumerate_monitors() -> Vec<MonitorDescriptor> {
 
             out.push(MonitorDescriptor {
                 index: out.len(),
-                hmonitor: hmon.0 as isize,
+                _hmonitor: hmon.0 as isize,
                 device_name,
                 rect: info.monitorInfo.rcMonitor,
                 work_rect: info.monitorInfo.rcWork,
