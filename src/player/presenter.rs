@@ -1,0 +1,584 @@
+use windows::core::{Interface, Result};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, RECT};
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor,
+    ID3D11VideoProcessorEnumerator, D3D11_BIND_DECODER, D3D11_TEXTURE2D_DESC,
+    D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_RGBA, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
+    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
+};
+use windows::Win32::Graphics::DirectComposition::{
+    DCompositionCreateSurfaceHandle, IDCompositionTarget, IDCompositionVisual,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010,
+    DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    IDXGIDecodeSwapChain, IDXGIFactory2, IDXGIFactoryMedia, IDXGIResource, IDXGISwapChain1,
+    DXGI_DECODE_SWAP_CHAIN_DESC, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+};
+
+use crate::config::ScaleMode;
+use super::decoder::DecodedFrame;
+use super::gpu::GpuContext;
+use super::RenderPath;
+
+const COMPOSITIONOBJECT_ALL_ACCESS: u32 = 0x0003;
+
+struct DecodeSwapChainState {
+    surface_handle: HANDLE,
+    swapchain: IDXGIDecodeSwapChain,
+    bound_tex_ptr: usize,
+    tex_w: u32,
+    tex_h: u32,
+    disp_w: u32,
+    disp_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    scale_mode: ScaleMode,
+}
+
+impl Drop for DecodeSwapChainState {
+    fn drop(&mut self) {
+        if !self.surface_handle.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.surface_handle);
+            }
+        }
+    }
+}
+
+struct VideoProcessorState {
+    swapchain: IDXGISwapChain1,
+    video_device: ID3D11VideoDevice,
+    video_context: ID3D11VideoContext,
+    enumerator: ID3D11VideoProcessorEnumerator,
+    processor: ID3D11VideoProcessor,
+    in_w: u32,
+    in_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+}
+
+/// Dual-path DirectComposition presenter:
+/// - Path A (Primary): Zero-copy NV12/P010 IDXGIDecodeSwapChain -> MPO hardware overlay.
+/// - Path B (Fallback): Hardware ID3D11VideoProcessorBlt -> Flip Composition SwapChain (zero 3D shaders).
+pub struct DirectCompPresenter {
+    _target: IDCompositionTarget,
+    visual: IDCompositionVisual,
+    dst_w: u32,
+    dst_h: u32,
+    scale_mode: ScaleMode,
+    decode_sc: Option<DecodeSwapChainState>,
+    decode_sc_blocked: bool,
+    vp_state: Option<VideoProcessorState>,
+    active_path: RenderPath,
+}
+
+impl DirectCompPresenter {
+    pub fn new(
+        gpu: &GpuContext,
+        hwnd: windows::Win32::Foundation::HWND,
+        dst_w: u32,
+        dst_h: u32,
+        scale_mode: ScaleMode,
+    ) -> Result<Self> {
+        unsafe {
+            let target = gpu.dcomp.CreateTargetForHwnd(hwnd, false)?;
+            let visual = gpu.dcomp.CreateVisual()?;
+            target.SetRoot(&visual)?;
+            gpu.dcomp.Commit()?;
+
+            Ok(Self {
+                _target: target,
+                visual,
+                dst_w: dst_w.max(2),
+                dst_h: dst_h.max(2),
+                scale_mode,
+                decode_sc: None,
+                decode_sc_blocked: false,
+                vp_state: None,
+                active_path: RenderPath::Idle,
+            })
+        }
+    }
+
+    pub fn set_scale_mode(&mut self, mode: ScaleMode) {
+        if self.scale_mode != mode {
+            self.scale_mode = mode;
+            // Force rect update on next frame
+            self.decode_sc = None;
+        }
+    }
+
+    pub fn resize(&mut self, dst_w: u32, dst_h: u32) {
+        let w = dst_w.max(2);
+        let h = dst_h.max(2);
+        if self.dst_w != w || self.dst_h != h {
+            self.dst_w = w;
+            self.dst_h = h;
+            self.decode_sc = None;
+            self.vp_state = None;
+        }
+    }
+
+    pub fn active_path(&self) -> RenderPath {
+        self.active_path
+    }
+
+    /// Drops all swapchain / video processor GPU buffers (used during Hibernate).
+    pub fn release_surfaces(&mut self, gpu: &GpuContext) {
+        self.decode_sc = None;
+        self.vp_state = None;
+        self.active_path = RenderPath::Idle;
+        unsafe {
+            let _ = self.visual.SetContent(None);
+            let _ = gpu.dcomp.Commit();
+        }
+    }
+
+    pub fn present(&mut self, gpu: &GpuContext, frame: &DecodedFrame) -> Result<()> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe {
+            frame.texture.GetDesc(&mut desc);
+        }
+
+        // Try Path A (Zero-copy NV12/P010 DecodeSwapChain -> MPO) first.
+        let can_try_decode_sc = !self.decode_sc_blocked
+            && frame.is_hw_decode
+            && (desc.BindFlags & D3D11_BIND_DECODER.0 as u32) != 0
+            && (desc.Format == DXGI_FORMAT_NV12 || desc.Format == DXGI_FORMAT_P010);
+
+        if can_try_decode_sc {
+            match self.present_decode_swapchain(gpu, frame, &desc) {
+                Ok(()) => {
+                    self.active_path = RenderPath::DecodeSwapChainMpo;
+                    return Ok(());
+                }
+                Err(_) => {
+                    // Driver or display setup rejected zero-copy decode swapchain; fall back cleanly.
+                    self.decode_sc = None;
+                    self.decode_sc_blocked = true;
+                }
+            }
+        }
+
+        // Path B: Hardware D3D11 VideoProcessorBlt -> Flip Composition SwapChain.
+        self.present_video_processor(gpu, frame, &desc)?;
+        self.active_path = RenderPath::VideoProcessorBlt;
+        Ok(())
+    }
+
+    fn present_decode_swapchain(
+        &mut self,
+        gpu: &GpuContext,
+        frame: &DecodedFrame,
+        desc: &D3D11_TEXTURE2D_DESC,
+    ) -> Result<()> {
+        let raw_ptr = frame.texture.as_raw() as usize;
+        let needs_rebuild = match &self.decode_sc {
+            None => true,
+            Some(st) => {
+                st.bound_tex_ptr != raw_ptr
+                    || st.tex_w != desc.Width
+                    || st.tex_h != desc.Height
+                    || st.disp_w != frame.display_width
+                    || st.disp_h != frame.display_height
+                    || st.dst_w != self.dst_w
+                    || st.dst_h != self.dst_h
+                    || st.scale_mode != self.scale_mode
+            }
+        };
+
+        if needs_rebuild {
+            self.decode_sc = None;
+            self.vp_state = None;
+
+            unsafe {
+                let surface_handle =
+                    DCompositionCreateSurfaceHandle(COMPOSITIONOBJECT_ALL_ACCESS, None)?;
+                let factory_media: IDXGIFactoryMedia = gpu.factory.cast()?;
+                let yuv_resource: IDXGIResource = frame.texture.cast()?;
+                let sc_desc = DXGI_DECODE_SWAP_CHAIN_DESC { Flags: 0 };
+
+                let swapchain = match factory_media.CreateDecodeSwapChainForCompositionSurfaceHandle(
+                    &gpu.device,
+                    surface_handle,
+                    &sc_desc,
+                    &yuv_resource,
+                    None,
+                ) {
+                    Ok(sc) => sc,
+                    Err(e) => {
+                        let _ = CloseHandle(surface_handle);
+                        return Err(e);
+                    }
+                };
+
+                let (src_rect, dst_rect) = compute_layout_rects(
+                    frame.display_width.min(desc.Width),
+                    frame.display_height.min(desc.Height),
+                    self.dst_w,
+                    self.dst_h,
+                    self.scale_mode,
+                    true, // align to even pixels for NV12 MPO hardware overlay eligibility
+                );
+
+                swapchain.SetSourceRect(&src_rect)?;
+                swapchain.SetTargetRect(&dst_rect)?;
+                swapchain.SetDestSize(self.dst_w, self.dst_h)?;
+
+                let dcomp_surface = gpu.dcomp.CreateSurfaceFromHandle(surface_handle)?;
+                self.visual.SetContent(&dcomp_surface)?;
+                gpu.dcomp.Commit()?;
+
+                self.decode_sc = Some(DecodeSwapChainState {
+                    surface_handle,
+                    swapchain,
+                    bound_tex_ptr: raw_ptr,
+                    tex_w: desc.Width,
+                    tex_h: desc.Height,
+                    disp_w: frame.display_width,
+                    disp_h: frame.display_height,
+                    dst_w: self.dst_w,
+                    dst_h: self.dst_h,
+                    scale_mode: self.scale_mode,
+                });
+            }
+        }
+
+        if let Some(ref st) = self.decode_sc {
+            unsafe {
+                st.swapchain
+                    .PresentBuffer(
+                        frame.subresource_index,
+                        1,
+                        windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0),
+                    )
+                    .ok()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn present_video_processor(
+        &mut self,
+        gpu: &GpuContext,
+        frame: &DecodedFrame,
+        desc: &D3D11_TEXTURE2D_DESC,
+    ) -> Result<()> {
+        let needs_rebuild = match &self.vp_state {
+            None => true,
+            Some(st) => {
+                st.in_w != desc.Width
+                    || st.in_h != desc.Height
+                    || st.dst_w != self.dst_w
+                    || st.dst_h != self.dst_h
+            }
+        };
+
+        if needs_rebuild {
+            self.decode_sc = None;
+            self.vp_state = None;
+
+            unsafe {
+                let factory2: IDXGIFactory2 = gpu.factory.cast()?;
+                let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+                    Width: self.dst_w,
+                    Height: self.dst_h,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    Stereo: false.into(),
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                    BufferCount: 2,
+                    Scaling: DXGI_SCALING_STRETCH,
+                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                    AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                    Flags: 0,
+                };
+                let swapchain =
+                    factory2.CreateSwapChainForComposition(&gpu.device, &sc_desc, None)?;
+
+                let video_device: ID3D11VideoDevice = gpu.device.cast()?;
+                let video_context: ID3D11VideoContext = gpu.context.cast()?;
+                let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                    InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                    InputWidth: desc.Width,
+                    InputHeight: desc.Height,
+                    OutputWidth: self.dst_w,
+                    OutputHeight: self.dst_h,
+                    Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+                    ..Default::default()
+                };
+                let enumerator = video_device.CreateVideoProcessorEnumerator(&content_desc)?;
+                let processor = video_device.CreateVideoProcessor(&enumerator, 0)?;
+
+                let bg_black = D3D11_VIDEO_COLOR {
+                    Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_COLOR_0 {
+                        RGBA: D3D11_VIDEO_COLOR_RGBA {
+                            R: 0.0,
+                            G: 0.0,
+                            B: 0.0,
+                            A: 1.0,
+                        },
+                    },
+                };
+                video_context.VideoProcessorSetOutputBackgroundColor(&processor, false, &bg_black);
+
+                self.visual.SetContent(&swapchain)?;
+                gpu.dcomp.Commit()?;
+
+                self.vp_state = Some(VideoProcessorState {
+                    swapchain,
+                    video_device,
+                    video_context,
+                    enumerator,
+                    processor,
+                    in_w: desc.Width,
+                    in_h: desc.Height,
+                    dst_w: self.dst_w,
+                    dst_h: self.dst_h,
+                });
+            }
+        }
+
+        let st = self.vp_state.as_ref().unwrap();
+        let (src_rect, dst_rect) = compute_layout_rects(
+            frame.display_width.min(desc.Width),
+            frame.display_height.min(desc.Height),
+            self.dst_w,
+            self.dst_h,
+            self.scale_mode,
+            false,
+        );
+        let out_rect = RECT {
+            left: 0,
+            top: 0,
+            right: self.dst_w as i32,
+            bottom: self.dst_h as i32,
+        };
+
+        unsafe {
+            let backbuffer: ID3D11Texture2D = st.swapchain.GetBuffer(0)?;
+            let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPIV {
+                        MipSlice: 0,
+                        ArraySlice: frame.subresource_index,
+                    },
+                },
+            };
+            let mut in_view = None;
+            st.video_device.CreateVideoProcessorInputView(
+                &frame.texture,
+                &st.enumerator,
+                &in_desc,
+                Some(&mut in_view),
+            )?;
+            let in_view = in_view.unwrap();
+
+            let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                },
+            };
+            let mut out_view = None;
+            st.video_device.CreateVideoProcessorOutputView(
+                &backbuffer,
+                &st.enumerator,
+                &out_desc,
+                Some(&mut out_view),
+            )?;
+            let out_view = out_view.unwrap();
+
+            st.video_context
+                .VideoProcessorSetStreamSourceRect(&st.processor, 0, true, Some(&src_rect));
+            st.video_context
+                .VideoProcessorSetStreamDestRect(&st.processor, 0, true, Some(&dst_rect));
+            st.video_context
+                .VideoProcessorSetOutputTargetRect(&st.processor, true, Some(&out_rect));
+
+            let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
+                Enable: true.into(),
+                pInputSurface: std::mem::ManuallyDrop::new(Some(in_view)),
+                ..Default::default()
+            }];
+            let blt_res = st
+                .video_context
+                .VideoProcessorBlt(&st.processor, &out_view, 0, &streams);
+
+            // Manually drop COM pointer inside D3D11_VIDEO_PROCESSOR_STREAM
+            std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface);
+            blt_res?;
+
+            st.swapchain.Present(1, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0)).ok()?;
+        }
+
+        Ok(())
+    }
+}
+
+fn compute_layout_rects(
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    mode: ScaleMode,
+    even_align: bool,
+) -> (RECT, RECT) {
+    let sw = src_w.max(2) as f64;
+    let sh = src_h.max(2) as f64;
+    let dw = dst_w.max(2) as f64;
+    let dh = dst_h.max(2) as f64;
+
+    let (mut src, mut dst) = match mode {
+        ScaleMode::Stretch => (
+            RECT {
+                left: 0,
+                top: 0,
+                right: src_w as i32,
+                bottom: src_h as i32,
+            },
+            RECT {
+                left: 0,
+                top: 0,
+                right: dst_w as i32,
+                bottom: dst_h as i32,
+            },
+        ),
+        ScaleMode::Cover => {
+            let src_ar = sw / sh;
+            let dst_ar = dw / dh;
+            if src_ar > dst_ar {
+                let crop_w = (sh * dst_ar).round() as i32;
+                let left = ((src_w as i32 - crop_w) / 2).max(0);
+                (
+                    RECT {
+                        left,
+                        top: 0,
+                        right: (left + crop_w).min(src_w as i32),
+                        bottom: src_h as i32,
+                    },
+                    RECT {
+                        left: 0,
+                        top: 0,
+                        right: dst_w as i32,
+                        bottom: dst_h as i32,
+                    },
+                )
+            } else {
+                let crop_h = (sw / dst_ar).round() as i32;
+                let top = ((src_h as i32 - crop_h) / 2).max(0);
+                (
+                    RECT {
+                        left: 0,
+                        top,
+                        right: src_w as i32,
+                        bottom: (top + crop_h).min(src_h as i32),
+                    },
+                    RECT {
+                        left: 0,
+                        top: 0,
+                        right: dst_w as i32,
+                        bottom: dst_h as i32,
+                    },
+                )
+            }
+        }
+        ScaleMode::Contain => {
+            let src_ar = sw / sh;
+            let dst_ar = dw / dh;
+            if src_ar > dst_ar {
+                let out_h = (dw / src_ar).round() as i32;
+                let top = ((dst_h as i32 - out_h) / 2).max(0);
+                (
+                    RECT {
+                        left: 0,
+                        top: 0,
+                        right: src_w as i32,
+                        bottom: src_h as i32,
+                    },
+                    RECT {
+                        left: 0,
+                        top,
+                        right: dst_w as i32,
+                        bottom: (top + out_h).min(dst_h as i32),
+                    },
+                )
+            } else {
+                let out_w = (dh * src_ar).round() as i32;
+                let left = ((dst_w as i32 - out_w) / 2).max(0);
+                (
+                    RECT {
+                        left: 0,
+                        top: 0,
+                        right: src_w as i32,
+                        bottom: src_h as i32,
+                    },
+                    RECT {
+                        left,
+                        top: 0,
+                        right: (left + out_w).min(dst_w as i32),
+                        bottom: dst_h as i32,
+                    },
+                )
+            }
+        }
+    };
+
+    if even_align {
+        src.left &= !1;
+        src.top &= !1;
+        src.right = (src.right & !1).max(src.left + 2);
+        src.bottom = (src.bottom & !1).max(src.top + 2);
+        dst.left &= !1;
+        dst.top &= !1;
+        dst.right = (dst.right & !1).max(dst.left + 2);
+        dst.bottom = (dst.bottom & !1).max(dst.top + 2);
+    }
+
+    (src, dst)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cover_crops_wide_video_to_16_9_and_even_aligns() {
+        // 2560x1080 ultrawide video on 1920x1080 monitor -> horizontal crop
+        let (src, dst) = compute_layout_rects(2560, 1080, 1920, 1080, ScaleMode::Cover, true);
+        assert_eq!(dst.left, 0);
+        assert_eq!(dst.top, 0);
+        assert_eq!(dst.right, 1920);
+        assert_eq!(dst.bottom, 1080);
+        assert_eq!(src.left % 2, 0);
+        assert_eq!(src.right % 2, 0);
+        assert_eq!(src.right - src.left, 1920);
+        assert_eq!(src.top, 0);
+        assert_eq!(src.bottom, 1080);
+    }
+
+    #[test]
+    fn contain_letterboxes_cleanly() {
+        let (src, dst) = compute_layout_rects(1920, 1080, 1920, 1200, ScaleMode::Contain, true);
+        assert_eq!(src.right - src.left, 1920);
+        assert_eq!(src.bottom - src.top, 1080);
+        assert_eq!(dst.left, 0);
+        assert_eq!(dst.right, 1920);
+        assert_eq!(dst.top, 60);
+        assert_eq!(dst.bottom, 1140);
+    }
+}
+
