@@ -7,7 +7,7 @@ use windows::Win32::Graphics::Gdi::{
     MONITORINFO, MONITOR_DEFAULTTONEAREST, NULLREGION, RGN_DIFF,
 };
 use windows::Win32::UI::Shell::{
-    SHQueryUserNotificationState, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
+    SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetForegroundWindow, GetLayeredWindowAttributes, GetWindowLongPtrW,
@@ -173,11 +173,12 @@ pub fn compute_per_monitor_occlusion(
         .collect()
 }
 
-/// Checks if Windows reports an active D3D fullscreen app/game or a borderless fullscreen foreground window.
+/// Checks if Windows reports an active D3D fullscreen game or a borderless fullscreen foreground window.
+/// Intentionally ignores `QUNS_BUSY` because Win11 returns `QUNS_BUSY` in many non-game contexts.
 pub fn is_exclusive_fullscreen_active(ignore_hwnds: &[HWND]) -> bool {
     unsafe {
         if let Ok(state) = SHQueryUserNotificationState() {
-            if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_BUSY {
+            if state == QUNS_RUNNING_D3D_FULL_SCREEN {
                 return true;
             }
         }
