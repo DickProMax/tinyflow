@@ -35,6 +35,7 @@ impl PlaybackState {
 pub enum RenderPath {
     Idle,
     DecodeSwapChainMpo,
+    Nv12DirectMpo,
     VideoProcessorBlt,
 }
 
@@ -43,6 +44,7 @@ impl RenderPath {
         match self {
             Self::Idle => "Idle",
             Self::DecodeSwapChainMpo => "MPO DecodeSwapChain (Zero-Copy)",
+            Self::Nv12DirectMpo => "MPO Native NV12 (Zero-Shader)",
             Self::VideoProcessorBlt => "D3D11 VideoProcessorBlt",
         }
     }

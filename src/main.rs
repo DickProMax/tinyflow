@@ -209,6 +209,9 @@ fn run_self_test(video_path: &str) {
                             }
                             println!("Decoded frames : hw={hw_frames}, sw={sw_frames}");
                             println!("Render path    : {}", pres.active_path().label());
+                            if let Some(ref reason) = pres.last_mpo_fallback_reason {
+                                println!("MPO fallback   : {reason}");
+                            }
                             println!("Active RAM     : {:.1} MB", current_working_set_mb());
                             drop(dec);
                             pres.release_surfaces(&gpu);

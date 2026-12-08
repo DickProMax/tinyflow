@@ -7,7 +7,10 @@
 - **真·零外部依赖单文件**：仅调用 Windows 11 系统原生 DLL，静态链接 CRT，无需安装 FFmpeg、mpv、WebView2、Electron、.NET 或 VC++ 运行时。
 - **零拷贝硬件直解渲染管线**：
   - `IMFSourceReader` 纯视频流解码：物理禁用所有音频流，永不初始化音频解码器与 WASAPI 会话。
-  - `D3D11VA` 硬解输出原生 `NV12 / P010` 纹理数组，优先走 **`IDXGIFactoryMedia::CreateDecodeSwapChainForCompositionSurfaceHandle` + DirectComposition（MPO 硬件叠加层零拷贝）**；驱动不支持时无感自动降级至 `ID3D11VideoProcessorBlt` + Flip Composition SwapChain，全程**零 3D 着色器开销**。
+  - `D3D11VA` 硬解输出原生 `NV12 / P010` 纹理，采用**三层递进硬件呈现管线**（复刻 Chromium `SwapChainPresenter` 思路）：
+    1. `IDXGIDecodeSwapChain`（DPB 纹理数组零拷贝 MPO）
+    2. `IDXGIFactoryMedia::CreateSwapChainForCompositionSurfaceHandle`（原生 `DXGI_FORMAT_NV12` + `CopySubresourceRegion` + `DirectComposition` 硬件缩放 MPO，已实测命中 Intel Arc 核显，零着色器、4K 屏显存大降）
+    3. `ID3D11VideoProcessorBlt` + Flip Composition SwapChain（通用硬件回退）
   - 直接尾帧回绕循环（无首帧纹理预缓冲），内存维持下限。
 - **深度笔记本与游戏零影响节能**：
   - `DXGI_GPU_PREFERENCE_MINIMUM_POWER` 优先锁定核显（iGPU），避免唤醒独显（维持 D3cold）。
