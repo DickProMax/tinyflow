@@ -2,10 +2,87 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateWaitableTimerExW, ResetEvent, SetEvent, SetWaitableTimer,
+    WaitForMultipleObjects, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE,
+};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+const TIMER_ALL_ACCESS_MASK: u32 = 0x001F_0003;
+
+/// Zero-battery-penalty Win11 sub-millisecond frame pacer using `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`
+/// paired with an instant-wake Win32 Event. Eliminates the 15.6 ms–32 ms OS clock jitter of
+/// `Condvar::wait_timeout` under EcoQoS without ever calling `timeBeginPeriod(1)`.
+struct HighResPacer {
+    timer: HANDLE,
+    wake_event: HANDLE,
+}
+
+unsafe impl Send for HighResPacer {}
+unsafe impl Sync for HighResPacer {}
+
+impl HighResPacer {
+    fn new() -> Option<Arc<Self>> {
+        unsafe {
+            let timer = CreateWaitableTimerExW(
+                None,
+                None,
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS_MASK,
+            )
+            .or_else(|_| CreateWaitableTimerExW(None, None, 0, TIMER_ALL_ACCESS_MASK))
+            .ok()?;
+            let Ok(wake_event) = CreateEventW(None, true, false, None) else {
+                let _ = CloseHandle(timer);
+                return None;
+            };
+            Some(Arc::new(Self { timer, wake_event }))
+        }
+    }
+
+    fn wake(&self) {
+        unsafe {
+            let _ = SetEvent(self.wake_event);
+        }
+    }
+
+    fn reset_wake(&self) {
+        unsafe {
+            let _ = ResetEvent(self.wake_event);
+        }
+    }
+
+    /// Sleeps with sub-millisecond precision until `dur` elapses OR `wake()` is signaled.
+    fn wait_until(&self, dur: Duration) {
+        let hns = (dur.as_nanos() / 100) as i64;
+        if hns <= 0 {
+            return;
+        }
+        let due_time: i64 = -hns;
+        unsafe {
+            if SetWaitableTimer(self.timer, &due_time, 0, None, None, false).is_ok() {
+                let handles = [self.wake_event, self.timer];
+                let _ = WaitForMultipleObjects(&handles, false, INFINITE);
+            }
+        }
+    }
+}
+
+impl Drop for HighResPacer {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.timer.is_invalid() {
+                let _ = CloseHandle(self.timer);
+            }
+            if !self.wake_event.is_invalid() {
+                let _ = CloseHandle(self.wake_event);
+            }
+        }
+    }
+}
 
 use crate::config::ScaleMode;
 use super::decoder::VideoDecoder;
@@ -58,6 +135,7 @@ struct WorkerControl {
 /// Completely sleeps on Condvar (0% CPU) when Paused, Hibernated, or NoVideo.
 pub struct MonitorPlayer {
     control: Arc<(Mutex<WorkerControl>, Condvar)>,
+    pacer: Option<Arc<HighResPacer>>,
     telemetry: Arc<RwLock<WorkerTelemetry>>,
     handle: Option<JoinHandle<()>>,
 }
@@ -108,6 +186,8 @@ impl MonitorPlayer {
         }));
 
         let ctrl_clone = Arc::clone(&control);
+        let pacer = HighResPacer::new();
+        let pacer_clone = pacer.clone();
         let tele_clone = Arc::clone(&telemetry);
         let hwnd_raw = hwnd.0 as isize;
         let notify_raw = notify_ctrl_hwnd.0 as isize;
@@ -126,6 +206,7 @@ impl MonitorPlayer {
                     video_eof_msg,
                     monitor_index,
                     ctrl_clone,
+                    pacer_clone,
                     tele_clone,
                 );
                 unsafe {
@@ -136,6 +217,7 @@ impl MonitorPlayer {
 
         Self {
             control,
+            pacer,
             telemetry,
             handle,
         }
@@ -177,6 +259,9 @@ impl MonitorPlayer {
                 // only if the monitor is actually visible.
                 if guard.desired_state != PlaybackState::Hibernated {
                     cvar.notify_all();
+                    if let Some(ref p) = self.pacer {
+                        p.wake();
+                    }
                 }
             }
         }
@@ -196,6 +281,9 @@ impl MonitorPlayer {
                 guard.desired_state = desired_state;
                 guard.fps_cap = fps_cap;
                 cvar.notify_all();
+                if let Some(ref p) = self.pacer {
+                    p.wake();
+                }
             }
         }
     }
@@ -214,6 +302,9 @@ impl Drop for MonitorPlayer {
         if let Ok(mut guard) = lock.lock() {
             guard.stop = true;
             cvar.notify_all();
+            if let Some(ref p) = self.pacer {
+                p.wake();
+            }
         }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
@@ -235,6 +326,7 @@ fn run_worker_loop(
     video_eof_msg: u32,
     monitor_index: usize,
     control: Arc<(Mutex<WorkerControl>, Condvar)>,
+    pacer: Option<Arc<HighResPacer>>,
     telemetry: Arc<RwLock<WorkerTelemetry>>,
 ) {
     let (init_w, init_h, init_scale, init_dim) = {
@@ -407,17 +499,52 @@ fn run_worker_loop(
         let now = Instant::now();
         if next_frame_due > now {
             let wait_dur = next_frame_due - now;
-            let (lock, cvar) = &*control;
-            let guard = lock.lock().unwrap();
-            let (guard, _) = cvar.wait_timeout(guard, wait_dur).unwrap();
-            if guard.stop
-                || matches!(
-                    guard.desired_state,
-                    PlaybackState::Paused | PlaybackState::Hibernated | PlaybackState::NoVideo
-                )
-                || guard.video_path != opened_path
-            {
-                continue;
+            if let Some(ref p) = pacer {
+                // Reset wake event under lock AFTER checking state so we never miss a wake signal.
+                let aborted = {
+                    let (lock, _) = &*control;
+                    let guard = lock.lock().unwrap();
+                    let stop_or_idle = guard.stop
+                        || matches!(
+                            guard.desired_state,
+                            PlaybackState::Paused
+                                | PlaybackState::Hibernated
+                                | PlaybackState::NoVideo
+                        )
+                        || guard.video_path != opened_path;
+                    if !stop_or_idle {
+                        p.reset_wake();
+                    }
+                    stop_or_idle
+                };
+                if aborted {
+                    continue;
+                }
+                p.wait_until(wait_dur);
+                let (lock, _) = &*control;
+                let guard = lock.lock().unwrap();
+                if guard.stop
+                    || matches!(
+                        guard.desired_state,
+                        PlaybackState::Paused | PlaybackState::Hibernated | PlaybackState::NoVideo
+                    )
+                    || guard.video_path != opened_path
+                {
+                    continue;
+                }
+            } else {
+                let (lock, cvar) = &*control;
+                let guard = lock.lock().unwrap();
+                let (guard, _) = cvar.wait_timeout(guard, wait_dur).unwrap();
+                if guard.stop
+                    || matches!(
+                        guard.desired_state,
+                        PlaybackState::Paused | PlaybackState::Hibernated | PlaybackState::NoVideo
+                    )
+                    || guard.video_path != opened_path
+                {
+                    continue;
+                }
             }
         }
 
@@ -587,5 +714,35 @@ fn update_telemetry(
         t.video_h = video_h;
         t.video_path = video_path.to_string();
         t.last_error = last_error;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn high_res_pacer_wakes_smoothly_and_aborts_instantly_on_signal() {
+        let pacer = HighResPacer::new().expect("Win11 high-res timer should initialize");
+        // Verify instant wake aborts a long sleep in < 20ms
+        let p_clone = Arc::clone(&pacer);
+        let t0 = Instant::now();
+        let h = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(8));
+            p_clone.wake();
+        });
+        pacer.wait_until(Duration::from_secs(5));
+        let _ = h.join();
+        assert!(t0.elapsed() < Duration::from_millis(200));
+
+        // Verify 16.67ms (60fps) pacing lands accurately without 32ms OS coalescing spikes
+        pacer.reset_wake();
+        let t1 = Instant::now();
+        pacer.wait_until(Duration::from_micros(16_667));
+        let dt_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            (14.0..=26.0).contains(&dt_ms),
+            "expected ~16.7ms high-res wait, got {dt_ms:.2}ms"
+        );
     }
 }

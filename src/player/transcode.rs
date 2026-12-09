@@ -707,7 +707,13 @@ unsafe fn transcode_inner(
     let src_fps = (decoder.native_fps as f64).clamp(1.0, 240.0);
 
     let (dst_w, dst_h, bitrate) = compute_target_size_for_preset(src_w, src_h, preset);
-    let dst_fps: u32 = if src_fps <= 25.5 { 24 } else { 30 };
+    let dst_fps: u32 = if preset == ImportResolution::Original {
+        (src_fps.round() as u32).clamp(15, 60)
+    } else if src_fps <= 25.5 {
+        24
+    } else {
+        30
+    };
 
     let mut scaler = GpuScaler::new(&gpu, src_w, src_h, dst_w, dst_h)?;
 
