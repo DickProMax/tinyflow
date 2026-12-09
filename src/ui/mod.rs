@@ -46,7 +46,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::config::{
     is_mp4_file, is_supported_video_file, set_autostart_enabled, AppConfig, BatteryPolicy,
     ImportResolution, MultiMonitorMode, OcclusionMode, PlaylistOrder, PlaylistScheduler, ScaleMode,
-    UiThemeStyle, PLAYLIST_ON_BOOT, PLAYLIST_ON_VIDEO_END,
+    UiLayout, UiThemeStyle, PLAYLIST_ON_BOOT, PLAYLIST_ON_VIDEO_END,
 };
 use crate::i18n::{tr, Lang, LanguageSetting};
 use crate::icon::{create_window_icons, render_app_icon_bgra};
@@ -90,6 +90,7 @@ enum Action {
     CycleLanguage,
     SetLanguage(LanguageSetting),
     SetUiTheme(UiThemeStyle),
+    SetUiLayout(UiLayout),
     SelectMonitor(usize),
     SetMultiMonitorMode(MultiMonitorMode),
     ImportVideo,
@@ -1311,6 +1312,14 @@ impl SettingsApp {
                 self.config.ui_theme = style;
                 self.palette = ThemePalette::from_system_with_style(style);
                 self.save_and_reload(s.toast_saved);
+            }
+            Action::SetUiLayout(layout) => {
+                if self.config.ui_layout != layout {
+                    self.config.ui_layout = layout;
+                    self.scroll_y = 0.0;
+                    self.card_menu = None;
+                    self.save_and_reload(s.toast_saved);
+                }
             }
             Action::SelectMonitor(idx) => {
                 self.selected_monitor = idx;
@@ -2807,444 +2816,156 @@ impl SettingsApp {
         }
 
         if lib.is_empty() {
-            // First-run vertical list-style onboarding card
-            let card_h = 204.0;
-            let card = rect(x, y, x + w, y + card_h);
-            self.renderer.fill_glass(card, 8.0, p.card_bg, p.glass_rim);
-            self.renderer
-                .stroke_round_rect(card, 8.0, p.card_border, 1.0);
-            self.renderer.draw_text(
-                s.onboard_title,
-                rect(x + 14.0, y + 10.0, x + w - 14.0, y + 32.0),
-                &self.renderer.font_title,
-                p.text_primary,
-                false,
-                false,
-                true,
-            );
-            self.renderer.draw_text(
-                s.onboard_subtitle,
-                rect(x + 14.0, y + 32.0, x + w - 14.0, y + 52.0),
-                &self.renderer.font_small,
-                p.text_secondary,
-                false,
-                false,
-                true,
-            );
-            self.draw_divider(x, y + 58.0, w);
-
-            let steps = [
-                (s.onboard_step1_t, s.onboard_step1_d),
-                (s.onboard_step2_t, s.onboard_step2_d),
-                (s.onboard_step3_t, s.onboard_step3_d),
-            ];
-            let step_h = 32.0;
-            for (i, (st, sd)) in steps.iter().enumerate() {
-                let sy = y + 58.0 + i as f32 * step_h;
-                if i > 0 {
-                    self.draw_divider(x, sy, w);
-                }
+            if self.config.ui_layout == UiLayout::List {
+                // First-run vertical list-style onboarding card
+                let card_h = 204.0;
+                let card = rect(x, y, x + w, y + card_h);
+                self.renderer.fill_glass(card, 8.0, p.card_bg, p.glass_rim);
                 self.renderer
-                    .fill_circle(x + 18.0, sy + step_h * 0.5, 3.0, p.accent);
+                    .stroke_round_rect(card, 8.0, p.card_border, 1.0);
                 self.renderer.draw_text(
-                    st,
-                    rect(x + 28.0, sy, x + w * 0.44, sy + step_h),
-                    &self.renderer.font_body_semi,
+                    s.onboard_title,
+                    rect(x + 14.0, y + 10.0, x + w - 14.0, y + 32.0),
+                    &self.renderer.font_title,
                     p.text_primary,
                     false,
                     false,
                     true,
                 );
                 self.renderer.draw_text(
-                    sd,
-                    rect(x + w * 0.44, sy, x + w - 14.0, sy + step_h),
+                    s.onboard_subtitle,
+                    rect(x + 14.0, y + 32.0, x + w - 14.0, y + 52.0),
                     &self.renderer.font_small,
                     p.text_secondary,
                     false,
-                    true,
+                    false,
                     true,
                 );
-            }
-            self.draw_divider(x, y + 58.0 + step_h * 3.0, w);
+                self.draw_divider(x, y + 58.0, w);
 
-            let cta_w = 186.0;
-            self.draw_button(
-                rect(
-                    x + (w - cta_w) * 0.5,
-                    y + 163.0,
-                    x + (w + cta_w) * 0.5,
-                    y + 195.0,
-                ),
-                s.btn_pick_first,
-                true,
-                Action::ImportVideo,
-            );
-            y += card_h + 10.0;
-        } else {
-            // Unified glassmorphic vertical list view: crisp 16:9 mini-thumbnail + 2-line metadata + inline badges & quick menu
-            const ROW_H: f32 = 58.0;
-            const THUMB_W: f32 = 80.0;
-            const THUMB_H: f32 = 45.0;
-
-            let list_h = (lib.len() as f32 * ROW_H).max(ROW_H);
-            let list_rc = rect(x, y, x + w, y + list_h);
-            self.renderer
-                .fill_glass(list_rc, 8.0, p.card_bg, p.glass_rim);
-            self.renderer
-                .stroke_round_rect(list_rc, 8.0, p.card_border, 1.0);
-
-            let (vp_top, vp_bottom) = self.body_bounds;
-            let has_active_group = !self.config.active_group.is_empty()
-                && self.config.active_group_ref().is_some();
-
-            for (i, path) in lib.iter().enumerate() {
-                let ry = y + i as f32 * ROW_H;
-                // Vertical viewport culling: skip offscreen rows so large libraries never allocate
-                // D2D rounded-rect geometries or PushLayers outside the visible viewport.
-                if ry + ROW_H < vp_top - 4.0 || ry > vp_bottom + 4.0 {
-                    continue;
-                }
-                if i > 0 {
-                    self.draw_divider(x, ry, w);
-                }
-
-                let row_rc = rect(x + 3.0, ry + 2.0, x + w - 3.0, ry + ROW_H - 2.0);
-                let is_active = !active_path.is_empty() && active_path.eq_ignore_ascii_case(path);
-                let group_order = if has_active_group {
-                    self.config.active_group_video_order(path)
-                } else {
-                    None
-                };
-                let is_missing = self.missing_paths.contains(path);
-                let in_vp = self.mouse_y >= vp_top && self.mouse_y <= vp_bottom;
-                let hovered = self.card_menu.is_none()
-                    && in_vp
-                    && pt_in_rect(self.mouse_x, self.mouse_y, row_rc);
-
-                // Row background state (active soft wash / hover highlight / missing danger tint)
-                if is_missing {
-                    self.renderer.fill_round_rect(
-                        row_rc,
-                        6.0,
-                        rgba(220, 38, 38, if p.dark { 0.13 } else { 0.08 }),
-                    );
-                } else if is_active {
-                    self.renderer.fill_round_rect(
-                        row_rc,
-                        6.0,
-                        D2D1_COLOR_F {
-                            a: if p.dark { 0.14 } else { 0.10 },
-                            ..p.accent_start
-                        },
-                    );
-                    self.renderer.fill_round_rect_gradient(
-                        rect(x + 5.0, ry + 11.0, x + 8.0, ry + ROW_H - 11.0),
-                        1.5,
-                        p.accent_start,
-                        p.accent_mid,
-                        p.accent_end,
-                    );
-                } else if hovered {
-                    self.renderer.fill_round_rect(row_rc, 6.0, p.nav_hover);
-                }
-
-                // Left crisp 16:9 mini-thumbnail
-                let thumb_x = x + 13.0;
-                let thumb_y = ry + (ROW_H - THUMB_H) * 0.5;
-                let thumb_rc = rect(thumb_x, thumb_y, thumb_x + THUMB_W, thumb_y + THUMB_H);
-                if is_missing {
-                    self.renderer.fill_round_rect(
-                        thumb_rc,
-                        5.5,
-                        rgba(220, 38, 38, if p.dark { 0.22 } else { 0.14 }),
+                let steps = [
+                    (s.onboard_step1_t, s.onboard_step1_d),
+                    (s.onboard_step2_t, s.onboard_step2_d),
+                    (s.onboard_step3_t, s.onboard_step3_d),
+                ];
+                let step_h = 32.0;
+                for (i, (st, sd)) in steps.iter().enumerate() {
+                    let sy = y + 58.0 + i as f32 * step_h;
+                    if i > 0 {
+                        self.draw_divider(x, sy, w);
+                    }
+                    self.renderer
+                        .fill_circle(x + 18.0, sy + step_h * 0.5, 3.0, p.accent);
+                    self.renderer.draw_text(
+                        st,
+                        rect(x + 28.0, sy, x + w * 0.44, sy + step_h),
+                        &self.renderer.font_body_semi,
+                        p.text_primary,
+                        false,
+                        false,
+                        true,
                     );
                     self.renderer.draw_text(
-                        "!",
-                        thumb_rc,
-                        &self.renderer.font_title,
-                        p.danger,
+                        sd,
+                        rect(x + w * 0.44, sy, x + w - 14.0, sy + step_h),
+                        &self.renderer.font_small,
+                        p.text_secondary,
+                        false,
+                        true,
+                        true,
+                    );
+                }
+                self.draw_divider(x, y + 58.0 + step_h * 3.0, w);
+
+                let cta_w = 186.0;
+                self.draw_button(
+                    rect(
+                        x + (w - cta_w) * 0.5,
+                        y + 163.0,
+                        x + (w + cta_w) * 0.5,
+                        y + 195.0,
+                    ),
+                    s.btn_pick_first,
+                    true,
+                    Action::ImportVideo,
+                );
+                y += card_h + 10.0;
+            } else {
+                // First-run 3-step card onboarding dropzone
+                let card = rect(x, y, x + w, y + 216.0);
+                self.renderer.fill_glass(card, 10.0, p.card_bg, p.glass_rim);
+                self.renderer
+                    .stroke_round_rect(card, 10.0, p.control_border, 1.2);
+                self.renderer.draw_text(
+                    s.onboard_title,
+                    rect(x + 20.0, y + 20.0, x + w - 20.0, y + 46.0),
+                    &self.renderer.font_title,
+                    p.text_primary,
+                    true,
+                    false,
+                    true,
+                );
+                self.renderer.draw_text(
+                    s.onboard_subtitle,
+                    rect(x + 20.0, y + 48.0, x + w - 20.0, y + 70.0),
+                    &self.renderer.font_body,
+                    p.text_secondary,
+                    true,
+                    false,
+                    true,
+                );
+
+                let steps = [
+                    (s.onboard_step1_t, s.onboard_step1_d),
+                    (s.onboard_step2_t, s.onboard_step2_d),
+                    (s.onboard_step3_t, s.onboard_step3_d),
+                ];
+                let sg = 10.0;
+                let sw = (w - 40.0 - sg * 2.0) / 3.0;
+                for (i, (st, sd)) in steps.iter().enumerate() {
+                    let sx = x + 20.0 + i as f32 * (sw + sg);
+                    let src = rect(sx, y + 84.0, sx + sw, y + 144.0);
+                    self.renderer.fill_round_rect(src, 8.0, p.control_bg);
+                    self.renderer.draw_text(
+                        st,
+                        rect(sx + 10.0, y + 92.0, sx + sw - 10.0, y + 114.0),
+                        &self.renderer.font_body_semi,
+                        p.text_primary,
                         true,
                         false,
                         true,
                     );
-                } else if !self.renderer.draw_thumbnail_rounded(path, thumb_rc, 5.5) {
-                    self.renderer
-                        .fill_round_rect(thumb_rc, 5.5, p.control_bg);
                     self.renderer.draw_text(
-                        s.loading_thumb,
-                        thumb_rc,
-                        &self.renderer.font_caption,
+                        sd,
+                        rect(sx + 10.0, y + 116.0, sx + sw - 10.0, y + 136.0),
+                        &self.renderer.font_small,
                         p.text_secondary,
                         true,
                         false,
                         true,
                     );
                 }
-                self.renderer.stroke_round_rect(
-                    thumb_rc,
-                    5.5,
-                    if is_missing {
-                        p.danger
-                    } else if is_active {
-                        p.accent
-                    } else if group_order.is_some() {
-                        p.mint_border
-                    } else {
-                        p.control_border
-                    },
-                    if is_active || group_order.is_some() || is_missing {
-                        1.5
-                    } else {
-                        0.8
-                    },
-                );
 
-                // Push full-row click hit FIRST so right-aligned controls sit above it in z-order.
-                self.hits.push(HitRegion {
-                    rect: row_rc,
-                    action: if self.editing_group && has_active_group {
-                        Action::ToggleVideoInActiveGroup(path.clone())
-                    } else {
-                        Action::ApplyVideo(path.clone())
-                    },
-                });
-
-                // Allocate right-aligned controls from right to left so text never overlaps pills.
-                let mut right_cursor = x + w - 10.0;
-
-                // Rightmost button: quick `⋯` menu trigger (or `×` remove button for missing files)
-                if is_missing {
-                    let del_rc = rect(right_cursor - 26.0, ry + 16.0, right_cursor, ry + 42.0);
-                    let del_hov = self.card_menu.is_none()
-                        && in_vp
-                        && pt_in_rect(self.mouse_x, self.mouse_y, del_rc);
-                    self.renderer.fill_round_rect(
-                        del_rc,
-                        5.5,
-                        if del_hov {
-                            rgba(220, 38, 38, 0.24)
-                        } else {
-                            p.control_bg
-                        },
-                    );
-                    self.renderer.draw_text(
-                        "×",
-                        del_rc,
-                        &self.renderer.font_body_semi,
-                        p.danger,
-                        true,
-                        false,
-                        true,
-                    );
-                    self.hits.push(HitRegion {
-                        rect: del_rc,
-                        action: Action::RemoveLibraryVideo(path.clone()),
-                    });
-                    right_cursor -= 32.0;
-                } else {
-                    let more_rc = rect(right_cursor - 26.0, ry + 16.0, right_cursor, ry + 42.0);
-                    let more_hov = self.card_menu.is_none()
-                        && in_vp
-                        && pt_in_rect(self.mouse_x, self.mouse_y, more_rc);
-                    if more_hov || hovered {
-                        self.renderer.fill_round_rect(
-                            more_rc,
-                            5.5,
-                            if more_hov {
-                                p.card_hover
-                            } else {
-                                p.control_bg
-                            },
-                        );
-                        self.renderer
-                            .stroke_round_rect(more_rc, 5.5, p.control_border, 0.8);
-                    }
-                    self.renderer.draw_text(
-                        "⋯",
-                        more_rc,
-                        &self.renderer.font_body_semi,
-                        if more_hov {
-                            p.text_primary
-                        } else {
-                            p.text_secondary
-                        },
-                        true,
-                        false,
-                        true,
-                    );
-                    self.hits.push(HitRegion {
-                        rect: more_rc,
-                        action: Action::OpenCardMenu(path.clone(), more_rc.right, more_rc.bottom + 2.0),
-                    });
-                    right_cursor -= 32.0;
-                }
-
-                // Group order check button (`✓ #1` / `○ 勾选`) when a named video group is active
-                if has_active_group && !is_missing {
-                    let grp_w = 56.0;
-                    let grp_rc = rect(right_cursor - grp_w, ry + 17.0, right_cursor, ry + 41.0);
-                    let grp_hov = self.card_menu.is_none()
-                        && in_vp
-                        && pt_in_rect(self.mouse_x, self.mouse_y, grp_rc);
-                    if let Some(ord) = group_order {
-                        let lbl = format!("✓ #{}", ord);
-                        if grp_hov {
-                            self.renderer.fill_round_rect_gradient(
-                                grp_rc,
-                                5.0,
-                                p.accent_hover_start,
-                                p.accent_hover_mid,
-                                p.accent_hover_end,
-                            );
-                        } else {
-                            self.renderer.fill_round_rect_gradient(
-                                grp_rc,
-                                5.0,
-                                p.mint_start,
-                                p.mint_mid,
-                                p.mint_end,
-                            );
-                        }
-                        self.renderer.draw_text(
-                            &lbl,
-                            grp_rc,
-                            &self.renderer.font_caption,
-                            p.mint_on_fill,
-                            true,
-                            false,
-                            true,
-                        );
-                        self.hits.push(HitRegion {
-                            rect: grp_rc,
-                            action: Action::ToggleVideoInActiveGroup(path.clone()),
-                        });
-                        right_cursor -= grp_w + 6.0;
-                    } else if self.editing_group || hovered || grp_hov {
-                        if grp_hov {
-                            self.renderer.fill_round_rect_gradient(
-                                grp_rc,
-                                5.0,
-                                p.accent_start,
-                                p.accent_mid,
-                                p.accent_end,
-                            );
-                        } else {
-                            self.renderer
-                                .fill_round_rect(grp_rc, 5.0, p.control_bg);
-                            self.renderer
-                                .stroke_round_rect(grp_rc, 5.0, p.control_border, 0.8);
-                        }
-                        self.renderer.draw_text(
-                            s.btn_group_pick,
-                            grp_rc,
-                            &self.renderer.font_caption,
-                            if grp_hov {
-                                p.accent_text
-                            } else {
-                                p.text_primary
-                            },
-                            true,
-                            false,
-                            true,
-                        );
-                        self.hits.push(HitRegion {
-                            rect: grp_rc,
-                            action: Action::ToggleVideoInActiveGroup(path.clone()),
-                        });
-                        right_cursor -= grp_w + 6.0;
-                    }
-                }
-
-                // Inline Active pill (`使用中`)
-                if is_active && !is_missing {
-                    let act_w = (estimate_text_width_dip(s.badge_active) + 14.0).clamp(44.0, 64.0);
-                    let act_rc = rect(right_cursor - act_w, ry + 19.0, right_cursor, ry + 39.0);
-                    self.renderer.fill_round_rect_gradient(
-                        act_rc,
-                        5.0,
-                        p.accent_start,
-                        p.accent_mid,
-                        p.accent_end,
-                    );
-                    self.renderer.draw_text(
-                        s.badge_active,
-                        act_rc,
-                        &self.renderer.font_caption,
-                        p.accent_text,
-                        true,
-                        false,
-                        true,
-                    );
-                    right_cursor -= act_w + 6.0;
-                }
-
-                // Inline Compressed Copy pill (`副本`)
-                let is_copy =
-                    !is_missing && crate::player::transcode::is_compressed_copy_path(Path::new(path));
-                if is_copy {
-                    let copy_w = (estimate_text_width_dip(s.badge_copy) + 14.0).clamp(34.0, 54.0);
-                    let copy_rc = rect(right_cursor - copy_w, ry + 19.0, right_cursor, ry + 39.0);
-                    self.renderer
-                        .fill_round_rect(copy_rc, 5.0, p.mint_soft);
-                    self.renderer
-                        .stroke_round_rect(copy_rc, 5.0, p.accent, 0.85);
-                    self.renderer.draw_text(
-                        s.badge_copy,
-                        copy_rc,
-                        &self.renderer.font_caption,
-                        p.accent,
-                        true,
-                        false,
-                        true,
-                    );
-                    right_cursor -= copy_w + 6.0;
-                }
-
-                // Center 2-line clean typography: title (stem) + resolution/size/folder metadata
-                let text_l = thumb_rc.right + 11.0;
-                let text_r = (right_cursor - 6.0).max(text_l + 60.0);
-                let title = Path::new(path)
-                    .file_stem()
-                    .and_then(|n| n.to_str())
-                    .filter(|n| !n.is_empty())
-                    .unwrap_or(path);
-                self.renderer.draw_text(
-                    title,
-                    rect(text_l, ry + 9.0, text_r, ry + 30.0),
-                    &self.renderer.font_body_semi,
-                    if is_missing { p.danger } else { p.text_primary },
-                    false,
-                    false,
+                let cta_w = 186.0;
+                self.draw_button(
+                    rect(
+                        x + (w - cta_w) * 0.5,
+                        y + 162.0,
+                        x + (w + cta_w) * 0.5,
+                        y + 196.0,
+                    ),
+                    s.btn_pick_first,
                     true,
+                    Action::ImportVideo,
                 );
-
-                let subtitle = if is_missing {
-                    format!("{}  ·  {}", s.badge_missing, path)
-                } else {
-                    let meta = self.get_copy_hover_meta(path);
-                    let folder = Path::new(path)
-                        .parent()
-                        .and_then(|d| d.file_name())
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("");
-                    if folder.is_empty() {
-                        meta
-                    } else {
-                        format!("{}  ·  {}", meta, folder)
-                    }
-                };
-                self.renderer.draw_text(
-                    &subtitle,
-                    rect(text_l, ry + 30.0, text_r, ry + 49.0),
-                    &self.renderer.font_caption,
-                    p.text_secondary,
-                    false,
-                    false,
-                    true,
-                );
+                y += 226.0;
             }
-
-            y += list_h + 8.0;
+        } else {
+            if self.config.ui_layout == UiLayout::List {
+                y = self.draw_wallpapers_list(x, y, w, &lib, &active_path);
+            } else {
+                y = self.draw_wallpapers_grid(x, y, w, &lib, &active_path);
+            }
             let missing_n = self.missing_paths.len();
             if missing_n > 0 {
                 let clean_lbl = format!("{} ({})", s.btn_clean_missing, missing_n);
@@ -3279,6 +3000,698 @@ impl SettingsApp {
         }
 
         y
+    }
+
+    fn draw_wallpapers_list(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        lib: &[String],
+        active_path: &str,
+    ) -> f32 {
+        let p = self.palette;
+        let s = tr(self.lang);
+        const ROW_H: f32 = 58.0;
+        const THUMB_W: f32 = 80.0;
+        const THUMB_H: f32 = 45.0;
+
+        let list_h = (lib.len() as f32 * ROW_H).max(ROW_H);
+        let list_rc = rect(x, y, x + w, y + list_h);
+        self.renderer
+            .fill_glass(list_rc, 8.0, p.card_bg, p.glass_rim);
+        self.renderer
+            .stroke_round_rect(list_rc, 8.0, p.card_border, 1.0);
+
+        let (vp_top, vp_bottom) = self.body_bounds;
+        let has_active_group =
+            !self.config.active_group.is_empty() && self.config.active_group_ref().is_some();
+
+        for (i, path) in lib.iter().enumerate() {
+            let ry = y + i as f32 * ROW_H;
+            if ry + ROW_H < vp_top - 4.0 || ry > vp_bottom + 4.0 {
+                continue;
+            }
+            if i > 0 {
+                self.draw_divider(x, ry, w);
+            }
+
+            let row_rc = rect(x + 3.0, ry + 2.0, x + w - 3.0, ry + ROW_H - 2.0);
+            let is_active = !active_path.is_empty() && active_path.eq_ignore_ascii_case(path);
+            let group_order = if has_active_group {
+                self.config.active_group_video_order(path)
+            } else {
+                None
+            };
+            let is_missing = self.missing_paths.contains(path);
+            let in_vp = self.mouse_y >= vp_top && self.mouse_y <= vp_bottom;
+            let hovered = self.card_menu.is_none()
+                && in_vp
+                && pt_in_rect(self.mouse_x, self.mouse_y, row_rc);
+
+            if is_missing {
+                self.renderer.fill_round_rect(
+                    row_rc,
+                    6.0,
+                    rgba(220, 38, 38, if p.dark { 0.13 } else { 0.08 }),
+                );
+            } else if is_active {
+                self.renderer.fill_round_rect(
+                    row_rc,
+                    6.0,
+                    D2D1_COLOR_F {
+                        a: if p.dark { 0.14 } else { 0.10 },
+                        ..p.accent_start
+                    },
+                );
+                self.renderer.fill_round_rect_gradient(
+                    rect(x + 5.0, ry + 11.0, x + 8.0, ry + ROW_H - 11.0),
+                    1.5,
+                    p.accent_start,
+                    p.accent_mid,
+                    p.accent_end,
+                );
+            } else if hovered {
+                self.renderer.fill_round_rect(row_rc, 6.0, p.nav_hover);
+            }
+
+            let thumb_x = x + 13.0;
+            let thumb_y = ry + (ROW_H - THUMB_H) * 0.5;
+            let thumb_rc = rect(thumb_x, thumb_y, thumb_x + THUMB_W, thumb_y + THUMB_H);
+            if is_missing {
+                self.renderer.fill_round_rect(
+                    thumb_rc,
+                    5.5,
+                    rgba(220, 38, 38, if p.dark { 0.22 } else { 0.14 }),
+                );
+                self.renderer.draw_text(
+                    "!",
+                    thumb_rc,
+                    &self.renderer.font_title,
+                    p.danger,
+                    true,
+                    false,
+                    true,
+                );
+            } else if !self
+                .renderer
+                .draw_thumbnail_rounded(path, thumb_rc, 5.5, false, false)
+            {
+                self.renderer.fill_round_rect(thumb_rc, 5.5, p.control_bg);
+                self.renderer.draw_text(
+                    s.loading_thumb,
+                    thumb_rc,
+                    &self.renderer.font_caption,
+                    p.text_secondary,
+                    true,
+                    false,
+                    true,
+                );
+            }
+            self.renderer.stroke_round_rect(
+                thumb_rc,
+                5.5,
+                if is_missing {
+                    p.danger
+                } else if is_active {
+                    p.accent
+                } else if group_order.is_some() {
+                    p.mint_border
+                } else {
+                    p.control_border
+                },
+                if is_active || group_order.is_some() || is_missing {
+                    1.5
+                } else {
+                    0.8
+                },
+            );
+
+            self.hits.push(HitRegion {
+                rect: row_rc,
+                action: if self.editing_group && has_active_group {
+                    Action::ToggleVideoInActiveGroup(path.clone())
+                } else {
+                    Action::ApplyVideo(path.clone())
+                },
+            });
+
+            let mut right_cursor = x + w - 10.0;
+            if is_missing {
+                let del_rc = rect(right_cursor - 26.0, ry + 16.0, right_cursor, ry + 42.0);
+                let del_hov = self.card_menu.is_none()
+                    && in_vp
+                    && pt_in_rect(self.mouse_x, self.mouse_y, del_rc);
+                self.renderer.fill_round_rect(
+                    del_rc,
+                    5.5,
+                    if del_hov {
+                        rgba(220, 38, 38, 0.24)
+                    } else {
+                        p.control_bg
+                    },
+                );
+                self.renderer.draw_text(
+                    "×",
+                    del_rc,
+                    &self.renderer.font_body_semi,
+                    p.danger,
+                    true,
+                    false,
+                    true,
+                );
+                self.hits.push(HitRegion {
+                    rect: del_rc,
+                    action: Action::RemoveLibraryVideo(path.clone()),
+                });
+                right_cursor -= 32.0;
+            } else {
+                let more_rc = rect(right_cursor - 26.0, ry + 16.0, right_cursor, ry + 42.0);
+                let more_hov = self.card_menu.is_none()
+                    && in_vp
+                    && pt_in_rect(self.mouse_x, self.mouse_y, more_rc);
+                if more_hov || hovered {
+                    self.renderer.fill_round_rect(
+                        more_rc,
+                        5.5,
+                        if more_hov { p.card_hover } else { p.control_bg },
+                    );
+                    self.renderer
+                        .stroke_round_rect(more_rc, 5.5, p.control_border, 0.8);
+                }
+                self.renderer.draw_text(
+                    "⋯",
+                    more_rc,
+                    &self.renderer.font_body_semi,
+                    if more_hov {
+                        p.text_primary
+                    } else {
+                        p.text_secondary
+                    },
+                    true,
+                    false,
+                    true,
+                );
+                self.hits.push(HitRegion {
+                    rect: more_rc,
+                    action: Action::OpenCardMenu(path.clone(), more_rc.right, more_rc.bottom + 2.0),
+                });
+                right_cursor -= 32.0;
+            }
+
+            if has_active_group && !is_missing {
+                let grp_w = 56.0;
+                let grp_rc = rect(right_cursor - grp_w, ry + 17.0, right_cursor, ry + 41.0);
+                let grp_hov = self.card_menu.is_none()
+                    && in_vp
+                    && pt_in_rect(self.mouse_x, self.mouse_y, grp_rc);
+                if let Some(ord) = group_order {
+                    let lbl = format!("✓ #{}", ord);
+                    if grp_hov {
+                        self.renderer.fill_round_rect_gradient(
+                            grp_rc,
+                            5.0,
+                            p.accent_hover_start,
+                            p.accent_hover_mid,
+                            p.accent_hover_end,
+                        );
+                    } else {
+                        self.renderer.fill_round_rect_gradient(
+                            grp_rc,
+                            5.0,
+                            p.mint_start,
+                            p.mint_mid,
+                            p.mint_end,
+                        );
+                    }
+                    self.renderer.draw_text(
+                        &lbl,
+                        grp_rc,
+                        &self.renderer.font_caption,
+                        p.mint_on_fill,
+                        true,
+                        false,
+                        true,
+                    );
+                    self.hits.push(HitRegion {
+                        rect: grp_rc,
+                        action: Action::ToggleVideoInActiveGroup(path.clone()),
+                    });
+                    right_cursor -= grp_w + 6.0;
+                } else if self.editing_group || hovered || grp_hov {
+                    if grp_hov {
+                        self.renderer.fill_round_rect_gradient(
+                            grp_rc,
+                            5.0,
+                            p.accent_start,
+                            p.accent_mid,
+                            p.accent_end,
+                        );
+                    } else {
+                        self.renderer.fill_round_rect(grp_rc, 5.0, p.control_bg);
+                        self.renderer
+                            .stroke_round_rect(grp_rc, 5.0, p.control_border, 0.8);
+                    }
+                    self.renderer.draw_text(
+                        s.btn_group_pick,
+                        grp_rc,
+                        &self.renderer.font_caption,
+                        if grp_hov {
+                            p.accent_text
+                        } else {
+                            p.text_primary
+                        },
+                        true,
+                        false,
+                        true,
+                    );
+                    self.hits.push(HitRegion {
+                        rect: grp_rc,
+                        action: Action::ToggleVideoInActiveGroup(path.clone()),
+                    });
+                    right_cursor -= grp_w + 6.0;
+                }
+            }
+
+            if is_active && !is_missing {
+                let act_w = (estimate_text_width_dip(s.badge_active) + 14.0).clamp(44.0, 64.0);
+                let act_rc = rect(right_cursor - act_w, ry + 19.0, right_cursor, ry + 39.0);
+                self.renderer.fill_round_rect_gradient(
+                    act_rc,
+                    5.0,
+                    p.accent_start,
+                    p.accent_mid,
+                    p.accent_end,
+                );
+                self.renderer.draw_text(
+                    s.badge_active,
+                    act_rc,
+                    &self.renderer.font_caption,
+                    p.accent_text,
+                    true,
+                    false,
+                    true,
+                );
+                right_cursor -= act_w + 6.0;
+            }
+
+            let is_copy =
+                !is_missing && crate::player::transcode::is_compressed_copy_path(Path::new(path));
+            if is_copy {
+                let copy_w = (estimate_text_width_dip(s.badge_copy) + 14.0).clamp(34.0, 54.0);
+                let copy_rc = rect(right_cursor - copy_w, ry + 19.0, right_cursor, ry + 39.0);
+                self.renderer.fill_round_rect(copy_rc, 5.0, p.mint_soft);
+                self.renderer
+                    .stroke_round_rect(copy_rc, 5.0, p.accent, 0.85);
+                self.renderer.draw_text(
+                    s.badge_copy,
+                    copy_rc,
+                    &self.renderer.font_caption,
+                    p.accent,
+                    true,
+                    false,
+                    true,
+                );
+                right_cursor -= copy_w + 6.0;
+            }
+
+            let text_l = thumb_rc.right + 11.0;
+            let text_r = (right_cursor - 6.0).max(text_l + 60.0);
+            let title = Path::new(path)
+                .file_stem()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty())
+                .unwrap_or(path);
+            self.renderer.draw_text(
+                title,
+                rect(text_l, ry + 9.0, text_r, ry + 30.0),
+                &self.renderer.font_body_semi,
+                if is_missing { p.danger } else { p.text_primary },
+                false,
+                false,
+                true,
+            );
+
+            let subtitle = if is_missing {
+                format!("{}  ·  {}", s.badge_missing, path)
+            } else {
+                let meta = self.get_copy_hover_meta(path);
+                let folder = Path::new(path)
+                    .parent()
+                    .and_then(|d| d.file_name())
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                if folder.is_empty() {
+                    meta
+                } else {
+                    format!("{}  ·  {}", meta, folder)
+                }
+            };
+            self.renderer.draw_text(
+                &subtitle,
+                rect(text_l, ry + 30.0, text_r, ry + 49.0),
+                &self.renderer.font_caption,
+                p.text_secondary,
+                false,
+                false,
+                true,
+            );
+        }
+
+        y + list_h + 8.0
+    }
+
+    fn draw_wallpapers_grid(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        lib: &[String],
+        active_path: &str,
+    ) -> f32 {
+        let p = self.palette;
+        let s = tr(self.lang);
+        let cols = if w >= 540.0 { 3 } else { 2 };
+        let gap = 10.0;
+        let card_w = (w - gap * (cols - 1) as f32) / cols as f32;
+        let card_h = (card_w * 9.0 / 16.0).round();
+
+        let (vp_top, vp_bottom) = self.body_bounds;
+        let has_active_group =
+            !self.config.active_group.is_empty() && self.config.active_group_ref().is_some();
+
+        for (i, path) in lib.iter().enumerate() {
+            let col = i % cols;
+            let row = i / cols;
+            let cx = x + col as f32 * (card_w + gap);
+            let cy = y + row as f32 * (card_h + gap);
+            if cy + card_h < vp_top - 4.0 || cy > vp_bottom + 4.0 {
+                continue;
+            }
+            let crc = rect(cx, cy, cx + card_w, cy + card_h);
+            let is_active = !active_path.is_empty() && active_path.eq_ignore_ascii_case(path);
+            let group_order = if has_active_group {
+                self.config.active_group_video_order(path)
+            } else {
+                None
+            };
+            let is_missing = self.missing_paths.contains(path);
+            let in_vp = self.mouse_y >= vp_top && self.mouse_y <= vp_bottom;
+            let hovered = self.card_menu.is_none()
+                && in_vp
+                && pt_in_rect(self.mouse_x, self.mouse_y, crc);
+
+            let inner = rect(cx + 1.5, cy + 1.5, cx + card_w - 1.5, cy + card_h - 1.5);
+            let mut drew_thumb = false;
+            if is_missing {
+                self.renderer.fill_round_rect(
+                    inner,
+                    7.5,
+                    rgba(220, 38, 38, if p.dark { 0.14 } else { 0.09 }),
+                );
+                self.renderer.draw_text(
+                    s.badge_missing,
+                    rect(
+                        inner.left + 8.0,
+                        inner.top + 8.0,
+                        inner.right - 8.0,
+                        inner.bottom - 26.0,
+                    ),
+                    &self.renderer.font_body_semi,
+                    p.danger,
+                    true,
+                    false,
+                    true,
+                );
+            } else if self
+                .renderer
+                .draw_thumbnail_rounded(path, inner, 7.5, true, hovered)
+            {
+                drew_thumb = true;
+            } else {
+                self.renderer.fill_glass(inner, 7.5, p.card_bg, p.glass_rim);
+                self.renderer.draw_text(
+                    s.loading_thumb,
+                    inner,
+                    &self.renderer.font_small,
+                    p.text_secondary,
+                    true,
+                    false,
+                    true,
+                );
+            }
+
+            if !drew_thumb {
+                let scrim = rect(
+                    cx + 2.0,
+                    cy + card_h - 28.0,
+                    cx + card_w - 2.0,
+                    cy + card_h - 2.0,
+                );
+                self.renderer.fill_round_rect(
+                    scrim,
+                    5.0,
+                    rgba(6, 16, 30, if hovered { 0.80 } else { 0.66 }),
+                );
+            }
+
+            let fname = Path::new(path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(path);
+            self.renderer.draw_text(
+                fname,
+                rect(
+                    cx + 8.0,
+                    cy + card_h - 27.0,
+                    cx + card_w - 28.0,
+                    cy + card_h - 3.0,
+                ),
+                &self.renderer.font_small,
+                rgba(248, 250, 252, 0.96),
+                false,
+                false,
+                true,
+            );
+
+            if is_active {
+                let badge = rect(cx + 8.0, cy + 8.0, cx + 56.0, cy + 25.0);
+                self.renderer.fill_round_rect_gradient(
+                    badge,
+                    4.0,
+                    p.accent_start,
+                    p.accent_mid,
+                    p.accent_end,
+                );
+                self.renderer.draw_text(
+                    s.badge_active,
+                    badge,
+                    &self.renderer.font_caption,
+                    p.accent_text,
+                    true,
+                    false,
+                    true,
+                );
+            }
+
+            if is_active && !is_missing {
+                let glow_rc = rect(
+                    crc.left - 1.5,
+                    crc.top - 1.5,
+                    crc.right + 1.5,
+                    crc.bottom + 1.5,
+                );
+                self.renderer.stroke_round_rect(
+                    glow_rc,
+                    9.5,
+                    D2D1_COLOR_F {
+                        a: if p.dark { 0.28 } else { 0.22 },
+                        ..p.accent_end
+                    },
+                    2.5,
+                );
+            }
+            self.renderer.stroke_round_rect(
+                crc,
+                8.5,
+                if is_missing {
+                    p.danger
+                } else if self.editing_group && group_order.is_some() {
+                    p.mint_border
+                } else if is_active {
+                    p.accent
+                } else if group_order.is_some() {
+                    p.mint_border
+                } else if hovered {
+                    p.control_border
+                } else {
+                    p.card_border
+                },
+                if is_active || is_missing || group_order.is_some() {
+                    2.0
+                } else {
+                    1.0
+                },
+            );
+
+            self.hits.push(HitRegion {
+                rect: crc,
+                action: if self.editing_group && has_active_group {
+                    Action::ToggleVideoInActiveGroup(path.clone())
+                } else {
+                    Action::ApplyVideo(path.clone())
+                },
+            });
+
+            let group_badge_visible =
+                has_active_group && (group_order.is_some() || self.editing_group || hovered);
+            if has_active_group {
+                let grp_rc = rect(cx + card_w - 58.0, cy + 7.0, cx + card_w - 7.0, cy + 26.0);
+                let grp_hov = self.card_menu.is_none()
+                    && in_vp
+                    && pt_in_rect(self.mouse_x, self.mouse_y, grp_rc);
+                if let Some(ord) = group_order {
+                    let lbl = format!("✓ #{}", ord);
+                    if grp_hov {
+                        self.renderer.fill_round_rect_gradient(
+                            grp_rc,
+                            5.0,
+                            p.accent_hover_start,
+                            p.accent_hover_mid,
+                            p.accent_hover_end,
+                        );
+                    } else {
+                        self.renderer.fill_round_rect_gradient(
+                            grp_rc,
+                            5.0,
+                            p.mint_start,
+                            p.mint_mid,
+                            p.mint_end,
+                        );
+                    }
+                    self.renderer.draw_text(
+                        &lbl,
+                        grp_rc,
+                        &self.renderer.font_caption,
+                        p.mint_on_fill,
+                        true,
+                        false,
+                        true,
+                    );
+                } else if self.editing_group || hovered || grp_hov {
+                    if grp_hov {
+                        self.renderer.fill_round_rect_gradient(
+                            grp_rc,
+                            5.0,
+                            p.accent_start,
+                            p.accent_mid,
+                            p.accent_end,
+                        );
+                    } else {
+                        self.renderer
+                            .fill_round_rect(grp_rc, 5.0, rgba(20, 14, 22, 0.78));
+                    }
+                    self.renderer.draw_text(
+                        s.btn_group_pick,
+                        grp_rc,
+                        &self.renderer.font_caption,
+                        if grp_hov {
+                            p.accent_text
+                        } else {
+                            rgba(254, 248, 243, 0.95)
+                        },
+                        true,
+                        false,
+                        true,
+                    );
+                }
+                self.hits.push(HitRegion {
+                    rect: grp_rc,
+                    action: Action::ToggleVideoInActiveGroup(path.clone()),
+                });
+            }
+
+            let is_copy =
+                !is_missing && crate::player::transcode::is_compressed_copy_path(Path::new(path));
+            if is_copy {
+                let copy_w =
+                    (s.badge_copy.chars().count() as f32 * 10.5 + 14.0).clamp(34.0, 52.0);
+                let copy_r = if group_badge_visible {
+                    cx + card_w - 62.0
+                } else {
+                    cx + card_w - 7.0
+                };
+                let copy_rc = rect(copy_r - copy_w, cy + 7.0, copy_r, cy + 25.0);
+                self.renderer
+                    .fill_round_rect(copy_rc, 4.5, rgba(12, 22, 38, 0.82));
+                self.renderer
+                    .stroke_round_rect(copy_rc, 4.5, p.accent, 0.95);
+                self.renderer.draw_text(
+                    s.badge_copy,
+                    copy_rc,
+                    &self.renderer.font_caption,
+                    rgba(248, 250, 252, 0.98),
+                    true,
+                    false,
+                    true,
+                );
+
+                if hovered {
+                    let meta_txt = self.get_copy_hover_meta(path);
+                    let tag_w =
+                        (meta_txt.chars().count() as f32 * 6.8 + 14.0).clamp(92.0, card_w - 14.0);
+                    let tag_r = cx + card_w - 7.0;
+                    let tag_rc = rect(tag_r - tag_w, cy + 29.0, tag_r, cy + 48.0);
+                    self.renderer
+                        .fill_round_rect(tag_rc, 5.0, rgba(8, 16, 30, 0.90));
+                    self.renderer
+                        .stroke_round_rect(tag_rc, 5.0, p.accent, 0.9);
+                    self.renderer.draw_text(
+                        &meta_txt,
+                        tag_rc,
+                        &self.renderer.font_caption,
+                        rgba(248, 250, 252, 0.98),
+                        true,
+                        false,
+                        true,
+                    );
+                }
+            }
+
+            if !(self.editing_group && has_active_group) {
+                let del_rc = rect(
+                    cx + card_w - 24.0,
+                    cy + card_h - 24.0,
+                    cx + card_w - 6.0,
+                    cy + card_h - 6.0,
+                );
+                let del_hov = self.card_menu.is_none()
+                    && in_vp
+                    && pt_in_rect(self.mouse_x, self.mouse_y, del_rc);
+                if hovered || del_hov {
+                    if del_hov {
+                        self.renderer
+                            .fill_round_rect(del_rc, 4.0, rgba(248, 113, 113, 0.35));
+                    }
+                    self.renderer.draw_text(
+                        "×",
+                        del_rc,
+                        &self.renderer.font_body_semi,
+                        rgba(248, 250, 252, 0.9),
+                        true,
+                        false,
+                        true,
+                    );
+                }
+                self.hits.push(HitRegion {
+                    rect: del_rc,
+                    action: Action::RemoveLibraryVideo(path.clone()),
+                });
+            }
+        }
+
+        let rows = (lib.len() + cols - 1) / cols;
+        y + rows as f32 * (card_h + gap) + 4.0
     }
 
     /// Playback, Color, Pacing, Occlusion, Anti-Flash, Battery, Playlist & App Rules.
@@ -3693,62 +4106,94 @@ impl SettingsApp {
                 ),
             ];
 
-            let kpi_row_h = 30.0;
-            let kpi_card_h = kpi_row_h * 2.0;
-            let krc = rect(x, y, x + w, y + kpi_card_h);
-            self.renderer.fill_glass(krc, 8.0, p.card_bg, p.glass_rim);
-            self.renderer
-                .stroke_round_rect(krc, 8.0, p.card_border, 1.0);
-            let mid = x + w * 0.5;
-            for row in 0..2 {
-                let ry = y + row as f32 * kpi_row_h;
-                if row > 0 {
-                    self.draw_divider(x, ry, w);
-                }
+            if self.config.ui_layout == UiLayout::List {
+                let kpi_row_h = 30.0;
+                let kpi_card_h = kpi_row_h * 2.0;
+                let krc = rect(x, y, x + w, y + kpi_card_h);
+                self.renderer.fill_glass(krc, 8.0, p.card_bg, p.glass_rim);
                 self.renderer
-                    .draw_line(mid, ry + 6.0, mid, ry + kpi_row_h - 6.0, p.divider, 1.0);
+                    .stroke_round_rect(krc, 8.0, p.card_border, 1.0);
+                let mid = x + w * 0.5;
+                for row in 0..2 {
+                    let ry = y + row as f32 * kpi_row_h;
+                    if row > 0 {
+                        self.draw_divider(x, ry, w);
+                    }
+                    self.renderer
+                        .draw_line(mid, ry + 6.0, mid, ry + kpi_row_h - 6.0, p.divider, 1.0);
 
-                let (ll, lv) = &kpis[row * 2];
-                self.renderer.draw_text(
-                    ll,
-                    rect(x + 12.0, ry, x + 98.0, ry + kpi_row_h),
-                    &self.renderer.font_small,
-                    p.text_secondary,
-                    false,
-                    false,
-                    true,
-                );
-                self.renderer.draw_text(
-                    lv,
-                    rect(x + 98.0, ry, mid - 12.0, ry + kpi_row_h),
-                    &self.renderer.font_body_semi,
-                    p.text_primary,
-                    false,
-                    true,
-                    true,
-                );
+                    let (ll, lv) = &kpis[row * 2];
+                    self.renderer.draw_text(
+                        ll,
+                        rect(x + 12.0, ry, x + 98.0, ry + kpi_row_h),
+                        &self.renderer.font_small,
+                        p.text_secondary,
+                        false,
+                        false,
+                        true,
+                    );
+                    self.renderer.draw_text(
+                        lv,
+                        rect(x + 98.0, ry, mid - 12.0, ry + kpi_row_h),
+                        &self.renderer.font_body_semi,
+                        p.text_primary,
+                        false,
+                        true,
+                        true,
+                    );
 
-                let (rl, rv) = &kpis[row * 2 + 1];
-                self.renderer.draw_text(
-                    rl,
-                    rect(mid + 12.0, ry, mid + 98.0, ry + kpi_row_h),
-                    &self.renderer.font_small,
-                    p.text_secondary,
-                    false,
-                    false,
-                    true,
-                );
-                self.renderer.draw_text(
-                    rv,
-                    rect(mid + 98.0, ry, x + w - 12.0, ry + kpi_row_h),
-                    &self.renderer.font_body_semi,
-                    p.text_primary,
-                    false,
-                    true,
-                    true,
-                );
+                    let (rl, rv) = &kpis[row * 2 + 1];
+                    self.renderer.draw_text(
+                        rl,
+                        rect(mid + 12.0, ry, mid + 98.0, ry + kpi_row_h),
+                        &self.renderer.font_small,
+                        p.text_secondary,
+                        false,
+                        false,
+                        true,
+                    );
+                    self.renderer.draw_text(
+                        rv,
+                        rect(mid + 98.0, ry, x + w - 12.0, ry + kpi_row_h),
+                        &self.renderer.font_body_semi,
+                        p.text_primary,
+                        false,
+                        true,
+                        true,
+                    );
+                }
+                y += kpi_card_h + 7.0;
+            } else {
+                let gap = 7.0;
+                let kw = (w - gap * 3.0) / 4.0;
+                let kh = 40.0;
+                for (i, (lbl, val)) in kpis.iter().enumerate() {
+                    let kx = x + i as f32 * (kw + gap);
+                    let krc = rect(kx, y, kx + kw, y + kh);
+                    self.renderer.fill_glass(krc, 8.0, p.card_bg, p.glass_rim);
+                    self.renderer
+                        .stroke_round_rect(krc, 8.0, p.card_border, 1.0);
+                    self.renderer.draw_text(
+                        lbl,
+                        rect(kx + 10.0, y + 4.0, kx + kw - 8.0, y + 17.0),
+                        &self.renderer.font_caption,
+                        p.text_secondary,
+                        false,
+                        false,
+                        true,
+                    );
+                    self.renderer.draw_text(
+                        val,
+                        rect(kx + 10.0, y + 17.0, kx + kw - 8.0, y + 36.0),
+                        &self.renderer.font_body_semi,
+                        p.text_primary,
+                        false,
+                        false,
+                        true,
+                    );
+                }
+                y += kh + 7.0;
             }
-            y += kpi_card_h + 7.0;
 
             for (i, m) in tele.monitors.iter().enumerate() {
                 let mrc = rect(x, y, x + w, y + 40.0);
@@ -3823,11 +4268,11 @@ impl SettingsApp {
             y += 45.0;
         }
 
-        // Language, Theme, Installation, Autostart & Maintenance card
+        // Language, Theme, Layout, Installation, Autostart & Maintenance card
         y += 2.0;
         y = self.draw_section_label(x, y, w, s.sec_install);
         let row_h = 34.0;
-        let card_h = row_h * 2.0 + 30.0 + 34.0 + 38.0; // 170.0
+        let card_h = row_h * 3.0 + 30.0 + 34.0 + 38.0; // 204.0
         let card = rect(x, y, x + w, y + card_h);
         self.renderer.fill_glass(card, 8.0, p.card_bg, p.glass_rim);
         self.renderer
@@ -3870,8 +4315,24 @@ impl SettingsApp {
         );
         self.draw_divider(x, y + row_h * 2.0, w);
 
-        // Row 3: Install Status
-        let r2y = y + row_h * 2.0;
+        // Row 3: UI Layout Style (卡片 | 列表)
+        self.draw_inline_segmented(
+            x,
+            y + row_h * 2.0,
+            w,
+            s.lbl_ui_layout,
+            "",
+            &[
+                (s.opt_layout_grid, UiLayout::Grid),
+                (s.opt_layout_list, UiLayout::List),
+            ],
+            self.config.ui_layout,
+            Action::SetUiLayout,
+        );
+        self.draw_divider(x, y + row_h * 3.0, w);
+
+        // Row 4: Install Status
+        let r2y = y + row_h * 3.0;
         let (status_dot, status_text, is_installed) = match &self.install_status {
             InstallStatus::InstalledAndRunningFromInstallDir => (
                 p.status_active,

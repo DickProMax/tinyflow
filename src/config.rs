@@ -220,6 +220,35 @@ impl ImportResolution {
     }
 }
 
+/// Wallpapers & System page layout style selectable in System & Diag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiLayout {
+    Grid,
+    List,
+}
+
+impl Default for UiLayout {
+    fn default() -> Self {
+        Self::Grid
+    }
+}
+
+impl UiLayout {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Grid => "grid",
+            Self::List => "list",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "list" | "rows" | "compact" => Self::List,
+            _ => Self::Grid,
+        }
+    }
+}
+
 /// A user-created named wallpaper video group whose playback sequence strictly follows
 /// the order in which the user checked videos from the library (`#1 → #2 → #3...`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,6 +263,8 @@ pub struct AppConfig {
     pub language: LanguageSetting,
     /// Visual gradient theme (`Warm` = Gemini-inspired sunset prism, `Ocean` = cool flowing-water blue).
     pub ui_theme: UiThemeStyle,
+    /// Layout style for Wallpapers & System diagnostics (`Grid` cards or `List` rows).
+    pub ui_layout: UiLayout,
     /// Default video path used when `multi_monitor_mode` is Clone or a monitor has no override.
     pub video_path: String,
     /// Multi-monitor layout strategy: Clone or Independent per screen.
@@ -299,6 +330,7 @@ impl Default for AppConfig {
         Self {
             language: LanguageSetting::Auto,
             ui_theme: UiThemeStyle::Warm,
+            ui_layout: UiLayout::Grid,
             video_path: String::new(),
             multi_monitor_mode: MultiMonitorMode::Clone,
             monitor_videos: Vec::new(),
@@ -369,6 +401,7 @@ impl AppConfig {
                 match key {
                     "language" => cfg.language = LanguageSetting::from_str(val),
                     "ui_theme" => cfg.ui_theme = UiThemeStyle::from_str(val),
+                    "ui_layout" => cfg.ui_layout = UiLayout::from_str(val),
                     "video_path" => cfg.video_path = val.to_string(),
                     "multi_monitor_mode" => cfg.multi_monitor_mode = MultiMonitorMode::from_str(val),
                     "same_on_all_monitors" => {
@@ -510,6 +543,7 @@ impl AppConfig {
         out.push_str("# TinyFlow configuration (UTF-8 INI)\n");
         out.push_str(&format!("language={}\n", self.language.as_str()));
         out.push_str(&format!("ui_theme={}\n", self.ui_theme.as_str()));
+        out.push_str(&format!("ui_layout={}\n", self.ui_layout.as_str()));
         out.push_str(&format!("video_path={}\n", self.video_path));
         out.push_str(&format!(
             "multi_monitor_mode={}\n",
@@ -1099,5 +1133,14 @@ mod tests {
             assert_ne!(next, cur, "shuffle must never repeat adjacent item");
             cur = next;
         }
+    }
+
+    #[test]
+    fn ui_layout_roundtrips_grid_and_list_cleanly() {
+        assert_eq!(UiLayout::default(), UiLayout::Grid);
+        assert_eq!(UiLayout::from_str(UiLayout::Grid.as_str()), UiLayout::Grid);
+        assert_eq!(UiLayout::from_str(UiLayout::List.as_str()), UiLayout::List);
+        assert_eq!(UiLayout::from_str("LIST"), UiLayout::List);
+        assert_eq!(UiLayout::from_str("unknown"), UiLayout::Grid);
     }
 }
