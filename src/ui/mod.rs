@@ -4,7 +4,7 @@ pub mod thumbnails;
 pub mod ukiyoe_wave;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver};
@@ -178,6 +178,7 @@ struct SettingsApp {
     optimize_label: String,
     wave_phase: f32,
     oversize_prompt: Option<OversizePrompt>,
+    copy_meta: HashMap<String, String>,
     missing_paths: HashSet<String>,
     running_apps: Vec<String>,
     editing_group: bool,
@@ -366,6 +367,7 @@ pub fn run_settings_window(auto_start_daemon: bool) {
             optimize_label: String::new(),
             wave_phase: 0.0,
             oversize_prompt: None,
+            copy_meta: HashMap::new(),
             missing_paths,
             running_apps,
             editing_group: false,
@@ -736,6 +738,7 @@ impl SettingsApp {
             let mut first_out: Option<String> = None;
             for out_path in job.converted {
                 let out_str = out_path.to_string_lossy().to_string();
+                self.copy_meta.remove(&out_str.to_ascii_lowercase());
                 self.missing_paths
                     .retain(|m| !m.eq_ignore_ascii_case(&out_str));
                 self.config.add_to_library(&out_str);
@@ -764,6 +767,18 @@ impl SettingsApp {
                 self.request_repaint();
             }
         }
+    }
+
+    fn get_copy_hover_meta(&mut self, path: &str) -> String {
+        let key = path.to_ascii_lowercase();
+        if let Some(cached) = self.copy_meta.get(&key) {
+            return cached.clone();
+        }
+        let size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let (w, h) = crate::player::transcode::probe_video_dimensions(path).unwrap_or((0, 0));
+        let formatted = crate::player::transcode::format_copy_meta(w, h, size_bytes);
+        self.copy_meta.insert(key, formatted.clone());
+        formatted
     }
 
     fn selected_monitor_device(&self) -> Option<String> {
@@ -985,6 +1000,7 @@ impl SettingsApp {
             }
             Action::RemoveLibraryVideo(path) => {
                 self.config.remove_from_library(&path);
+                self.copy_meta.remove(&path.to_ascii_lowercase());
                 self.missing_paths.retain(|m| !m.eq_ignore_ascii_case(&path));
                 self.renderer
                     .prune_thumbnails(&self.config.library, BRAND_ICON_KEY);
@@ -2519,6 +2535,8 @@ impl SettingsApp {
                 });
 
                 // Top-right ordered check badge (`✓ #1`, `✓ #2`, `✓ #3` / `○ 勾选`) when a named group is active
+                let group_badge_visible =
+                    has_active_group && (group_order.is_some() || self.editing_group || hovered);
                 if has_active_group {
                     let grp_rc = rect(cx + card_w - 58.0, cy + 7.0, cx + card_w - 7.0, cy + 26.0);
                     let grp_hov = pt_in_rect(self.mouse_x, self.mouse_y, grp_rc);
@@ -2584,6 +2602,54 @@ impl SettingsApp {
                         rect: grp_rc,
                         action: Action::ToggleVideoInActiveGroup(path.clone()),
                     });
+                }
+
+                // Persistent top-right "副本" badge on all compressed/converted MP4 copies +
+                // hover-only detail tag showing exact compressed resolution & file size.
+                let is_copy =
+                    !is_missing && crate::player::transcode::is_compressed_copy_path(Path::new(path));
+                if is_copy {
+                    let copy_w = (s.badge_copy.chars().count() as f32 * 10.5 + 14.0).clamp(34.0, 52.0);
+                    let copy_r = if group_badge_visible {
+                        cx + card_w - 62.0
+                    } else {
+                        cx + card_w - 7.0
+                    };
+                    let copy_rc = rect(copy_r - copy_w, cy + 7.0, copy_r, cy + 25.0);
+                    self.renderer
+                        .fill_round_rect(copy_rc, 4.5, rgba(12, 22, 38, 0.82));
+                    self.renderer
+                        .stroke_round_rect(copy_rc, 4.5, p.accent, 0.95);
+                    self.renderer.draw_text(
+                        s.badge_copy,
+                        copy_rc,
+                        &self.renderer.font_caption,
+                        rgba(248, 250, 252, 0.98),
+                        true,
+                        false,
+                        true,
+                    );
+
+                    if hovered {
+                        let meta_txt = self.get_copy_hover_meta(path);
+                        let tag_w = (meta_txt.chars().count() as f32 * 6.8 + 14.0)
+                            .clamp(92.0, card_w - 14.0);
+                        let tag_r = cx + card_w - 7.0;
+                        let tag_rc = rect(tag_r - tag_w, cy + 29.0, tag_r, cy + 48.0);
+                        self.renderer
+                            .fill_round_rect(tag_rc, 5.0, rgba(8, 16, 30, 0.90));
+                        self.renderer
+                            .stroke_round_rect(tag_rc, 5.0, p.accent, 0.9);
+                        self.renderer.draw_text(
+                            &meta_txt,
+                            tag_rc,
+                            &self.renderer.font_caption,
+                            rgba(248, 250, 252, 0.98),
+                            true,
+                            false,
+                            true,
+                        );
+                    }
                 }
 
                 // Subtle hover delete button on bottom-right scrim (hidden while picking group order to avoid misclicks)
@@ -2659,9 +2725,9 @@ impl SettingsApp {
         let s = tr(self.lang);
         let row_h = 34.0;
 
-        // Section 1: Display, Color, Pacing & Compression Resolution (5 rows)
+        // Section 1: Display, Color & Pacing (4 rows)
         y = self.draw_section_label(x, y, w, s.sec_playback);
-        let grp1 = rect(x, y, x + w, y + row_h * 5.0);
+        let grp1 = rect(x, y, x + w, y + row_h * 4.0);
         self.renderer.fill_glass(grp1, 8.0, self.palette.card_bg, self.palette.glass_rim);
         self.renderer
             .stroke_round_rect(grp1, 8.0, self.palette.card_border, 1.0);
@@ -2732,24 +2798,7 @@ impl SettingsApp {
             self.config.dim_percent,
             Action::SetDimPercent,
         );
-        self.draw_divider(x, y + row_h * 4.0, w);
-
-        self.draw_inline_segmented(
-            x,
-            y + row_h * 4.0,
-            w,
-            s.lbl_import_res,
-            s.sub_import_res,
-            &[
-                ("720p", ImportResolution::P720),
-                ("1080p", ImportResolution::P1080),
-                (s.opt_res_2k_rec, ImportResolution::P1440),
-                (s.opt_res_orig, ImportResolution::Original),
-            ],
-            self.config.import_resolution,
-            Action::SetImportResolution,
-        );
-        y += row_h * 5.0 + 7.0;
+        y += row_h * 4.0 + 7.0;
 
         // Section 2: Occlusion Hibernate, Anti-Flash & Hotkeys (4 rows)
         y = self.draw_section_label(x, y, w, s.sec_occlusion);

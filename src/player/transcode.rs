@@ -807,6 +807,37 @@ pub fn strip_resolution_suffix(stem: &str) -> &str {
     stem
 }
 
+/// Returns `true` if `path` is a TinyFlow-generated compressed/converted MP4 copy
+/// (either saved inside `TinyFlow\optimized\` or carrying a TinyFlow conversion suffix
+/// `_720p` / `_1080p` / `_2k` / `_orig` / `_eco` / `_copy`).
+pub fn is_compressed_copy_path(path: &Path) -> bool {
+    let lower_full = path.to_string_lossy().to_ascii_lowercase();
+    if lower_full.contains(r"\tinyflow\optimized\") {
+        return true;
+    }
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = stem.to_ascii_lowercase();
+    ["_720p", "_1080p", "_2k", "_orig", "_eco", "_copy"]
+        .iter()
+        .any(|suf| lower.ends_with(suf) && lower.len() > suf.len())
+}
+
+/// Formats compressed copy resolution & file size cleanly for the hover detail tag.
+pub fn format_copy_meta(w: u32, h: u32, size_bytes: u64) -> String {
+    let size_str = if size_bytes >= 1024 * 1024 {
+        format!("{:.1} MB", size_bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{} KB", (size_bytes / 1024).max(1))
+    };
+    if w >= 2 && h >= 2 {
+        format!("{}×{} · {}", w, h, size_str)
+    } else {
+        size_str
+    }
+}
+
 /// Computes orientation-aware, even-aligned H.264 target dimensions & bitrate for an `ImportResolution`.
 pub fn compute_target_size_for_preset(
     src_w: u32,
@@ -947,5 +978,24 @@ mod tests {
         assert!((p.fraction() - 0.75).abs() < 0.001);
         p.set_file_progress(1, 1.0);
         assert!((p.fraction() - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn detects_compressed_copy_paths_and_formats_hover_meta() {
+        assert!(is_compressed_copy_path(Path::new(r"D:\app\scene_2k.mp4")));
+        assert!(is_compressed_copy_path(Path::new(r"D:\app\scene_1080p.mp4")));
+        assert!(is_compressed_copy_path(Path::new(r"D:\app\scene_720p.mp4")));
+        assert!(is_compressed_copy_path(Path::new(r"D:\app\scene_orig.mp4")));
+        assert!(is_compressed_copy_path(Path::new(r"D:\app\scene_2k_copy.mp4")));
+        assert!(is_compressed_copy_path(Path::new(
+            r"C:\Users\1\AppData\Local\TinyFlow\optimized\foo_eco.mp4"
+        )));
+        assert!(!is_compressed_copy_path(Path::new(r"D:\app\original_wallpaper.mp4")));
+
+        assert_eq!(
+            format_copy_meta(2560, 1086, 9_221_186),
+            "2560×1086 · 8.8 MB"
+        );
+        assert_eq!(format_copy_meta(1280, 720, 512 * 1024), "1280×720 · 512 KB");
     }
 }
