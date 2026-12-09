@@ -23,7 +23,8 @@ use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE,
+    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_CONTROL, VK_ESCAPE,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -32,10 +33,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
     SetWindowPos, ShowWindow, TranslateMessage, HICON, HTCLIENT, ICON_BIG, ICON_SMALL, IDC_ARROW,
     IDC_HAND, MINMAXINFO, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, WA_INACTIVE,
-    WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW,
-    WS_EX_ACCEPTFILES, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
+    WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE,
+    WM_TIMER, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::config::{
@@ -152,6 +153,13 @@ struct TranscodeJobResult {
     was_import: bool,
 }
 
+#[derive(Clone, Copy)]
+struct ScrollbarGeom {
+    track_rect: D2D_RECT_F,
+    thumb_top: f32,
+    thumb_h: f32,
+}
+
 struct SettingsApp {
     hwnd: HWND,
     renderer: D2DRenderer,
@@ -186,6 +194,10 @@ struct SettingsApp {
     tracking_mouse_leave: bool,
     last_hover_idx: Option<usize>,
     body_bounds: (f32, f32),
+    scrollbar: Option<ScrollbarGeom>,
+    dragging_scrollbar: bool,
+    drag_grab_offset: f32,
+    scrollbar_hovered: bool,
 }
 
 /// Modal dialogs and OS-blocking tasks MUST execute outside `SETTINGS_APP`'s `RefCell` borrow,
@@ -375,6 +387,10 @@ pub fn run_settings_window(auto_start_daemon: bool) {
             tracking_mouse_leave: false,
             last_hover_idx: None,
             body_bounds: (HEADER_H, DEFAULT_H_DIP as f32 - STATUS_BAR_H),
+            scrollbar: None,
+            dragging_scrollbar: false,
+            drag_grab_offset: 0.0,
+            scrollbar_hovered: false,
         };
         app.render();
 
@@ -1318,14 +1334,45 @@ impl SettingsApp {
         }
 
         if self.max_scroll > 4.0 {
-            let track_h = body_h - 16.0;
-            let thumb_h = ((body_h / total_h) * track_h).clamp(24.0, track_h);
-            let thumb_y = body_top + 8.0 + (self.scroll_y / self.max_scroll) * (track_h - thumb_h);
-            self.renderer.fill_round_rect(
-                rect(w - 7.0, thumb_y, w - 3.5, thumb_y + thumb_h),
-                2.0,
-                self.palette.control_border,
-            );
+            let track_top = body_top + 6.0;
+            let track_h = (body_h - 12.0).max(24.0);
+            let thumb_h = ((body_h / total_h) * track_h).clamp(28.0, track_h);
+            let travel = (track_h - thumb_h).max(1.0);
+            let thumb_y = track_top + (self.scroll_y / self.max_scroll) * travel;
+            let track_rect = rect(w - 13.0, track_top, w - 1.0, track_top + track_h);
+            self.scrollbar = Some(ScrollbarGeom {
+                track_rect,
+                thumb_top: thumb_y,
+                thumb_h,
+            });
+            let active = self.dragging_scrollbar || self.scrollbar_hovered;
+            if active {
+                // Subtle Fluent hover trough
+                self.renderer.fill_round_rect(
+                    rect(w - 10.0, track_top, w - 2.0, track_top + track_h),
+                    4.0,
+                    rgba(148, 163, 184, if self.palette.dark { 0.14 } else { 0.16 }),
+                );
+                self.renderer.fill_round_rect(
+                    rect(w - 9.0, thumb_y, w - 2.5, thumb_y + thumb_h),
+                    3.25,
+                    if self.dragging_scrollbar {
+                        self.palette.accent
+                    } else {
+                        self.palette.text_secondary
+                    },
+                );
+            } else {
+                self.renderer.fill_round_rect(
+                    rect(w - 7.5, thumb_y, w - 3.0, thumb_y + thumb_h),
+                    2.25,
+                    self.palette.control_border,
+                );
+            }
+        } else {
+            self.scrollbar = None;
+            self.dragging_scrollbar = false;
+            self.scrollbar_hovered = false;
         }
 
         unsafe {
@@ -4102,7 +4149,10 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             WM_SETCURSOR => {
                 if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
-                    let cursor_id = if app.last_hover_idx.is_some() {
+                    let cursor_id = if app.last_hover_idx.is_some()
+                        || app.scrollbar_hovered
+                        || app.dragging_scrollbar
+                    {
                         IDC_HAND
                     } else {
                         IDC_ARROW
@@ -4132,6 +4182,27 @@ unsafe extern "system" fn settings_wnd_proc(
                 let scale = 96.0 / app.renderer.dpi;
                 app.mouse_x = px * scale;
                 app.mouse_y = py * scale;
+
+                if app.dragging_scrollbar {
+                    if let Some(sb) = app.scrollbar {
+                        let track_h = sb.track_rect.bottom - sb.track_rect.top;
+                        let new_scroll = compute_scroll_from_drag(
+                            app.mouse_y,
+                            sb.track_rect.top,
+                            track_h,
+                            sb.thumb_h,
+                            app.drag_grab_offset,
+                            app.max_scroll,
+                        );
+                        if (new_scroll - app.scroll_y).abs() > 0.25 {
+                            app.scroll_y = new_scroll;
+                            app.active_info = None;
+                            app.request_repaint();
+                        }
+                    }
+                    return (true, None);
+                }
+
                 let mut info_dismissed = false;
                 if let Some((_, cx, cy)) = app.active_info {
                     // Matches the ±10 DIP click hitbox with a small comfort margin.
@@ -4140,24 +4211,35 @@ unsafe extern "system" fn settings_wnd_proc(
                         info_dismissed = true;
                     }
                 }
-                let hover_idx = app
-                    .hits
-                    .iter()
-                    .rposition(|h| pt_in_rect(app.mouse_x, app.mouse_y, h.rect));
+                let sb_hov = app
+                    .scrollbar
+                    .is_some_and(|sb| pt_in_rect(app.mouse_x, app.mouse_y, sb.track_rect));
+                let sb_changed = sb_hov != app.scrollbar_hovered;
+                app.scrollbar_hovered = sb_hov;
+                let hover_idx = if sb_hov {
+                    None
+                } else {
+                    app.hits
+                        .iter()
+                        .rposition(|h| pt_in_rect(app.mouse_x, app.mouse_y, h.rect))
+                };
                 let hover_changed = hover_idx != app.last_hover_idx;
                 app.last_hover_idx = hover_idx;
-                if hover_changed || info_dismissed {
+                if hover_changed || info_dismissed || sb_changed {
                     app.request_repaint();
                 }
                 true
             }
             WM_MOUSELEAVE_MSG => {
                 app.tracking_mouse_leave = false;
-                let had_state =
-                    app.last_hover_idx.is_some() || app.active_info.is_some() || app.mouse_x >= 0.0;
+                let had_state = app.last_hover_idx.is_some()
+                    || app.active_info.is_some()
+                    || app.scrollbar_hovered
+                    || app.mouse_x >= 0.0;
                 app.mouse_x = -1.0;
                 app.mouse_y = -1.0;
                 app.last_hover_idx = None;
+                app.scrollbar_hovered = false;
                 app.active_info = None;
                 if had_state {
                     app.request_repaint();
@@ -4166,9 +4248,17 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             WM_ACTIVATE => {
                 if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
-                    let had_state = app.active_info.is_some() || app.last_hover_idx.is_some();
+                    let had_state = app.active_info.is_some()
+                        || app.last_hover_idx.is_some()
+                        || app.scrollbar_hovered
+                        || app.dragging_scrollbar;
+                    if app.dragging_scrollbar {
+                        app.dragging_scrollbar = false;
+                        let _ = ReleaseCapture();
+                    }
                     app.active_info = None;
                     app.last_hover_idx = None;
+                    app.scrollbar_hovered = false;
                     app.mouse_x = -1.0;
                     app.mouse_y = -1.0;
                     app.tracking_mouse_leave = false;
@@ -4184,7 +4274,48 @@ unsafe extern "system" fn settings_wnd_proc(
                 let scale = 96.0 / app.renderer.dpi;
                 app.mouse_x = px * scale;
                 app.mouse_y = py * scale;
+                if let Some(sb) = app.scrollbar {
+                    if pt_in_rect(app.mouse_x, app.mouse_y, sb.track_rect) {
+                        app.active_info = None;
+                        app.dragging_scrollbar = true;
+                        let on_thumb =
+                            app.mouse_y >= sb.thumb_top && app.mouse_y <= sb.thumb_top + sb.thumb_h;
+                        if on_thumb {
+                            app.drag_grab_offset = app.mouse_y - sb.thumb_top;
+                        } else {
+                            // Clicked on empty track: jump thumb center immediately to pointer & drag.
+                            app.drag_grab_offset = sb.thumb_h * 0.5;
+                            let track_h = sb.track_rect.bottom - sb.track_rect.top;
+                            app.scroll_y = compute_scroll_from_drag(
+                                app.mouse_y,
+                                sb.track_rect.top,
+                                track_h,
+                                sb.thumb_h,
+                                app.drag_grab_offset,
+                                app.max_scroll,
+                            );
+                        }
+                        let _ = SetCapture(hwnd);
+                        app.request_repaint();
+                        return (true, None);
+                    }
+                }
                 deferred_task = app.handle_click();
+                true
+            }
+            WM_LBUTTONUP => {
+                if app.dragging_scrollbar {
+                    app.dragging_scrollbar = false;
+                    let _ = ReleaseCapture();
+                    app.request_repaint();
+                }
+                true
+            }
+            WM_CAPTURECHANGED => {
+                if app.dragging_scrollbar {
+                    app.dragging_scrollbar = false;
+                    app.request_repaint();
+                }
                 true
             }
             WM_KEYDOWN => {
@@ -4299,6 +4430,23 @@ unsafe extern "system" fn settings_wnd_proc(
     } else {
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
+}
+
+fn compute_scroll_from_drag(
+    mouse_y: f32,
+    track_top: f32,
+    track_h: f32,
+    thumb_h: f32,
+    grab_offset: f32,
+    max_scroll: f32,
+) -> f32 {
+    if max_scroll <= 0.0 {
+        return 0.0;
+    }
+    let travel = (track_h - thumb_h).max(1.0);
+    let desired_thumb_top = mouse_y - grab_offset;
+    let frac = ((desired_thumb_top - track_top) / travel).clamp(0.0, 1.0);
+    frac * max_scroll
 }
 
 #[cfg(test)]
@@ -4421,5 +4569,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn scrollbar_drag_maps_top_mid_bottom_and_clamps_cleanly() {
+        // track_top=50, track_h=400, thumb_h=80 -> travel=320, max_scroll=640
+        assert_eq!(compute_scroll_from_drag(50.0, 50.0, 400.0, 80.0, 0.0, 640.0), 0.0);
+        assert_eq!(compute_scroll_from_drag(210.0, 50.0, 400.0, 80.0, 0.0, 640.0), 320.0);
+        assert_eq!(compute_scroll_from_drag(370.0, 50.0, 400.0, 80.0, 0.0, 640.0), 640.0);
+        // Grabbed at thumb center (offset=40): mouse_y=250 -> thumb_top=210 -> 50%
+        assert_eq!(compute_scroll_from_drag(250.0, 50.0, 400.0, 80.0, 40.0, 640.0), 320.0);
+        // Out-of-bounds drags clamp cleanly to [0, max_scroll]
+        assert_eq!(compute_scroll_from_drag(-100.0, 50.0, 400.0, 80.0, 20.0, 640.0), 0.0);
+        assert_eq!(compute_scroll_from_drag(999.0, 50.0, 400.0, 80.0, 20.0, 640.0), 640.0);
     }
 }
