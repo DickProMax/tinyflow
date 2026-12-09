@@ -851,14 +851,13 @@ impl D2DRenderer {
         true
     }
 
-    /// Draws a cover-cropped video thumbnail clipped cleanly to a true rounded rectangle,
-    /// overlaid with a smooth vertical deep-ocean bottom gradient scrim for crisp filename legibility.
+    /// Draws a cover-cropped video thumbnail clipped cleanly to a true rounded rectangle
+    /// with crisp high-quality cubic filtering (used for bright list-row mini previews).
     pub fn draw_thumbnail_rounded(
         &self,
         path: &str,
         dst: D2D_RECT_F,
         radius: f32,
-        hovered: bool,
     ) -> bool {
         let key_lower = path.to_ascii_lowercase();
         let Some(bmp) = self.bitmaps.get(&key_lower) else {
@@ -925,59 +924,6 @@ impl D2DRenderer {
                 Some(&src),
                 None,
             );
-
-            // Smooth vertical ocean-slate bottom fade scrim (replaces harsh solid rectangle)
-            let scrim_top = (dst.bottom - 44.0).max(dst.top);
-            let scrim_stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: D2D1_COLOR_F {
-                        r: 0.02,
-                        g: 0.06,
-                        b: 0.12,
-                        a: 0.0,
-                    },
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 0.52,
-                    color: D2D1_COLOR_F {
-                        r: 0.02,
-                        g: 0.06,
-                        b: 0.12,
-                        a: if hovered { 0.62 } else { 0.48 },
-                    },
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: D2D1_COLOR_F {
-                        r: 0.02,
-                        g: 0.05,
-                        b: 0.11,
-                        a: if hovered { 0.88 } else { 0.78 },
-                    },
-                },
-            ];
-            if let Some(grad) = self.make_linear_gradient(
-                D2D_POINT_2F {
-                    x: dst.left,
-                    y: scrim_top,
-                },
-                D2D_POINT_2F {
-                    x: dst.left,
-                    y: dst.bottom,
-                },
-                &scrim_stops,
-            ) {
-                self.dc.FillRectangle(
-                    &D2D_RECT_F {
-                        left: dst.left,
-                        top: scrim_top,
-                        right: dst.right,
-                        bottom: dst.bottom,
-                    },
-                    &grad,
-                );
-            }
 
             if pushed {
                 self.dc.PopLayer();
