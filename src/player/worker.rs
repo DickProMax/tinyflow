@@ -50,6 +50,7 @@ struct WorkerControl {
     speed_percent: u32,
     dst_w: u32,
     dst_h: u32,
+    notify_eof: bool,
     stop: bool,
 }
 
@@ -68,6 +69,8 @@ impl MonitorPlayer {
         hwnd: HWND,
         notify_ctrl_hwnd: HWND,
         gpu_lost_msg: u32,
+        video_eof_msg: u32,
+        monitor_index: usize,
         dst_w: u32,
         dst_h: u32,
         video_path: String,
@@ -76,6 +79,7 @@ impl MonitorPlayer {
         initial_state: PlaybackState,
         fps_cap: u32,
         speed_percent: u32,
+        notify_eof: bool,
     ) -> Self {
         let control = Arc::new((
             Mutex::new(WorkerControl {
@@ -87,6 +91,7 @@ impl MonitorPlayer {
                 speed_percent: speed_percent.clamp(25, 200),
                 dst_w: dst_w.max(2),
                 dst_h: dst_h.max(2),
+                notify_eof,
                 stop: false,
             }),
             Condvar::new(),
@@ -118,6 +123,8 @@ impl MonitorPlayer {
                     HWND(hwnd_raw as *mut _),
                     HWND(notify_raw as *mut _),
                     gpu_lost_msg,
+                    video_eof_msg,
+                    monitor_index,
                     ctrl_clone,
                     tele_clone,
                 );
@@ -160,6 +167,13 @@ impl MonitorPlayer {
         }
     }
 
+    pub fn set_notify_eof(&self, notify_eof: bool) {
+        let (lock, _) = &*self.control;
+        if let Ok(mut guard) = lock.lock() {
+            guard.notify_eof = notify_eof;
+        }
+    }
+
     pub fn set_state(&self, desired_state: PlaybackState, fps_cap: u32) {
         let (lock, cvar) = &*self.control;
         if let Ok(mut guard) = lock.lock() {
@@ -197,11 +211,14 @@ fn is_device_lost(err: &windows::core::Error) -> bool {
     code == DXGI_ERROR_DEVICE_REMOVED || code == DXGI_ERROR_DEVICE_RESET
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_worker_loop(
     gpu: Arc<GpuContext>,
     hwnd: HWND,
     notify_ctrl_hwnd: HWND,
     gpu_lost_msg: u32,
+    video_eof_msg: u32,
+    monitor_index: usize,
     control: Arc<(Mutex<WorkerControl>, Condvar)>,
     telemetry: Arc<RwLock<WorkerTelemetry>>,
 ) {
@@ -388,6 +405,18 @@ fn run_worker_loop(
 
         match dec.read_next_frame(&gpu) {
             Ok(Some(frame)) => {
+                let hit_eof = dec.take_eof_reached();
+                if hit_eof && cfg.notify_eof && video_eof_msg != 0 && !notify_ctrl_hwnd.0.is_null()
+                {
+                    unsafe {
+                        let _ = PostMessageW(
+                            notify_ctrl_hwnd,
+                            video_eof_msg,
+                            WPARAM(monitor_index),
+                            LPARAM(0),
+                        );
+                    }
+                }
                 if let Err(e) = presenter.present(&gpu, &frame) {
                     consecutive_errors += 1;
                     if (is_device_lost(&e) || gpu.is_device_lost() || consecutive_errors >= 3)

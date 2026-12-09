@@ -81,6 +81,7 @@ pub struct VideoDecoder {
     pub native_fps: f32,
     pub color_space: VideoColorSpace,
     pub last_hw_decode: bool,
+    eof_reached: bool,
     sw_upload_tex: Option<ID3D11Texture2D>,
     sw_upload_w: u32,
     sw_upload_h: u32,
@@ -152,11 +153,17 @@ impl VideoDecoder {
                 native_fps: m.fps,
                 color_space: m.color_space,
                 last_hw_decode: true,
+                eof_reached: false,
                 sw_upload_tex: None,
                 sw_upload_w: 0,
                 sw_upload_h: 0,
             })
         }
+    }
+
+    /// Returns `true` (and resets the flag) if the stream reached end-of-file since the last check.
+    pub fn take_eof_reached(&mut self) -> bool {
+        std::mem::take(&mut self.eof_reached)
     }
 
     /// Reads the next video frame; seamlessly loops back to timestamp 0 at EOF (no pre-buffering).
@@ -194,6 +201,7 @@ impl VideoDecoder {
             }
 
             if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
+                self.eof_reached = true;
                 if looped_once {
                     return Ok(None);
                 }
@@ -274,6 +282,7 @@ impl VideoDecoder {
             )?;
         }
         if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
+            self.eof_reached = true;
             self.seek_to_start()?;
         }
         Ok(())

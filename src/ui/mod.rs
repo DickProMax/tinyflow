@@ -34,7 +34,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{
     is_supported_video_file, set_autostart_enabled, AppConfig, BatteryPolicy, MultiMonitorMode,
-    OcclusionMode, ScaleMode,
+    OcclusionMode, PlaylistOrder, PlaylistScheduler, ScaleMode, PLAYLIST_ON_BOOT,
+    PLAYLIST_ON_VIDEO_END,
 };
 use crate::i18n::{tr, Lang, LanguageSetting};
 use crate::icon::{create_window_icons, render_app_icon_bgra};
@@ -44,7 +45,7 @@ use crate::install::{
 };
 use crate::ipc::{self, DaemonTelemetry};
 use crate::monitor::occlusion::enumerate_running_window_apps;
-use crate::tray::{pick_executable_name, pick_video_file};
+use crate::tray::{pick_executable_name, pick_video_files};
 use renderer::D2DRenderer;
 use theme::{apply_win11_mica, is_system_dark_mode, rgba, ThemePalette};
 use thumbnails::{ThumbnailLoader, WM_THUMBNAIL_READY};
@@ -76,6 +77,10 @@ enum Action {
     SetMultiMonitorMode(MultiMonitorMode),
     ImportVideo,
     ApplyVideo(String),
+    TogglePlaylistGroup(String),
+    SelectAllToGroup,
+    ClearGroup,
+    NextInGroup,
     RemoveLibraryVideo(String),
     CleanMissingVideos,
     SetLightVideo(String),
@@ -93,6 +98,7 @@ enum Action {
     ToggleHotkeys,
     SetBatteryPolicy(BatteryPolicy),
     SetPlaylistInterval(u32),
+    SetPlaylistOrder(PlaylistOrder),
     TogglePreferIgpu,
     ToggleEcoQos,
     ToggleThemeAutoSwitch,
@@ -478,17 +484,27 @@ impl SettingsApp {
     }
 
     fn import_paths(&mut self, paths: Vec<String>) {
-        let mut imported_first = None;
+        let mut valid = Vec::new();
         for p in paths {
             if is_supported_video_file(Path::new(&p)) {
                 self.config.add_to_library(&p);
                 self.thumbs.request(&p);
-                if imported_first.is_none() {
-                    imported_first = Some(p);
-                }
+                valid.push(p);
             }
         }
-        if let Some(first) = imported_first {
+        if valid.len() > 1 {
+            // Multi-file import (file picker or drag-and-drop) automatically curates a video group!
+            for p in &valid {
+                self.config.add_to_playlist_group(p);
+            }
+            if self.config.playlist_interval_mins == 0 {
+                self.config.playlist_interval_mins = PLAYLIST_ON_VIDEO_END;
+            }
+            let first = valid.remove(0);
+            self.apply_video_to_target(first);
+            self.toast = Some(tr(self.lang).toast_group_multi_import.to_string());
+            self.request_repaint();
+        } else if let Some(first) = valid.into_iter().next() {
             self.apply_video_to_target(first);
         } else {
             self.toast = Some(tr(self.lang).toast_unsupported.to_string());
@@ -671,6 +687,42 @@ impl SettingsApp {
                 });
             }
             Action::ApplyVideo(path) => self.apply_video_to_target(path),
+            Action::TogglePlaylistGroup(path) => {
+                let added = self.config.toggle_playlist_group(&path);
+                let msg = if added {
+                    s.toast_group_added
+                } else {
+                    s.toast_group_removed
+                };
+                self.save_and_reload(msg);
+            }
+            Action::SelectAllToGroup => {
+                self.config.select_all_to_playlist_group();
+                self.save_and_reload(s.toast_saved);
+            }
+            Action::ClearGroup => {
+                self.config.clear_playlist_group();
+                self.save_and_reload(s.toast_saved);
+            }
+            Action::NextInGroup => {
+                let _ = self.config.save();
+                if ipc::send_command("NEXT").is_some() {
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                    self.config = AppConfig::load();
+                    self.telemetry = ipc::query_telemetry();
+                    self.toast = Some(s.toast_switched_next.to_string());
+                    self.request_repaint();
+                } else {
+                    let pool = self.config.active_playlist_pool();
+                    let cur = self.active_video_for_selected().to_string();
+                    let mut sched = PlaylistScheduler::new();
+                    if let Some(next) = sched.pick_next(&pool, &cur, self.config.playlist_order) {
+                        self.apply_video_to_target(next);
+                        self.toast = Some(s.toast_switched_next.to_string());
+                        self.request_repaint();
+                    }
+                }
+            }
             Action::RemoveLibraryVideo(path) => {
                 self.config.remove_from_library(&path);
                 self.missing_paths.remove(&path);
@@ -748,6 +800,17 @@ impl SettingsApp {
             }
             Action::SetPlaylistInterval(mins) => {
                 self.config.playlist_interval_mins = mins;
+                self.save_and_reload(s.toast_saved);
+            }
+            Action::SetPlaylistOrder(order) => {
+                self.config.playlist_order = order;
+                // Automatically enable end-of-video switching when picking Loop/Shuffle from Off
+                // with 2+ videos available, so clicking Random/Loop immediately takes effect!
+                if self.config.playlist_interval_mins == 0
+                    && self.config.active_playlist_pool().len() > 1
+                {
+                    self.config.playlist_interval_mins = PLAYLIST_ON_VIDEO_END;
+                }
                 self.save_and_reload(s.toast_saved);
             }
             Action::TogglePreferIgpu => {
@@ -1303,6 +1366,172 @@ impl SettingsApp {
             y += 42.0;
         }
 
+        // Compact Wallpaper Video Group Control Bar (Loop Order / Fair Shuffle / Switch Trigger / Quick Group Actions)
+        if !lib.is_empty() {
+            let grp_h = 68.0;
+            let grp_rc = rect(x, y, x + w, y + grp_h);
+            self.renderer.fill_round_rect(grp_rc, 8.0, p.card_bg);
+            self.renderer
+                .stroke_round_rect(grp_rc, 8.0, p.card_border, 1.0);
+
+            // Row 1: Group summary + Sequential/Random mode + Select All / Clear / Next
+            let grp_cnt = self.config.playlist_group.len();
+            let grp_title = if grp_cnt > 0 {
+                format!("{} ({}/{})", s.lbl_group_bar, grp_cnt, lib.len())
+            } else {
+                format!("{} ({} {})", s.lbl_group_bar, s.lbl_group_all, lib.len())
+            };
+            self.renderer.draw_text(
+                &grp_title,
+                rect(x + 12.0, y, x + 150.0, y + 34.0),
+                &self.renderer.font_body_semi,
+                p.text_primary,
+                false,
+                false,
+                true,
+            );
+
+            let order_opts = [
+                (s.opt_order_seq, PlaylistOrder::Sequential),
+                (s.opt_order_rand, PlaylistOrder::Random),
+            ];
+            let mut ox = x + 154.0;
+            let obw = 78.0;
+            for (olbl, oval) in &order_opts {
+                let brc = rect(ox, y + 5.0, ox + obw, y + 29.0);
+                let active = self.config.playlist_order == *oval;
+                let hov = pt_in_rect(self.mouse_x, self.mouse_y, brc);
+                if active {
+                    self.renderer.fill_round_rect(brc, 6.0, p.accent);
+                    self.renderer.draw_text(
+                        olbl,
+                        brc,
+                        &self.renderer.font_caption,
+                        p.accent_text,
+                        true,
+                        false,
+                        true,
+                    );
+                } else {
+                    self.renderer.fill_round_rect(
+                        brc,
+                        6.0,
+                        if hov { p.card_hover } else { p.control_bg },
+                    );
+                    self.renderer
+                        .stroke_round_rect(brc, 6.0, p.control_border, 0.9);
+                    self.renderer.draw_text(
+                        olbl,
+                        brc,
+                        &self.renderer.font_caption,
+                        p.text_primary,
+                        true,
+                        false,
+                        true,
+                    );
+                }
+                self.hits.push(HitRegion {
+                    rect: brc,
+                    action: Action::SetPlaylistOrder(*oval),
+                });
+                ox += obw + 5.0;
+            }
+
+            let next_w = 74.0;
+            let clr_w = 52.0;
+            let all_w = 52.0;
+            let next_l = x + w - 8.0 - next_w;
+            let clr_l = next_l - 5.0 - clr_w;
+            let all_l = clr_l - 5.0 - all_w;
+            self.draw_button(
+                rect(all_l, y + 5.0, all_l + all_w, y + 29.0),
+                s.btn_group_all,
+                false,
+                Action::SelectAllToGroup,
+            );
+            self.draw_button(
+                rect(clr_l, y + 5.0, clr_l + clr_w, y + 29.0),
+                s.btn_group_clear,
+                false,
+                Action::ClearGroup,
+            );
+            self.draw_button(
+                rect(next_l, y + 5.0, next_l + next_w, y + 29.0),
+                s.btn_next_now,
+                false,
+                Action::NextInGroup,
+            );
+
+            self.draw_divider(x, y + 34.0, w);
+
+            // Row 2: Switch trigger pills (Off / On End / 5m / 15m / 30m / 60m / On Boot)
+            let r2y = y + 34.0;
+            self.renderer.draw_text(
+                s.lbl_group_trigger,
+                rect(x + 12.0, r2y, x + 114.0, r2y + 34.0),
+                &self.renderer.font_small,
+                p.text_secondary,
+                false,
+                false,
+                true,
+            );
+            let triggers = [
+                (s.opt_off, 0u32),
+                (s.opt_on_video_end, PLAYLIST_ON_VIDEO_END),
+                ("5m", 5u32),
+                ("15m", 15u32),
+                ("30m", 30u32),
+                ("60m", 60u32),
+                (s.opt_on_boot, PLAYLIST_ON_BOOT),
+            ];
+            let gap_t = 4.0;
+            let t_bw = ((w - 126.0 - gap_t * (triggers.len() - 1) as f32) / triggers.len() as f32)
+                .clamp(46.0, 74.0);
+            let total_tw = t_bw * triggers.len() as f32 + gap_t * (triggers.len() - 1) as f32;
+            let mut tx = x + w - 8.0 - total_tw;
+            for (tlbl, tval) in &triggers {
+                let brc = rect(tx, r2y + 5.0, tx + t_bw, r2y + 29.0);
+                let active = self.config.playlist_interval_mins == *tval;
+                let hov = pt_in_rect(self.mouse_x, self.mouse_y, brc);
+                if active {
+                    self.renderer.fill_round_rect(brc, 6.0, p.accent);
+                    self.renderer.draw_text(
+                        tlbl,
+                        brc,
+                        &self.renderer.font_caption,
+                        p.accent_text,
+                        true,
+                        false,
+                        true,
+                    );
+                } else {
+                    self.renderer.fill_round_rect(
+                        brc,
+                        6.0,
+                        if hov { p.card_hover } else { p.control_bg },
+                    );
+                    self.renderer
+                        .stroke_round_rect(brc, 6.0, p.control_border, 0.9);
+                    self.renderer.draw_text(
+                        tlbl,
+                        brc,
+                        &self.renderer.font_caption,
+                        p.text_primary,
+                        true,
+                        false,
+                        true,
+                    );
+                }
+                self.hits.push(HitRegion {
+                    rect: brc,
+                    action: Action::SetPlaylistInterval(*tval),
+                });
+                tx += t_bw + gap_t;
+            }
+
+            y += grp_h + 10.0;
+        }
+
         if lib.is_empty() {
             // First-run 3-step onboarding dropzone
             let card = rect(x, y, x + w, y + 216.0);
@@ -1386,6 +1615,7 @@ impl SettingsApp {
                 let cy = y + row as f32 * (card_h + gap);
                 let crc = rect(cx, cy, cx + card_w, cy + card_h);
                 let is_active = !active_path.is_empty() && active_path.eq_ignore_ascii_case(path);
+                let in_group = self.config.is_in_playlist_group(path);
                 let is_missing = self.missing_paths.contains(path);
                 let is_day = !self.config.light_video_path.is_empty()
                     && self.config.light_video_path.eq_ignore_ascii_case(path);
@@ -1497,17 +1727,66 @@ impl SettingsApp {
                         p.danger
                     } else if is_active {
                         p.accent
+                    } else if in_group {
+                        rgba(20, 184, 166, 0.92)
                     } else if hovered {
                         p.control_border
                     } else {
                         p.card_border
                     },
-                    if is_active || is_missing { 1.8 } else { 1.0 },
+                    if is_active || is_missing || in_group { 1.8 } else { 1.0 },
                 );
 
                 self.hits.push(HitRegion {
                     rect: crc,
                     action: Action::ApplyVideo(path.clone()),
+                });
+
+                // Top-right playlist group membership pill (`✓ 组` / `+ 组`)
+                let grp_rc = rect(cx + card_w - 50.0, cy + 7.0, cx + card_w - 7.0, cy + 25.0);
+                let grp_hov = pt_in_rect(self.mouse_x, self.mouse_y, grp_rc);
+                if in_group {
+                    self.renderer.fill_round_rect(
+                        grp_rc,
+                        4.0,
+                        if grp_hov {
+                            rgba(13, 148, 136, 0.98)
+                        } else {
+                            rgba(20, 184, 166, 0.92)
+                        },
+                    );
+                    self.renderer.draw_text(
+                        s.btn_group_in,
+                        grp_rc,
+                        &self.renderer.font_caption,
+                        rgba(255, 255, 255, 1.0),
+                        true,
+                        false,
+                        true,
+                    );
+                } else if hovered || grp_hov || !self.config.playlist_group.is_empty() {
+                    self.renderer.fill_round_rect(
+                        grp_rc,
+                        4.0,
+                        if grp_hov {
+                            rgba(14, 165, 233, 0.88)
+                        } else {
+                            rgba(15, 23, 42, 0.72)
+                        },
+                    );
+                    self.renderer.draw_text(
+                        s.btn_group_add,
+                        grp_rc,
+                        &self.renderer.font_caption,
+                        rgba(248, 250, 252, 0.95),
+                        true,
+                        false,
+                        true,
+                    );
+                }
+                self.hits.push(HitRegion {
+                    rect: grp_rc,
+                    action: Action::TogglePlaylistGroup(path.clone()),
                 });
 
                 // Subtle hover delete button on bottom-right scrim
@@ -1731,9 +2010,9 @@ impl SettingsApp {
         );
         y += row_h * 4.0 + 10.0;
 
-        // Section 3: Battery, Day/Night & Playlist (4 rows)
+        // Section 3: Battery, Day/Night & Playlist Group (5 rows)
         y = self.draw_section_label(x, y, w, s.sec_laptop_auto);
-        let grp3 = rect(x, y, x + w, y + row_h * 4.0);
+        let grp3 = rect(x, y, x + w, y + row_h * 5.0);
         self.renderer.fill_round_rect(grp3, 9.0, self.palette.card_bg);
         self.renderer
             .stroke_round_rect(grp3, 9.0, self.palette.card_border, 1.0);
@@ -1763,19 +2042,36 @@ impl SettingsApp {
             s.sub_playlist,
             &[
                 (s.opt_off, 0u32),
+                (s.opt_on_video_end, PLAYLIST_ON_VIDEO_END),
+                ("5m", 5u32),
                 ("15m", 15u32),
                 ("30m", 30u32),
                 ("60m", 60u32),
-                (s.opt_on_boot, 1440u32),
+                (s.opt_on_boot, PLAYLIST_ON_BOOT),
             ],
             self.config.playlist_interval_mins,
             Action::SetPlaylistInterval,
         );
         self.draw_divider(x, y + row_h * 2.0, w);
 
-        self.draw_paired_toggles(
+        self.draw_inline_segmented(
             x,
             y + row_h * 2.0,
+            w,
+            s.lbl_playlist_order,
+            s.sub_playlist_order,
+            &[
+                (s.opt_order_seq, PlaylistOrder::Sequential),
+                (s.opt_order_rand, PlaylistOrder::Random),
+            ],
+            self.config.playlist_order,
+            Action::SetPlaylistOrder,
+        );
+        self.draw_divider(x, y + row_h * 3.0, w);
+
+        self.draw_paired_toggles(
+            x,
+            y + row_h * 3.0,
             w,
             (
                 s.tog_prefer_igpu,
@@ -1784,10 +2080,10 @@ impl SettingsApp {
             ),
             (s.tog_eco_qos, self.config.eco_qos, Action::ToggleEcoQos),
         );
-        self.draw_divider(x, y + row_h * 3.0, w);
+        self.draw_divider(x, y + row_h * 4.0, w);
 
-        // Row 4: Win11 Light/Dark theme auto-switch toggle (left) + Open config folder (right)
-        let r4y = y + row_h * 3.0;
+        // Row 5: Win11 Light/Dark theme auto-switch toggle (left) + Day/Night summary (right)
+        let r4y = y + row_h * 4.0;
         let p = self.palette;
         let mid = x + w * 0.56;
         let theme_rc = rect(x + 4.0, r4y + 2.0, mid - 4.0, r4y + row_h - 2.0);
@@ -1827,7 +2123,7 @@ impl SettingsApp {
             true,
             true,
         );
-        y += row_h * 4.0 + 10.0;
+        y += row_h * 5.0 + 10.0;
 
         // Section 4: Zero-INI Graphical Per-App Rules (Blacklist & Whitelist + Running Apps + .exe Picker)
         y = self.draw_section_label(x, y, w, s.sec_app_rules);
@@ -2364,7 +2660,11 @@ impl SettingsApp {
         make_action: fn(T) -> Action,
     ) {
         let p = self.palette;
-        let seg_area_w = (w * 0.56).clamp(260.0, 410.0);
+        let seg_area_w = if options.len() >= 6 {
+            (w * 0.62).clamp(290.0, 460.0)
+        } else {
+            (w * 0.56).clamp(260.0, 410.0)
+        };
         let left_max = x + w - seg_area_w - 16.0;
 
         self.renderer.draw_text(
@@ -2679,11 +2979,12 @@ unsafe fn run_deferred_ui_task(task: DeferredUiTask) {
 
     match task {
         DeferredUiTask::PickVideo { hwnd, lang } => {
-            if let Some(path) = pick_video_file(hwnd, lang) {
+            let paths = pick_video_files(hwnd, lang);
+            if !paths.is_empty() {
                 SETTINGS_APP.with(|cell| {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(app) = borrow.as_mut() {
-                            app.apply_video_to_target(path);
+                            app.import_paths(paths);
                         }
                     }
                 });

@@ -36,7 +36,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_SETTINGCHANGE, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_OVERLAPPED,
 };
 
-use config::{AppConfig, MultiMonitorMode};
+use config::{
+    AppConfig, MultiMonitorMode, PlaylistScheduler, PLAYLIST_ON_BOOT, PLAYLIST_ON_VIDEO_END,
+};
 use desktop::host::{probe_desktop_anchor, DesktopTopology, HostHealth, WallpaperHostWindow};
 use desktop::static_wall::{
     capture_original_wallpaper, restore_original_wallpaper, sync_first_frames_async,
@@ -60,6 +62,7 @@ use ui::theme::is_system_dark_mode;
 const CTRL_CLASS: PCWSTR = w!("TinyFlowControllerWindow");
 const WM_IPC_WAKE: u32 = WM_APP + 20;
 const WM_GPU_LOST: u32 = WM_APP + 21;
+const WM_VIDEO_EOF: u32 = WM_APP + 22;
 
 const TIMER_TELEMETRY: usize = 1;
 const TIMER_OCCLUSION_DEBOUNCE: usize = 2;
@@ -101,6 +104,8 @@ struct DaemonState {
     system_dark: bool,
     last_static_synced: String,
     last_gpu_recovery: Option<Instant>,
+    playlist_scheduler: PlaylistScheduler,
+    last_eof_advance: Option<Instant>,
 }
 
 /// Modal Win32 actions (`TrackPopupMenu`, `IFileOpenDialog::Show`) MUST run outside `DAEMON`'s
@@ -335,11 +340,17 @@ fn run_daemon(silent: bool) {
         }
 
         let mut config = AppConfig::load();
-        // Playlist "On Boot" rotation (1440 sentinel) advances to next video on each startup.
-        if config.playlist_interval_mins == 1440 && config.library.len() > 1 {
-            if let Some(next) = config.next_library_video(&config.video_path) {
-                config.video_path = next;
-                let _ = config.save();
+        let mut playlist_scheduler = PlaylistScheduler::new();
+        // Playlist "On Boot" rotation advances using the active video group & sequential/random order.
+        if config.playlist_interval_mins == PLAYLIST_ON_BOOT {
+            let pool = config.active_playlist_pool();
+            if pool.len() > 1 {
+                if let Some(next) =
+                    playlist_scheduler.pick_next(&pool, &config.video_path, config.playlist_order)
+                {
+                    config.video_path = next;
+                    let _ = config.save();
+                }
             }
         }
 
@@ -421,6 +432,8 @@ fn run_daemon(silent: bool) {
             system_dark,
             last_static_synced: String::new(),
             last_gpu_recovery: None,
+            playlist_scheduler,
+            last_eof_advance: None,
         };
         state.sync_hotkeys();
         state.sync_playlist_timer();
@@ -487,16 +500,23 @@ fn build_monitor_slots(
         PlaybackState::Active
     };
 
-    for desc in monitors {
+    let eof_enabled = config.playlist_interval_mins == PLAYLIST_ON_VIDEO_END
+        && config.active_playlist_pool().len() > 1;
+
+    for (idx, desc) in monitors.into_iter().enumerate() {
         if let Ok(host) = WallpaperHostWindow::create(&anchor, &desc) {
             let video = config
                 .video_for_monitor(&desc.device_name, system_dark)
                 .to_string();
+            let slot_eof = eof_enabled
+                && (config.multi_monitor_mode == MultiMonitorMode::Independent || idx == 0);
             let player = MonitorPlayer::spawn(
                 Arc::clone(gpu),
                 host.hwnd,
                 ctrl_hwnd,
                 WM_GPU_LOST,
+                WM_VIDEO_EOF,
+                idx,
                 desc.width() as u32,
                 desc.height() as u32,
                 video,
@@ -505,6 +525,7 @@ fn build_monitor_slots(
                 initial_state,
                 config.fps_cap,
                 config.speed_percent,
+                slot_eof,
             );
             slots.push(MonitorSlot {
                 desc,
@@ -545,9 +566,10 @@ impl DaemonState {
     }
 
     fn sync_playlist_timer(&mut self) {
-        let desired = if self.config.playlist_interval_mins > 0
-            && self.config.playlist_interval_mins < 1440
-            && self.config.library.len() > 1
+        let pool_len = self.config.active_playlist_pool().len();
+        let desired = if self.config.playlist_interval_mins > PLAYLIST_ON_VIDEO_END
+            && self.config.playlist_interval_mins < PLAYLIST_ON_BOOT
+            && pool_len > 1
         {
             self.config.playlist_interval_mins
         } else {
@@ -557,11 +579,19 @@ impl DaemonState {
             unsafe {
                 let _ = KillTimer(self.ctrl_hwnd, TIMER_PLAYLIST);
                 if desired > 0 {
-                    let ms = (desired as u32).saturating_mul(60_000);
+                    let ms = desired.saturating_mul(60_000);
                     let _ = SetTimer(self.ctrl_hwnd, TIMER_PLAYLIST, ms, None);
                 }
             }
             self.playlist_timer_mins = desired;
+        }
+
+        let eof_enabled =
+            self.config.playlist_interval_mins == PLAYLIST_ON_VIDEO_END && pool_len > 1;
+        for (idx, slot) in self.slots.iter().enumerate() {
+            let slot_eof = eof_enabled
+                && (self.config.multi_monitor_mode == MultiMonitorMode::Independent || idx == 0);
+            slot.player.set_notify_eof(slot_eof);
         }
     }
 
@@ -713,6 +743,8 @@ impl DaemonState {
     fn apply_config(&mut self, mut new_cfg: AppConfig) {
         let gpu_pref_changed = self.config.prefer_igpu != new_cfg.prefer_igpu;
         let eco_changed = self.config.eco_qos != new_cfg.eco_qos;
+        let group_changed = self.config.playlist_group != new_cfg.playlist_group
+            || self.config.playlist_order != new_cfg.playlist_order;
         let was_sync = self.config.sync_static_wallpaper;
         // Preserve backed-up original wallpaper if Settings wrote an older snapshot
         if new_cfg.original_static_wallpaper.is_empty()
@@ -722,6 +754,9 @@ impl DaemonState {
             new_cfg.original_static_position = self.config.original_static_position;
         }
         self.config = new_cfg;
+        if group_changed {
+            self.playlist_scheduler.reset();
+        }
 
         if was_sync && !self.config.sync_static_wallpaper {
             self.last_static_synced.clear();
@@ -998,13 +1033,69 @@ impl DaemonState {
     }
 
     fn next_wallpaper(&mut self) {
+        let pool = self.config.active_playlist_pool();
+        if pool.len() <= 1 {
+            if let Some(only) = pool.first() {
+                if !self
+                    .config
+                    .effective_global_video(self.system_dark)
+                    .eq_ignore_ascii_case(only)
+                {
+                    self.switch_global_video(only.clone());
+                }
+            }
+            return;
+        }
         let cur = self
             .config
             .effective_global_video(self.system_dark)
             .to_string();
-        if let Some(next) = self.config.next_library_video(&cur) {
+        if let Some(next) =
+            self.playlist_scheduler
+                .pick_next(&pool, &cur, self.config.playlist_order)
+        {
             self.switch_global_video(next);
         }
+    }
+
+    /// Advances the active wallpaper video group when a clip reaches EOF in `播完切换` mode.
+    fn handle_video_eof(&mut self, monitor_idx: usize) {
+        if self.config.playlist_interval_mins != PLAYLIST_ON_VIDEO_END || self.config.manual_paused
+        {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(prev) = self.last_eof_advance {
+            if now.duration_since(prev) < std::time::Duration::from_millis(1200) {
+                return;
+            }
+        }
+        let pool = self.config.active_playlist_pool();
+        if pool.len() <= 1 {
+            return;
+        }
+        self.last_eof_advance = Some(now);
+
+        if self.config.multi_monitor_mode == MultiMonitorMode::Independent {
+            if let Some(slot) = self.slots.get(monitor_idx) {
+                let dev = slot.desc.device_name.clone();
+                let cur = self
+                    .config
+                    .video_for_monitor(&dev, self.system_dark)
+                    .to_string();
+                if let Some(next) =
+                    self.playlist_scheduler
+                        .pick_next(&pool, &cur, self.config.playlist_order)
+                {
+                    self.config.set_monitor_video(&dev, next);
+                    let _ = self.config.save();
+                    let cfg = self.config.clone();
+                    self.apply_config(cfg);
+                    return;
+                }
+            }
+        }
+        self.next_wallpaper();
     }
 
     fn toggle_pause(&mut self) {
@@ -1235,6 +1326,10 @@ unsafe extern "system" fn ctrl_wnd_proc(
             }
             WM_GPU_LOST => {
                 state.recover_gpu_and_hosts();
+                true
+            }
+            WM_VIDEO_EOF => {
+                state.handle_video_eof(wparam.0);
                 true
             }
             WM_OCCLUSION_DIRTY => {

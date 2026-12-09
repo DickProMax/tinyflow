@@ -109,6 +109,32 @@ impl BatteryPolicy {
     }
 }
 
+/// Sentinel values for `AppConfig::playlist_interval_mins`.
+pub const PLAYLIST_ON_VIDEO_END: u32 = 1;
+pub const PLAYLIST_ON_BOOT: u32 = 1440;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaylistOrder {
+    Sequential,
+    Random,
+}
+
+impl PlaylistOrder {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sequential => "sequential",
+            Self::Random => "random",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "random" | "shuffle" => Self::Random,
+            _ => Self::Sequential,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppConfig {
     /// UI & tray language (`Auto` detects system language on startup; user can switch manually anytime).
@@ -151,8 +177,12 @@ pub struct AppConfig {
     pub theme_auto_switch: bool,
     pub light_video_path: String,
     pub dark_video_path: String,
-    /// Automatic playlist rotation interval in minutes (0 = off, 15, 30, 60, 1440 = on boot).
+    /// Automatic playlist rotation trigger (0 = off, 1 = on video end, 5/15/30/60 = mins, 1440 = on boot).
     pub playlist_interval_mins: u32,
+    /// Playback order for the active wallpaper group (`Sequential` loop or fair `Random` shuffle).
+    pub playlist_order: PlaylistOrder,
+    /// User-curated wallpaper video group for sequential/random rotation (empty = fallback to full library).
+    pub playlist_group: Vec<String>,
     /// Process basenames that force immediate VRAM hibernate even when windowed (e.g. `blender.exe`).
     pub force_hibernate_apps: Vec<String>,
     /// Process basenames ignored by occlusion detection (e.g. `rainmeter.exe`).
@@ -194,6 +224,8 @@ impl Default for AppConfig {
             light_video_path: String::new(),
             dark_video_path: String::new(),
             playlist_interval_mins: 0,
+            playlist_order: PlaylistOrder::Sequential,
+            playlist_group: Vec::new(),
             force_hibernate_apps: Vec::new(),
             ignore_occlusion_apps: vec![
                 "rainmeter.exe".to_string(),
@@ -274,7 +306,24 @@ impl AppConfig {
                     "light_video_path" => cfg.light_video_path = val.to_string(),
                     "dark_video_path" => cfg.dark_video_path = val.to_string(),
                     "playlist_interval_mins" => {
-                        cfg.playlist_interval_mins = val.parse().unwrap_or(0)
+                        cfg.playlist_interval_mins = match val.to_ascii_lowercase().as_str() {
+                            "eof" | "end" => PLAYLIST_ON_VIDEO_END,
+                            "boot" => PLAYLIST_ON_BOOT,
+                            _ => val.parse().unwrap_or(0),
+                        };
+                    }
+                    "playlist_order" => {
+                        cfg.playlist_order = PlaylistOrder::from_str(val);
+                    }
+                    "playlist_group" => {
+                        if !val.is_empty()
+                            && !cfg
+                                .playlist_group
+                                .iter()
+                                .any(|x| x.eq_ignore_ascii_case(val))
+                        {
+                            cfg.playlist_group.push(val.to_string());
+                        }
                     }
                     "force_hibernate_apps" => {
                         cfg.force_hibernate_apps = parse_csv(val);
@@ -380,10 +429,15 @@ impl AppConfig {
         ));
         out.push_str(&format!("light_video_path={}\n", self.light_video_path));
         out.push_str(&format!("dark_video_path={}\n", self.dark_video_path));
-        out.push_str(&format!(
-            "playlist_interval_mins={}\n",
-            self.playlist_interval_mins
-        ));
+        if self.playlist_interval_mins == PLAYLIST_ON_VIDEO_END {
+            out.push_str("playlist_interval_mins=eof\n");
+        } else {
+            out.push_str(&format!(
+                "playlist_interval_mins={}\n",
+                self.playlist_interval_mins
+            ));
+        }
+        out.push_str(&format!("playlist_order={}\n", self.playlist_order.as_str()));
         out.push_str(&format!(
             "force_hibernate_apps={}\n",
             self.force_hibernate_apps.join(",")
@@ -409,6 +463,9 @@ impl AppConfig {
         }
         for item in &self.library {
             out.push_str(&format!("library={}\n", item));
+        }
+        for item in &self.playlist_group {
+            out.push_str(&format!("playlist_group={}\n", item));
         }
 
         let path = Self::config_path();
@@ -477,27 +534,194 @@ impl AppConfig {
 
     pub fn remove_from_library(&mut self, path: &str) {
         self.library.retain(|x| !x.eq_ignore_ascii_case(path));
+        self.playlist_group
+            .retain(|x| !x.eq_ignore_ascii_case(path));
     }
 
     pub fn prune_missing_library(&mut self) -> usize {
         let before = self.library.len();
         self.library.retain(|p| Path::new(p).exists());
+        self.playlist_group.retain(|p| Path::new(p).exists());
         before.saturating_sub(self.library.len())
     }
 
-    pub fn next_library_video(&self, current: &str) -> Option<String> {
-        if self.library.is_empty() {
+    pub fn is_in_playlist_group(&self, path: &str) -> bool {
+        !path.is_empty()
+            && self
+                .playlist_group
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(path))
+    }
+
+    pub fn add_to_playlist_group(&mut self, path: &str) {
+        if path.is_empty() {
+            return;
+        }
+        self.add_to_library(path);
+        if !self.is_in_playlist_group(path) {
+            self.playlist_group.push(path.to_string());
+        }
+    }
+
+    /// Toggles `path` inside the curated wallpaper video group. Returns `true` if now included.
+    pub fn toggle_playlist_group(&mut self, path: &str) -> bool {
+        if path.is_empty() {
+            return false;
+        }
+        if self.is_in_playlist_group(path) {
+            self.playlist_group
+                .retain(|x| !x.eq_ignore_ascii_case(path));
+            false
+        } else {
+            self.add_to_library(path);
+            self.playlist_group.push(path.to_string());
+            true
+        }
+    }
+
+    pub fn select_all_to_playlist_group(&mut self) {
+        for p in self.library.clone() {
+            if Path::new(&p).exists() && !self.is_in_playlist_group(&p) {
+                self.playlist_group.push(p);
+            }
+        }
+    }
+
+    pub fn clear_playlist_group(&mut self) {
+        self.playlist_group.clear();
+    }
+
+    /// Returns the active playlist pool: user's curated `playlist_group` if non-empty,
+    /// otherwise falls back to the full `library`. Missing files on disk are skipped when
+    /// at least one existing file is available.
+    pub fn active_playlist_pool(&self) -> Vec<String> {
+        let source = if !self.playlist_group.is_empty() {
+            &self.playlist_group
+        } else {
+            &self.library
+        };
+        let existing: Vec<String> = source
+            .iter()
+            .filter(|p| Path::new(p).exists())
+            .cloned()
+            .collect();
+        if !existing.is_empty() {
+            existing
+        } else {
+            source.clone()
+        }
+    }
+}
+
+/// Zero-dependency fair Shuffle-Bag + Sequential scheduler for wallpaper video groups.
+/// Guarantees every video in the group plays once before reshuffling and never repeats
+/// the exact same video twice in a row when the group contains 2+ videos.
+pub struct PlaylistScheduler {
+    rng_state: u64,
+    played_in_cycle: Vec<String>,
+}
+
+impl PlaylistScheduler {
+    pub fn new() -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15);
+        let stack_addr = &nanos as *const u64 as u64;
+        let seed = nanos ^ stack_addr.rotate_left(17) ^ 0xA076_1D64_78BD_642F;
+        Self::with_seed(seed)
+    }
+
+    pub fn with_seed(seed: u64) -> Self {
+        Self {
+            rng_state: if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed },
+            played_in_cycle: Vec::new(),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.played_in_cycle.clear();
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        // xorshift64* (Marsaglia / Vigna) — fast, high statistical quality, zero dependencies.
+        let mut x = self.rng_state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng_state = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    pub fn pick_next(
+        &mut self,
+        pool: &[String],
+        current: &str,
+        order: PlaylistOrder,
+    ) -> Option<String> {
+        if pool.is_empty() {
             return None;
         }
-        if self.library.len() == 1 {
-            return Some(self.library[0].clone());
+        if pool.len() == 1 {
+            return Some(pool[0].clone());
         }
-        let pos = self
-            .library
-            .iter()
-            .position(|x| x.eq_ignore_ascii_case(current))
-            .unwrap_or(self.library.len() - 1);
-        Some(self.library[(pos + 1) % self.library.len()].clone())
+
+        match order {
+            PlaylistOrder::Sequential => {
+                let pos = pool
+                    .iter()
+                    .position(|x| x.eq_ignore_ascii_case(current));
+                match pos {
+                    Some(i) => Some(pool[(i + 1) % pool.len()].clone()),
+                    None => Some(pool[0].clone()),
+                }
+            }
+            PlaylistOrder::Random => {
+                // Keep only history entries still belonging to this pool.
+                self.played_in_cycle
+                    .retain(|h| pool.iter().any(|p| p.eq_ignore_ascii_case(h)));
+                if !current.is_empty()
+                    && pool.iter().any(|p| p.eq_ignore_ascii_case(current))
+                    && !self
+                        .played_in_cycle
+                        .iter()
+                        .any(|h| h.eq_ignore_ascii_case(current))
+                {
+                    self.played_in_cycle.push(current.to_string());
+                }
+
+                let mut candidates: Vec<&String> = pool
+                    .iter()
+                    .filter(|p| {
+                        !p.eq_ignore_ascii_case(current)
+                            && !self
+                                .played_in_cycle
+                                .iter()
+                                .any(|h| h.eq_ignore_ascii_case(p))
+                    })
+                    .collect();
+
+                if candidates.is_empty() {
+                    // Full shuffle cycle finished — start a fresh bag while still avoiding immediate repeat.
+                    self.played_in_cycle.clear();
+                    if !current.is_empty() && pool.iter().any(|p| p.eq_ignore_ascii_case(current)) {
+                        self.played_in_cycle.push(current.to_string());
+                    }
+                    candidates = pool
+                        .iter()
+                        .filter(|p| !p.eq_ignore_ascii_case(current))
+                        .collect();
+                }
+
+                if candidates.is_empty() {
+                    return Some(pool[0].clone());
+                }
+                let idx = (self.next_u64() as usize) % candidates.len();
+                let picked = candidates[idx].clone();
+                self.played_in_cycle.push(picked.clone());
+                Some(picked)
+            }
+        }
     }
 }
 
@@ -569,5 +793,92 @@ pub fn set_autostart_enabled(enable: bool) -> bool {
         };
         let _ = RegCloseKey(hkey);
         ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn playlist_group_overrides_library_and_cascades_removal() {
+        let mut cfg = AppConfig::default();
+        cfg.add_to_library("a.mp4");
+        cfg.add_to_library("b.mp4");
+        cfg.add_to_library("c.mp4");
+
+        // Empty custom group falls back to full library
+        assert_eq!(cfg.active_playlist_pool().len(), 3);
+
+        // Curated group restricts active rotation strictly to selected videos
+        assert!(cfg.toggle_playlist_group("a.mp4"));
+        assert!(cfg.toggle_playlist_group("c.mp4"));
+        assert_eq!(
+            cfg.active_playlist_pool(),
+            vec!["a.mp4".to_string(), "c.mp4".to_string()]
+        );
+
+        // Removing a video from library removes it from playlist_group too
+        cfg.remove_from_library("a.mp4");
+        assert!(!cfg.is_in_playlist_group("a.mp4"));
+        assert_eq!(cfg.active_playlist_pool(), vec!["c.mp4".to_string()]);
+    }
+
+    #[test]
+    fn sequential_scheduler_loops_curated_group_and_enters_from_outside() {
+        let pool = vec!["v1.mp4".into(), "v2.mp4".into(), "v3.mp4".into()];
+        let mut sched = PlaylistScheduler::with_seed(42);
+        // Outside current video enters group at index 0
+        assert_eq!(
+            sched.pick_next(&pool, "other.mp4", PlaylistOrder::Sequential),
+            Some("v1.mp4".into())
+        );
+        assert_eq!(
+            sched.pick_next(&pool, "v1.mp4", PlaylistOrder::Sequential),
+            Some("v2.mp4".into())
+        );
+        assert_eq!(
+            sched.pick_next(&pool, "v2.mp4", PlaylistOrder::Sequential),
+            Some("v3.mp4".into())
+        );
+        assert_eq!(
+            sched.pick_next(&pool, "v3.mp4", PlaylistOrder::Sequential),
+            Some("v1.mp4".into())
+        );
+    }
+
+    #[test]
+    fn random_shuffle_bag_never_repeats_adjacent_and_covers_entire_group() {
+        let pool = vec![
+            "v1.mp4".into(),
+            "v2.mp4".into(),
+            "v3.mp4".into(),
+            "v4.mp4".into(),
+        ];
+        let mut sched = PlaylistScheduler::with_seed(0xCAFE_BABE_1234_5678);
+        let mut cur = "v1.mp4".to_string();
+
+        // First 3 picks from v1 must cover {v2, v3, v4} with zero duplicates
+        let mut seen = HashSet::new();
+        seen.insert(cur.clone());
+        for _ in 0..3 {
+            let next = sched
+                .pick_next(&pool, &cur, PlaylistOrder::Random)
+                .expect("must pick next");
+            assert_ne!(next, cur, "must not repeat immediately");
+            assert!(seen.insert(next.clone()), "must cover all unplayed items before reshuffle");
+            cur = next;
+        }
+        assert_eq!(seen.len(), 4);
+
+        // Over 40 subsequent picks across multiple cycles, never repeat the exact same video consecutively
+        for _ in 0..40 {
+            let next = sched
+                .pick_next(&pool, &cur, PlaylistOrder::Random)
+                .expect("must pick next");
+            assert_ne!(next, cur, "shuffle must never repeat adjacent item");
+            cur = next;
+        }
     }
 }

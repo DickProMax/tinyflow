@@ -5,9 +5,9 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, Shell_NotifyIconW, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
-    FOS_NOCHANGEDIR, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW, SIGDN_FILESYSPATH,
+    FileOpenDialog, IFileOpenDialog, Shell_NotifyIconW, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST,
+    FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, PostMessageW,
@@ -235,7 +235,64 @@ fn write_tip(buf: &mut [u16; 128], text: &str) {
     buf[i] = 0;
 }
 
-/// Opens the native Windows 11 file picker filtered to supported hardware-decoded video formats.
+/// Opens the native Windows 11 file picker filtered to supported hardware-decoded video formats,
+/// allowing the user to select one or multiple video files (multi-select auto-adds to the video group).
+pub fn pick_video_files(owner: HWND, lang: Lang) -> Vec<String> {
+    let s = tr(lang);
+    let title_h = HSTRING::from(s.picker_title);
+    let vid_name = HSTRING::from(s.picker_videos);
+    let vid_spec = HSTRING::from("*.mp4;*.mov;*.m4v;*.mkv;*.wmv;*.webm");
+    let all_name = HSTRING::from(s.picker_all);
+    let all_spec = HSTRING::from("*.*");
+
+    unsafe {
+        let Ok(dialog): windows::core::Result<IFileOpenDialog> =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+        else {
+            return Vec::new();
+        };
+        let _ = dialog.SetTitle(&title_h);
+        let filters = [
+            COMDLG_FILTERSPEC {
+                pszName: PCWSTR(vid_name.as_ptr()),
+                pszSpec: PCWSTR(vid_spec.as_ptr()),
+            },
+            COMDLG_FILTERSPEC {
+                pszName: PCWSTR(all_name.as_ptr()),
+                pszSpec: PCWSTR(all_spec.as_ptr()),
+            },
+        ];
+        let _ = dialog.SetFileTypes(&filters);
+        let opts = dialog.GetOptions().unwrap_or_default();
+        let _ = dialog.SetOptions(
+            opts | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_ALLOWMULTISELECT,
+        );
+
+        if dialog.Show(owner).is_err() {
+            return Vec::new();
+        }
+        let Ok(results) = dialog.GetResults() else {
+            return Vec::new();
+        };
+        let count = results.GetCount().unwrap_or(0);
+        let mut out = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            if let Ok(item) = results.GetItemAt(i) {
+                if let Ok(pwstr) = item.GetDisplayName(SIGDN_FILESYSPATH) {
+                    if let Ok(path) = pwstr.to_string() {
+                        if !path.is_empty() {
+                            out.push(path);
+                        }
+                    }
+                    windows::Win32::System::Com::CoTaskMemFree(Some(pwstr.0 as *const _));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Opens the native Windows 11 single-file picker filtered to supported video formats.
 pub fn pick_video_file(owner: HWND, lang: Lang) -> Option<String> {
     let s = tr(lang);
     let title_h = HSTRING::from(s.picker_title);
