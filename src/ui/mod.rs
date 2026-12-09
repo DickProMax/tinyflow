@@ -3581,6 +3581,13 @@ unsafe extern "system" fn settings_wnd_proc(
                 let scale = 96.0 / app.renderer.dpi;
                 app.mouse_x = px * scale;
                 app.mouse_y = py * scale;
+                if let Some((_, cx, cy)) = app.active_info {
+                    let dx = app.mouse_x - cx;
+                    let dy = app.mouse_y - cy;
+                    if dx * dx + dy * dy > 11.0 * 11.0 {
+                        app.active_info = None;
+                    }
+                }
                 let hovering_hit = app
                     .hits
                     .iter()
