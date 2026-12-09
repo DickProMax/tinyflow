@@ -1,0 +1,44 @@
+name: Release Windows Single-Binary
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build single-binary release
+        run: cargo build --release --locked
+
+      - name: Package release assets and SHA256SUMS
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/tinyflow.exe dist/tinyflow-x86_64-windows.exe
+          Compress-Archive -Force -Path dist/tinyflow-x86_64-windows.exe, README.md -DestinationPath dist/tinyflow-x86_64-windows.zip
+          $h1 = (Get-FileHash dist/tinyflow-x86_64-windows.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $h2 = (Get-FileHash dist/tinyflow-x86_64-windows.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$h1  tinyflow-x86_64-windows.exe`n$h2  tinyflow-x86_64-windows.zip`n" | Set-Content -NoNewline -Encoding ascii dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/tinyflow-x86_64-windows.exe
+            dist/tinyflow-x86_64-windows.zip
+            dist/SHA256SUMS.txt
+          generate_release_notes: true

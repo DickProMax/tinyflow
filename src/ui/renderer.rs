@@ -175,12 +175,12 @@ impl D2DRenderer {
             )?;
 
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let font_title = make_font(&dwrite, 20.0, DWRITE_FONT_WEIGHT_BOLD, false)?;
-            let font_heading = make_font(&dwrite, 14.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?;
-            let font_body = make_font(&dwrite, 13.0, DWRITE_FONT_WEIGHT_NORMAL, false)?;
-            let font_body_semi = make_font(&dwrite, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?;
-            let font_small = make_font(&dwrite, 11.5, DWRITE_FONT_WEIGHT_NORMAL, false)?;
-            let font_caption = make_font(&dwrite, 11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?;
+            let font_title = make_font(&dwrite, 16.0, DWRITE_FONT_WEIGHT_BOLD, false)?;
+            let font_heading = make_font(&dwrite, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?;
+            let font_body = make_font(&dwrite, 12.5, DWRITE_FONT_WEIGHT_NORMAL, false)?;
+            let font_body_semi = make_font(&dwrite, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?;
+            let font_small = make_font(&dwrite, 11.0, DWRITE_FONT_WEIGHT_NORMAL, false)?;
+            let font_caption = make_font(&dwrite, 10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?;
 
             let mut renderer = Self {
                 _d3d: d3d,

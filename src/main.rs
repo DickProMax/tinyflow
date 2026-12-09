@@ -3,6 +3,7 @@
 mod config;
 mod desktop;
 mod icon;
+mod install;
 mod ipc;
 mod monitor;
 mod player;
@@ -78,6 +79,11 @@ thread_local! {
 }
 
 fn main() {
+    unsafe {
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        );
+    }
     let args: Vec<String> = std::env::args().collect();
 
     if let Some(pos) = args.iter().position(|a| a == "--video") {
@@ -90,6 +96,20 @@ fn main() {
                 return;
             }
         }
+    }
+
+    if args.iter().any(|a| a == "--install") {
+        let autostart = args.iter().any(|a| a == "--autostart");
+        let launch = !args.iter().any(|a| a == "--no-launch");
+        let _ = install::install_self(autostart, launch);
+        return;
+    }
+
+    if args.iter().any(|a| a == "--uninstall") {
+        let silent = args.iter().any(|a| a == "--silent");
+        let keep_cfg = args.iter().any(|a| a == "--keep-config");
+        let _ = install::uninstall_self(!keep_cfg, !silent);
+        return;
     }
 
     if args.iter().any(|a| a == "--settings") {
@@ -304,6 +324,7 @@ fn run_daemon() {
             WM_IPC_WAKE,
         );
 
+        let is_first_run = config.video_path.is_empty() && config.library.is_empty();
         let (topology, slots) = build_monitor_slots(&gpu, &config);
 
         let mut state = DaemonState {
@@ -327,6 +348,11 @@ fn run_daemon() {
         DAEMON.with(|cell| {
             *cell.borrow_mut() = Some(state);
         });
+
+        // First-run onboarding: automatically open visual settings when no wallpaper is configured yet.
+        if is_first_run {
+            launch_settings_process();
+        }
 
         let _ = SetTimer(ctrl_hwnd, TIMER_TELEMETRY, 2000, None);
 

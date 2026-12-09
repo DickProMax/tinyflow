@@ -117,6 +117,8 @@ pub struct AppConfig {
     pub autostart: bool,
     /// User manual pause toggle.
     pub manual_paused: bool,
+    /// Hide the portable-mode install prompt banner after user dismisses it.
+    pub dismiss_install_banner: bool,
 }
 
 impl Default for AppConfig {
@@ -137,6 +139,7 @@ impl Default for AppConfig {
             eco_qos: true,
             autostart: false,
             manual_paused: false,
+            dismiss_install_banner: false,
         }
     }
 }
@@ -189,6 +192,9 @@ impl AppConfig {
                     "eco_qos" => cfg.eco_qos = parse_bool(val, true),
                     "autostart" => cfg.autostart = parse_bool(val, false),
                     "manual_paused" => cfg.manual_paused = parse_bool(val, false),
+                    "dismiss_install_banner" => {
+                        cfg.dismiss_install_banner = parse_bool(val, false)
+                    }
                     "library" => {
                         if !val.is_empty() && !cfg.library.iter().any(|x| x.eq_ignore_ascii_case(val)) {
                             cfg.library.push(val.to_string());
@@ -251,6 +257,10 @@ impl AppConfig {
         out.push_str(&format!(
             "manual_paused={}\n",
             bool_str(self.manual_paused)
+        ));
+        out.push_str(&format!(
+            "dismiss_install_banner={}\n",
+            bool_str(self.dismiss_install_banner)
         ));
 
         for (dev, path) in &self.monitor_videos {
