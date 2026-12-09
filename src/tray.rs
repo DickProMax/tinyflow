@@ -1,18 +1,18 @@
 use std::path::Path;
 
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     FileOpenDialog, IFileOpenDialog, Shell_NotifyIconW, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
-    SIGDN_FILESYSPATH,
+    FOS_NOCHANGEDIR, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, SetForegroundWindow,
-    SetMenuDefaultItem, TrackPopupMenu, HICON, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP,
+    AppendMenuW, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, PostMessageW,
+    SetForegroundWindow, SetMenuDefaultItem, TrackPopupMenu, HICON, MF_CHECKED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_NULL,
 };
 
 use crate::i18n::{tr, Lang};
@@ -100,103 +100,109 @@ impl TrayIcon {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
         }
     }
+}
 
-    pub fn show_context_menu(
-        &self,
-        lang: Lang,
-        is_paused: bool,
-        library: &[String],
-        active_video: &str,
-    ) {
-        let s = tr(lang);
-        unsafe {
-            let Ok(menu) = CreatePopupMenu() else {
-                return;
-            };
-            let _ = AppendMenuW(
-                menu,
-                MF_STRING,
-                CMD_OPEN_SETTINGS,
-                &HSTRING::from(s.tray_open_settings),
-            );
-            let _ = SetMenuDefaultItem(menu, CMD_OPEN_SETTINGS as u32, 0);
-            let _ = AppendMenuW(
-                menu,
-                MF_STRING,
-                CMD_PICK_VIDEO,
-                &HSTRING::from(s.tray_pick_video),
-            );
+/// Displays the native Win32 tray context menu.
+/// MUST be invoked with no `RefCell` borrow held on the controller window's state because
+/// `TrackPopupMenu` runs a modal Win32 message loop that synchronously sends `WM_ENTERMENULOOP`,
+/// `WM_INITMENUPOPUP`, `WM_TIMER`, etc. back into `ctrl_wnd_proc`.
+pub fn show_tray_context_menu(
+    hwnd: HWND,
+    lang: Lang,
+    is_paused: bool,
+    library: &[String],
+    active_video: &str,
+) {
+    let s = tr(lang);
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            CMD_OPEN_SETTINGS,
+            &HSTRING::from(s.tray_open_settings),
+        );
+        let _ = SetMenuDefaultItem(menu, CMD_OPEN_SETTINGS as u32, 0);
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            CMD_PICK_VIDEO,
+            &HSTRING::from(s.tray_pick_video),
+        );
 
-            // Quick-switch cascading submenu for up to 6 recent wallpapers
-            if !library.is_empty() {
-                if let Ok(sub) = CreatePopupMenu() {
-                    for (i, path) in library.iter().take(CMD_RECENT_MAX).enumerate() {
-                        let name = Path::new(path)
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or(path);
-                        let flags = if active_video.eq_ignore_ascii_case(path) {
-                            MF_STRING | MF_CHECKED
-                        } else {
-                            MF_STRING
-                        };
-                        let _ = AppendMenuW(sub, flags, CMD_RECENT_BASE + i, &HSTRING::from(name));
-                    }
-                    let _ = AppendMenuW(
-                        menu,
-                        MF_POPUP,
-                        sub.0 as usize,
-                        &HSTRING::from(s.tray_recent),
-                    );
+        // Quick-switch cascading submenu for up to 6 recent wallpapers
+        if !library.is_empty() {
+            if let Ok(sub) = CreatePopupMenu() {
+                for (i, path) in library.iter().take(CMD_RECENT_MAX).enumerate() {
+                    let name = Path::new(path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(path);
+                    let flags = if active_video.eq_ignore_ascii_case(path) {
+                        MF_STRING | MF_CHECKED
+                    } else {
+                        MF_STRING
+                    };
+                    let _ = AppendMenuW(sub, flags, CMD_RECENT_BASE + i, &HSTRING::from(name));
                 }
-            }
-            if library.len() > 1 {
                 let _ = AppendMenuW(
                     menu,
-                    MF_STRING,
-                    CMD_NEXT_WALL,
-                    &HSTRING::from(s.tray_next_wall),
+                    MF_POPUP,
+                    sub.0 as usize,
+                    &HSTRING::from(s.tray_recent),
                 );
             }
-
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-
-            let pause_flags = if is_paused {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING
-            };
-            let pause_label = if is_paused { s.tray_resume } else { s.tray_pause };
-            let _ = AppendMenuW(
-                menu,
-                pause_flags,
-                CMD_TOGGLE_PAUSE,
-                &HSTRING::from(pause_label),
-            );
+        }
+        if library.len() > 1 {
             let _ = AppendMenuW(
                 menu,
                 MF_STRING,
-                CMD_REATTACH,
-                &HSTRING::from(s.tray_reattach),
+                CMD_NEXT_WALL,
+                &HSTRING::from(s.tray_next_wall),
             );
-            let _ = AppendMenuW(menu, MF_STRING, CMD_TRIM_VRAM, &HSTRING::from(s.tray_trim));
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, &HSTRING::from(s.tray_quit));
-
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(self.hwnd);
-            let _ = TrackPopupMenu(
-                menu,
-                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
-                pt.x,
-                pt.y,
-                0,
-                self.hwnd,
-                None,
-            );
-            let _ = DestroyMenu(menu);
         }
+
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+
+        let pause_flags = if is_paused {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        let pause_label = if is_paused { s.tray_resume } else { s.tray_pause };
+        let _ = AppendMenuW(
+            menu,
+            pause_flags,
+            CMD_TOGGLE_PAUSE,
+            &HSTRING::from(pause_label),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            CMD_REATTACH,
+            &HSTRING::from(s.tray_reattach),
+        );
+        let _ = AppendMenuW(menu, MF_STRING, CMD_TRIM_VRAM, &HSTRING::from(s.tray_trim));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, &HSTRING::from(s.tray_quit));
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            None,
+        );
+        // KB135788: force task switch so clicking outside always dismisses the tray menu cleanly.
+        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
     }
 }
 
@@ -254,7 +260,7 @@ pub fn pick_video_file(owner: HWND, lang: Lang) -> Option<String> {
         ];
         let _ = dialog.SetFileTypes(&filters);
         let opts = dialog.GetOptions().unwrap_or_default();
-        let _ = dialog.SetOptions(opts | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
+        let _ = dialog.SetOptions(opts | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR);
 
         dialog.Show(owner).ok()?;
         let item = dialog.GetResult().ok()?;
@@ -282,7 +288,7 @@ pub fn pick_executable_name(owner: HWND, lang: Lang) -> Option<String> {
         }];
         let _ = dialog.SetFileTypes(&filters);
         let opts = dialog.GetOptions().unwrap_or_default();
-        let _ = dialog.SetOptions(opts | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
+        let _ = dialog.SetOptions(opts | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR);
 
         dialog.Show(owner).ok()?;
         let item = dialog.GetResult().ok()?;
@@ -295,5 +301,38 @@ pub fn pick_executable_name(owner: HWND, lang: Lang) -> Option<String> {
                 .and_then(|n| n.to_str())
                 .map(|n| n.to_ascii_lowercase())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+
+    #[test]
+    fn file_open_dialog_com_setup_succeeds() {
+        unsafe {
+            let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+                    .expect("IFileOpenDialog COM creation must succeed in STA");
+            let title = HSTRING::from(tr(Lang::Zh).picker_title);
+            let vid_name = HSTRING::from(tr(Lang::Zh).picker_videos);
+            let vid_spec = HSTRING::from("*.mp4;*.mov;*.m4v;*.mkv;*.wmv;*.webm");
+            dialog.SetTitle(&title).expect("SetTitle");
+            let filters = [COMDLG_FILTERSPEC {
+                pszName: PCWSTR(vid_name.as_ptr()),
+                pszSpec: PCWSTR(vid_spec.as_ptr()),
+            }];
+            dialog.SetFileTypes(&filters).expect("SetFileTypes");
+            let opts = dialog.GetOptions().unwrap_or_default();
+            dialog
+                .SetOptions(opts | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR)
+                .expect("SetOptions");
+            drop(dialog);
+            if com_ok {
+                CoUninitialize();
+            }
+        }
     }
 }

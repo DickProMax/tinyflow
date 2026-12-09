@@ -227,14 +227,16 @@ fn create_start_menu_shortcuts(exe_path: &Path) -> Result<(), String> {
     let _ = fs::remove_file(sm_dir.join("TinyFlow 设置.lnk"));
 
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let com_inited = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
         let r1 = write_shortcut(
             &sm_dir.join("TinyFlow.lnk"),
             exe_path,
             "",
             "TinyFlow 极致省电动态壁纸",
         );
-        CoUninitialize();
+        if com_inited {
+            CoUninitialize();
+        }
         r1?;
     }
     Ok(())

@@ -2,7 +2,7 @@ pub mod renderer;
 pub mod theme;
 pub mod thumbnails;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
@@ -143,8 +143,19 @@ struct SettingsApp {
     running_apps: Vec<String>,
 }
 
+/// Modal dialogs and OS-blocking tasks MUST execute outside `SETTINGS_APP`'s `RefCell` borrow,
+/// because Win32 modal loops (`IFileOpenDialog::Show`, `MessageBoxW`) synchronously send
+/// `WM_ENABLE`, `WM_ACTIVATE`, `WM_PAINT`, `WM_TIMER`, etc. back into `settings_wnd_proc`.
+enum DeferredUiTask {
+    PickVideo { hwnd: HWND, lang: Lang },
+    PickBlacklistExe { hwnd: HWND, lang: Lang },
+    PickWhitelistExe { hwnd: HWND, lang: Lang },
+    Uninstall,
+}
+
 thread_local! {
     static SETTINGS_APP: RefCell<Option<SettingsApp>> = const { RefCell::new(None) };
+    static SETTINGS_MODAL_OPEN: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Entry point for the unified TinyFlow UI window (`--settings`).
@@ -581,7 +592,7 @@ impl SettingsApp {
         }
     }
 
-    fn handle_click(&mut self) {
+    fn handle_click(&mut self) -> Option<DeferredUiTask> {
         let mx = self.mouse_x;
         let my = self.mouse_y;
         let hit = self
@@ -596,7 +607,7 @@ impl SettingsApp {
                 self.confirm_uninstall = false;
                 self.request_repaint();
             }
-            return;
+            return None;
         };
 
         if !matches!(action, Action::UninstallApp) {
@@ -636,9 +647,10 @@ impl SettingsApp {
                 self.save_and_reload(s.toast_saved);
             }
             Action::ImportVideo => {
-                if let Some(path) = pick_video_file(self.hwnd, self.lang) {
-                    self.apply_video_to_target(path);
-                }
+                return Some(DeferredUiTask::PickVideo {
+                    hwnd: self.hwnd,
+                    lang: self.lang,
+                });
             }
             Action::ApplyVideo(path) => self.apply_video_to_target(path),
             Action::RemoveLibraryVideo(path) => {
@@ -741,30 +753,16 @@ impl SettingsApp {
                 self.save_and_reload(s.toast_saved);
             }
             Action::PickBlacklistExe => {
-                if let Some(exe) = pick_executable_name(self.hwnd, self.lang) {
-                    if !self
-                        .config
-                        .force_hibernate_apps
-                        .iter()
-                        .any(|x| x.eq_ignore_ascii_case(&exe))
-                    {
-                        self.config.force_hibernate_apps.push(exe);
-                        self.save_and_reload(s.toast_saved);
-                    }
-                }
+                return Some(DeferredUiTask::PickBlacklistExe {
+                    hwnd: self.hwnd,
+                    lang: self.lang,
+                });
             }
             Action::PickWhitelistExe => {
-                if let Some(exe) = pick_executable_name(self.hwnd, self.lang) {
-                    if !self
-                        .config
-                        .ignore_occlusion_apps
-                        .iter()
-                        .any(|x| x.eq_ignore_ascii_case(&exe))
-                    {
-                        self.config.ignore_occlusion_apps.push(exe);
-                        self.save_and_reload(s.toast_saved);
-                    }
-                }
+                return Some(DeferredUiTask::PickWhitelistExe {
+                    hwnd: self.hwnd,
+                    lang: self.lang,
+                });
             }
             Action::RefreshRunningApps => {
                 self.running_apps = enumerate_running_window_apps();
@@ -841,10 +839,7 @@ impl SettingsApp {
                     self.toast = Some(s.toast_confirm_uninstall.to_string());
                     self.request_repaint();
                 } else {
-                    let _ = uninstall_self(false, true);
-                    unsafe {
-                        PostQuitMessage(0);
-                    }
+                    return Some(DeferredUiTask::Uninstall);
                 }
             }
             Action::QuitDaemon => {
@@ -854,6 +849,7 @@ impl SettingsApp {
                 }
             }
         }
+        None
     }
 
     fn render(&mut self) {
@@ -2640,6 +2636,85 @@ fn pt_in_rect(x: f32, y: f32, r: D2D_RECT_F) -> bool {
     x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
 }
 
+unsafe fn run_deferred_ui_task(task: DeferredUiTask) {
+    let already_open = SETTINGS_MODAL_OPEN.with(|flag| {
+        if flag.get() {
+            true
+        } else {
+            flag.set(true);
+            false
+        }
+    });
+    if already_open {
+        return;
+    }
+    struct ModalResetGuard;
+    impl Drop for ModalResetGuard {
+        fn drop(&mut self) {
+            SETTINGS_MODAL_OPEN.with(|flag| flag.set(false));
+        }
+    }
+    let _guard = ModalResetGuard;
+
+    match task {
+        DeferredUiTask::PickVideo { hwnd, lang } => {
+            if let Some(path) = pick_video_file(hwnd, lang) {
+                SETTINGS_APP.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(app) = borrow.as_mut() {
+                            app.apply_video_to_target(path);
+                        }
+                    }
+                });
+            }
+        }
+        DeferredUiTask::PickBlacklistExe { hwnd, lang } => {
+            if let Some(exe) = pick_executable_name(hwnd, lang) {
+                SETTINGS_APP.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(app) = borrow.as_mut() {
+                            if !app
+                                .config
+                                .force_hibernate_apps
+                                .iter()
+                                .any(|x| x.eq_ignore_ascii_case(&exe))
+                            {
+                                app.config.force_hibernate_apps.push(exe);
+                                let msg = tr(app.lang).toast_saved;
+                                app.save_and_reload(msg);
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        DeferredUiTask::PickWhitelistExe { hwnd, lang } => {
+            if let Some(exe) = pick_executable_name(hwnd, lang) {
+                SETTINGS_APP.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(app) = borrow.as_mut() {
+                            if !app
+                                .config
+                                .ignore_occlusion_apps
+                                .iter()
+                                .any(|x| x.eq_ignore_ascii_case(&exe))
+                            {
+                                app.config.ignore_occlusion_apps.push(exe);
+                                let msg = tr(app.lang).toast_saved;
+                                app.save_and_reload(msg);
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        DeferredUiTask::Uninstall => {
+            let _ = uninstall_self(false, true);
+            PostQuitMessage(0);
+        }
+    }
+}
+
 unsafe extern "system" fn settings_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -2665,13 +2740,33 @@ unsafe extern "system" fn settings_wnd_proc(
         return LRESULT(0);
     }
 
-    let handled = SETTINGS_APP.with(|cell| {
-        let mut borrow = cell.borrow_mut();
+    // Run synchronous window-positioning APIs BEFORE borrowing `SETTINGS_APP` so nested
+    // `WM_WINDOWPOSCHANGED` / `WM_SIZE` messages sent by Win32 never hit an active `RefCell` borrow.
+    if msg == WM_DPICHANGED && lparam.0 != 0 {
+        let suggested = &*(lparam.0 as *const RECT);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            suggested.left,
+            suggested.top,
+            suggested.right - suggested.left,
+            suggested.bottom - suggested.top,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    } else if msg == WM_DISPLAYCHANGE {
+        clamp_window_to_monitor(hwnd);
+    }
+
+    let (handled, deferred) = SETTINGS_APP.with(|cell| {
+        let Ok(mut borrow) = cell.try_borrow_mut() else {
+            return (false, None);
+        };
         let Some(app) = borrow.as_mut() else {
-            return false;
+            return (false, None);
         };
 
-        match msg {
+        let mut deferred_task = None;
+        let handled = match msg {
             WM_ERASEBKGND => true,
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
@@ -2692,18 +2787,6 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             WM_DPICHANGED => {
                 let dpi = (wparam.0 & 0xFFFF).max(96) as f32;
-                if lparam.0 != 0 {
-                    let suggested = &*(lparam.0 as *const RECT);
-                    let _ = SetWindowPos(
-                        hwnd,
-                        None,
-                        suggested.left,
-                        suggested.top,
-                        suggested.right - suggested.left,
-                        suggested.bottom - suggested.top,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                }
                 let mut cr = RECT::default();
                 let _ = GetClientRect(hwnd, &mut cr);
                 let _ = app.renderer.resize(
@@ -2715,7 +2798,6 @@ unsafe extern "system" fn settings_wnd_proc(
                 true
             }
             WM_DISPLAYCHANGE => {
-                clamp_window_to_monitor(hwnd);
                 let mut cr = RECT::default();
                 let _ = GetClientRect(hwnd, &mut cr);
                 let dpi = GetDpiForWindow(hwnd).max(96) as f32;
@@ -2756,7 +2838,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 let scale = 96.0 / app.renderer.dpi;
                 app.mouse_x = px * scale;
                 app.mouse_y = py * scale;
-                app.handle_click();
+                deferred_task = app.handle_click();
                 true
             }
             WM_KEYDOWN => {
@@ -2764,9 +2846,8 @@ unsafe extern "system" fn settings_wnd_proc(
                 let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
                 if vk == VK_ESCAPE.0 {
                     let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
-                    return true;
-                }
-                if ctrl {
+                    true
+                } else if ctrl {
                     let next_tab = match vk {
                         0x31 => Some(Tab::Wallpapers),
                         0x32 => Some(Tab::EcoPlayback),
@@ -2782,10 +2863,13 @@ unsafe extern "system" fn settings_wnd_proc(
                             }
                             app.request_repaint();
                         }
-                        return true;
+                        true
+                    } else {
+                        false
                     }
+                } else {
+                    false
                 }
-                false
             }
             WM_MOUSEWHEEL => {
                 let delta = ((wparam.0 >> 16) as u16) as i16 as f32;
@@ -2831,12 +2915,41 @@ unsafe extern "system" fn settings_wnd_proc(
                 true
             }
             _ => false,
-        }
+        };
+        (handled, deferred_task)
     });
+
+    if let Some(task) = deferred {
+        run_deferred_ui_task(task);
+    }
 
     if handled {
         LRESULT(if msg == WM_ERASEBKGND { 1 } else { 0 })
     } else {
         DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_wnd_proc_reentrant_borrow_does_not_panic() {
+        // Simulate a nested Win32 callback (such as WM_ENABLE / WM_TIMER while a modal
+        // file dialog or SetWindowPos runs) arriving while SETTINGS_APP is already mutably borrowed.
+        SETTINGS_APP.with(|cell| {
+            let _held = cell.borrow_mut();
+            unsafe {
+                let _ = settings_wnd_proc(
+                    HWND::default(),
+                    WM_TIMER,
+                    WPARAM(TIMER_TELEMETRY_POLL),
+                    LPARAM(0),
+                );
+                // WM_ENABLE = 0x000A (sent synchronously by IFileOpenDialog::Show to its owner)
+                let _ = settings_wnd_proc(HWND::default(), 0x000A, WPARAM(0), LPARAM(0));
+            }
+        });
     }
 }

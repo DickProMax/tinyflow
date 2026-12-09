@@ -290,6 +290,12 @@ impl D2DRenderer {
         if width == 0 || height == 0 {
             return;
         }
+        let needed = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        if bgra.len() < needed {
+            return;
+        }
         unsafe {
             let props = D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT {

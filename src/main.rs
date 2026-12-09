@@ -11,7 +11,7 @@ mod player;
 mod tray;
 mod ui;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -51,8 +51,9 @@ use player::gpu::GpuContext;
 use player::worker::MonitorPlayer;
 use player::{current_working_set_mb, set_eco_qos, PlaybackState};
 use tray::{
-    pick_video_file, TrayIcon, CMD_NEXT_WALL, CMD_OPEN_SETTINGS, CMD_PICK_VIDEO, CMD_QUIT,
-    CMD_REATTACH, CMD_RECENT_BASE, CMD_RECENT_MAX, CMD_TOGGLE_PAUSE, CMD_TRIM_VRAM, WM_TRAY_ICON,
+    pick_video_file, show_tray_context_menu, TrayIcon, CMD_NEXT_WALL, CMD_OPEN_SETTINGS,
+    CMD_PICK_VIDEO, CMD_QUIT, CMD_REATTACH, CMD_RECENT_BASE, CMD_RECENT_MAX, CMD_TOGGLE_PAUSE,
+    CMD_TRIM_VRAM, WM_TRAY_ICON,
 };
 use ui::theme::is_system_dark_mode;
 
@@ -102,8 +103,26 @@ struct DaemonState {
     last_gpu_recovery: Option<Instant>,
 }
 
+/// Modal Win32 actions (`TrackPopupMenu`, `IFileOpenDialog::Show`) MUST run outside `DAEMON`'s
+/// `RefCell` borrow because their nested message loops synchronously dispatch `WM_ENTERMENULOOP`,
+/// `WM_INITMENUPOPUP`, `WM_TIMER`, `WM_IPC_WAKE`, etc. back into `ctrl_wnd_proc`.
+enum DeferredDaemonTask {
+    ShowTrayMenu {
+        hwnd: HWND,
+        lang: i18n::Lang,
+        is_paused: bool,
+        library: Vec<String>,
+        active_video: String,
+    },
+    PickVideo {
+        hwnd: HWND,
+        lang: i18n::Lang,
+    },
+}
+
 thread_local! {
     static DAEMON: RefCell<Option<DaemonState>> = const { RefCell::new(None) };
+    static DAEMON_PICKER_OPEN: Cell<bool> = const { Cell::new(false) };
 }
 
 fn main() {
@@ -962,13 +981,6 @@ impl DaemonState {
         }
     }
 
-    fn handle_pick_video(&mut self) {
-        let lang = self.config.language.resolve();
-        if let Some(path) = pick_video_file(self.ctrl_hwnd, lang) {
-            self.switch_global_video(path);
-        }
-    }
-
     fn switch_global_video(&mut self, path: String) {
         self.config.video_path = path.clone();
         if self.config.theme_auto_switch {
@@ -1092,16 +1104,62 @@ impl DaemonState {
     }
 }
 
+fn run_deferred_daemon_task(task: DeferredDaemonTask) {
+    match task {
+        DeferredDaemonTask::ShowTrayMenu {
+            hwnd,
+            lang,
+            is_paused,
+            library,
+            active_video,
+        } => {
+            show_tray_context_menu(hwnd, lang, is_paused, &library, &active_video);
+        }
+        DeferredDaemonTask::PickVideo { hwnd, lang } => {
+            let already_open = DAEMON_PICKER_OPEN.with(|flag| {
+                if flag.get() {
+                    true
+                } else {
+                    flag.set(true);
+                    false
+                }
+            });
+            if already_open {
+                return;
+            }
+            struct PickerResetGuard;
+            impl Drop for PickerResetGuard {
+                fn drop(&mut self) {
+                    DAEMON_PICKER_OPEN.with(|flag| flag.set(false));
+                }
+            }
+            let _guard = PickerResetGuard;
+
+            if let Some(path) = pick_video_file(hwnd, lang) {
+                DAEMON.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(state) = borrow.as_mut() {
+                            state.switch_global_video(path);
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn ctrl_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let handled = DAEMON.with(|cell| {
-        let mut borrow = cell.borrow_mut();
+    let (handled, deferred) = DAEMON.with(|cell| {
+        let Ok(mut borrow) = cell.try_borrow_mut() else {
+            return (false, None);
+        };
         let Some(state) = borrow.as_mut() else {
-            return false;
+            return (false, None);
         };
 
         if msg == state.taskbar_created_msg && state.taskbar_created_msg != 0 {
@@ -1110,24 +1168,26 @@ unsafe extern "system" fn ctrl_wnd_proc(
             state.rebuild_hosts();
             // Explorer's Progman/SHELLDLL_DefView may finish initializing slightly after TaskbarCreated.
             let _ = SetTimer(hwnd, TIMER_WAKE_HEAL_SETTLE, 1200, None);
-            return true;
+            return (true, None);
         }
 
-        match msg {
+        let mut deferred_task = None;
+        let handled = match msg {
             WM_TRAY_ICON => {
                 let ev = (lparam.0 & 0xFFFF) as u32;
                 if ev == WM_RBUTTONUP {
                     let lang = state.config.language.resolve();
-                    let active = state
+                    let active_video = state
                         .config
                         .effective_global_video(state.system_dark)
                         .to_string();
-                    state.tray.show_context_menu(
+                    deferred_task = Some(DeferredDaemonTask::ShowTrayMenu {
+                        hwnd: state.ctrl_hwnd,
                         lang,
-                        state.config.manual_paused,
-                        &state.config.library,
-                        &active,
-                    );
+                        is_paused: state.config.manual_paused,
+                        library: state.config.library.clone(),
+                        active_video,
+                    });
                 } else if ev == WM_MBUTTONUP {
                     state.toggle_pause();
                 } else if ev == WM_LBUTTONDBLCLK || ev == WM_LBUTTONUP {
@@ -1142,11 +1202,16 @@ unsafe extern "system" fn ctrl_wnd_proc(
                     if let Some(path) = state.config.library.get(idx).cloned() {
                         state.switch_global_video(path);
                     }
-                    return true;
+                    return (true, None);
                 }
                 match id {
                     CMD_OPEN_SETTINGS => launch_settings_process(),
-                    CMD_PICK_VIDEO => state.handle_pick_video(),
+                    CMD_PICK_VIDEO => {
+                        deferred_task = Some(DeferredDaemonTask::PickVideo {
+                            hwnd: state.ctrl_hwnd,
+                            lang: state.config.language.resolve(),
+                        });
+                    }
                     CMD_NEXT_WALL => state.next_wallpaper(),
                     CMD_TOGGLE_PAUSE => state.toggle_pause(),
                     CMD_REATTACH => state.rebuild_hosts(),
@@ -1274,12 +1339,41 @@ unsafe extern "system" fn ctrl_wnd_proc(
                 true
             }
             _ => false,
-        }
+        };
+        (handled, deferred_task)
     });
+
+    if let Some(task) = deferred {
+        run_deferred_daemon_task(task);
+    }
 
     if handled {
         LRESULT(0)
     } else {
         DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ctrl_wnd_proc_reentrant_borrow_does_not_panic() {
+        // Simulate a nested Win32 callback (such as WM_ENTERMENULOOP / WM_TIMER while
+        // TrackPopupMenu or IFileOpenDialog::Show runs) arriving while DAEMON is borrowed.
+        DAEMON.with(|cell| {
+            let _held = cell.borrow_mut();
+            unsafe {
+                let _ = ctrl_wnd_proc(
+                    HWND::default(),
+                    WM_TIMER,
+                    WPARAM(TIMER_TELEMETRY),
+                    LPARAM(0),
+                );
+                // WM_ENTERMENULOOP = 0x0211
+                let _ = ctrl_wnd_proc(HWND::default(), 0x0211, WPARAM(1), LPARAM(0));
+            }
+        });
     }
 }
