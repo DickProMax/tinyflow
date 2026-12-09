@@ -51,8 +51,8 @@ use crate::config::{
 use crate::i18n::{tr, Lang, LanguageSetting};
 use crate::icon::{create_window_icons, render_app_icon_bgra};
 use crate::install::{
-    detect_install_status, install_self, open_install_folder, open_releases_page,
-    uninstall_self_with_owner, InstallStatus, APP_VERSION,
+    detect_install_status, install_self, open_install_folder, open_releases_page, InstallStatus,
+    APP_VERSION,
 };
 use crate::ipc::{self, DaemonTelemetry};
 use crate::monitor::occlusion::enumerate_running_window_apps;
@@ -137,7 +137,6 @@ enum Action {
     OpenReleases,
     ReattachDesktop,
     TrimVram,
-    UninstallApp,
     QuitDaemon,
     ToggleInfo(String, f32, f32),
     CardMenuExec(CardMenuCmd),
@@ -214,7 +213,6 @@ struct SettingsApp {
     icon_big: Option<HICON>,
     icon_small: Option<HICON>,
     toast: Option<String>,
-    confirm_uninstall: bool,
     optimizing: bool,
     optimize_rx: Option<Receiver<TranscodeJobResult>>,
     optimize_progress: Option<Arc<crate::player::transcode::TranscodeProgress>>,
@@ -248,7 +246,6 @@ enum DeferredUiTask {
     PickVideo { hwnd: HWND, lang: Lang },
     PickBlacklistExe { hwnd: HWND, lang: Lang },
     PickWhitelistExe { hwnd: HWND, lang: Lang },
-    Uninstall { hwnd: HWND },
 }
 
 thread_local! {
@@ -402,7 +399,6 @@ pub fn run_settings_window(auto_start_daemon: bool) {
             icon_big,
             icon_small,
             toast: None,
-            confirm_uninstall: false,
             optimizing: false,
             optimize_rx: None,
             optimize_progress: None,
@@ -1275,24 +1271,13 @@ impl SettingsApp {
             .map(|h| h.action.clone());
 
         let Some(action) = hit else {
-            let mut dirty = false;
-            if self.confirm_uninstall {
-                self.confirm_uninstall = false;
-                dirty = true;
-            }
             if self.active_info.is_some() {
                 self.active_info = None;
-                dirty = true;
-            }
-            if dirty {
                 self.request_repaint();
             }
             return None;
         };
 
-        if !matches!(action, Action::UninstallApp) {
-            self.confirm_uninstall = false;
-        }
         if !matches!(action, Action::ToggleInfo(_, _, _)) {
             self.active_info = None;
         }
@@ -1668,16 +1653,6 @@ impl SettingsApp {
                 self.send_ipc_async_and_refresh("TRIM", false);
                 self.toast = Some(s.toast_trimmed.to_string());
                 self.request_repaint();
-            }
-            Action::UninstallApp => {
-                if !self.confirm_uninstall {
-                    self.confirm_uninstall = true;
-                    self.toast = Some(s.toast_confirm_uninstall.to_string());
-                    self.request_repaint();
-                } else {
-                    self.confirm_uninstall = false;
-                    return Some(DeferredUiTask::Uninstall { hwnd: self.hwnd });
-                }
             }
             Action::QuitDaemon => {
                 let _ = ipc::send_command("QUIT");
@@ -3854,9 +3829,9 @@ impl SettingsApp {
         );
         self.draw_divider(x, r3y + 34.0, w);
 
-        // Row 5: 4 compact maintenance action buttons
+        // Row 5: 3 compact maintenance action buttons
         let bg = 7.0;
-        let bw = (w - 24.0 - bg * 3.0) / 4.0;
+        let bw = (w - 24.0 - bg * 2.0) / 3.0;
         let by1 = r3y + 40.0;
         let by2 = r3y + 66.0;
 
@@ -3877,66 +3852,11 @@ impl SettingsApp {
             Action::ReattachDesktop,
         );
         self.draw_button(
-            rect(
-                x + 12.0 + (bw + bg) * 2.0,
-                by1,
-                x + 12.0 + bw * 3.0 + bg * 2.0,
-                by2,
-            ),
+            rect(x + 12.0 + (bw + bg) * 2.0, by1, x + w - 12.0, by2),
             s.btn_trim,
             false,
             Action::TrimVram,
         );
-
-        let un_rc = rect(
-            x + 12.0 + (bw + bg) * 3.0,
-            by1,
-            x + w - 12.0,
-            by2,
-        );
-        let un_hov = pt_in_rect(self.mouse_x, self.mouse_y, un_rc);
-        self.renderer.fill_round_rect(
-            un_rc,
-            6.0,
-            if self.confirm_uninstall {
-                rgba(220, 38, 38, 0.85)
-            } else if un_hov {
-                rgba(248, 113, 113, 0.20)
-            } else {
-                p.control_bg
-            },
-        );
-        self.renderer.stroke_round_rect(
-            un_rc,
-            6.0,
-            if self.confirm_uninstall {
-                p.danger
-            } else {
-                p.control_border
-            },
-            1.0,
-        );
-        self.renderer.draw_text(
-            if self.confirm_uninstall {
-                s.btn_confirm_uninstall
-            } else {
-                s.btn_uninstall
-            },
-            un_rc,
-            &self.renderer.font_small,
-            if self.confirm_uninstall {
-                rgba(255, 255, 255, 1.0)
-            } else {
-                p.danger
-            },
-            true,
-            false,
-            true,
-        );
-        self.hits.push(HitRegion {
-            rect: un_rc,
-            action: Action::UninstallApp,
-        });
 
         y + card_h + 6.0
     }
@@ -4663,10 +4583,6 @@ unsafe fn run_deferred_ui_task(task: DeferredUiTask) {
                 });
             }
         }
-        DeferredUiTask::Uninstall { hwnd } => {
-            let _ = uninstall_self_with_owner(false, true, Some(hwnd));
-            PostQuitMessage(0);
-        }
     }
 }
 
@@ -5067,7 +4983,6 @@ unsafe extern "system" fn settings_wnd_proc(
                             app.scroll_y = 0.0;
                             app.active_info = None;
                             app.card_menu = None;
-                            app.confirm_uninstall = false;
                             app.toast = None;
                             if t == Tab::EcoPlayback {
                                 app.running_apps = enumerate_running_window_apps();
