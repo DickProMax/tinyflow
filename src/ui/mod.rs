@@ -33,7 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsIconic, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
     RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos,
     ShowWindow, TrackPopupMenu, TranslateMessage, HICON, HTCLIENT, ICON_BIG, ICON_SMALL,
-    IDC_ARROW, IDC_HAND, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, SWP_NOACTIVATE, SWP_NOZORDER,
+    IDC_ARROW, IDC_HAND, MF_GRAYED, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, SWP_NOACTIVATE, SWP_NOZORDER,
     SW_RESTORE, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WA_INACTIVE,
     WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
     WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
@@ -587,6 +587,11 @@ impl SettingsApp {
                 self.config.import_resolution
             };
             let prompt_candidate = ready_mp4s.iter().find_map(|p| {
+                if crate::player::transcode::existing_copy_for_preset(Path::new(p), check_preset)
+                    .is_some()
+                {
+                    return None;
+                }
                 crate::player::transcode::inspect_mp4_oversize(p, check_preset)
                     .map(|info| OversizePrompt {
                         path: p.clone(),
@@ -700,6 +705,46 @@ impl SettingsApp {
             self.request_repaint();
             return;
         }
+
+        // Strict 1-copy-per-resolution check: reuse existing copies immediately without duplicating!
+        let mut reused = Vec::new();
+        let mut pending = Vec::new();
+        for p in paths {
+            if let Some(existing) =
+                crate::player::transcode::existing_copy_for_preset(Path::new(&p), preset)
+            {
+                reused.push(existing);
+            } else {
+                pending.push(p);
+            }
+        }
+        if !reused.is_empty() {
+            let mut first_reused: Option<String> = None;
+            for ex in reused {
+                let ex_str = ex.to_string_lossy().to_string();
+                self.missing_paths
+                    .retain(|m| !m.eq_ignore_ascii_case(&ex_str));
+                self.config.add_to_library(&ex_str);
+                self.thumbs.request(&ex_str);
+                if first_reused.is_none() {
+                    first_reused = Some(ex_str);
+                }
+            }
+            if pending.is_empty() {
+                let msg = tr(self.lang).toast_copy_exists;
+                if apply_first {
+                    if let Some(first) = first_reused {
+                        self.apply_video_to_target(first);
+                        self.toast = Some(msg.to_string());
+                        self.request_repaint();
+                    }
+                } else {
+                    self.save_and_reload(msg);
+                }
+                return;
+            }
+        }
+        let paths = pending;
         let (tx, rx) = mpsc::channel();
         let progress = crate::player::transcode::TranscodeProgress::new(paths.len() as u32);
         let first_name = paths
@@ -795,11 +840,20 @@ impl SettingsApp {
                     } else {
                         self.config.import_resolution
                     };
-                    crate::player::transcode::inspect_mp4_oversize(&first, cap_preset)
-                        .map(|info| OversizePrompt {
-                            path: first.clone(),
-                            info,
-                        })
+                    if crate::player::transcode::existing_copy_for_preset(
+                        Path::new(&first),
+                        cap_preset,
+                    )
+                    .is_some()
+                    {
+                        None
+                    } else {
+                        crate::player::transcode::inspect_mp4_oversize(&first, cap_preset)
+                            .map(|info| OversizePrompt {
+                                path: first.clone(),
+                                info,
+                            })
+                    }
                 } else {
                     None
                 };
@@ -4117,7 +4171,15 @@ fn show_card_context_menu(hwnd: HWND, path: String, lang: Lang) {
                     ImportResolution::P720 => (CMD_COMPRESS_720, s.ctx_compress_720),
                     ImportResolution::Original => continue,
                 };
-                let _ = AppendMenuW(menu, MF_STRING, id, &HSTRING::from(label));
+                let already_exists =
+                    crate::player::transcode::existing_copy_for_preset(Path::new(&path), *preset)
+                        .is_some();
+                if already_exists {
+                    let text = format!("{}{}", label, s.ctx_copy_exists_suffix);
+                    let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, id, &HSTRING::from(text));
+                } else {
+                    let _ = AppendMenuW(menu, MF_STRING, id, &HSTRING::from(label));
+                }
             }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         }

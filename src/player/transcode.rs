@@ -607,12 +607,11 @@ unsafe fn build_gpu_dxgi_nv12_sample(
     Ok(sample)
 }
 
-/// Computes the output `.mp4` path right alongside the original source file,
+/// Computes the single canonical `.mp4` path right alongside the original source file,
 /// falling back to `%LOCALAPPDATA%\TinyFlow\optimized\` only if the source has no parent folder.
-/// - `ImportResolution::Original` on a non-`.mp4` source produces `<stem>.mp4` (converted original,
-///   not a compressed copy).
-/// - Lower-resolution compression presets produce `<stem>_2k.mp4` / `_1080p.mp4` / `_720p.mp4`.
-/// - Never overwrites the source file itself.
+/// - `ImportResolution::Original` on a non-`.mp4` source produces `<stem>.mp4`.
+/// - Each lower-resolution compression preset maps to strictly ONE canonical copy path:
+///   `<base>_2k.mp4`, `<base>_1080p.mp4`, or `<base>_720p.mp4` (no `_copy` duplicates!).
 pub fn compute_output_path(in_p: &Path, preset: ImportResolution) -> PathBuf {
     let out_dir = in_p
         .parent()
@@ -625,20 +624,28 @@ pub fn compute_output_path(in_p: &Path, preset: ImportResolution) -> PathBuf {
         .unwrap_or("wallpaper");
     let base_stem = strip_resolution_suffix(raw_stem);
 
-    let candidate = if preset == ImportResolution::Original && !is_mp4_file(in_p) {
+    if preset == ImportResolution::Original && !is_mp4_file(in_p) {
         out_dir.join(format!("{}.mp4", raw_stem))
     } else {
         out_dir.join(format!("{}_{}.mp4", base_stem, preset.file_tag()))
-    };
+    }
+}
 
-    if candidate
+/// Returns `Some(existing_path)` if the single allowed copy for `(in_p, preset)` already exists
+/// on disk (or if `in_p` itself already is that exact resolution copy), preventing duplicate
+/// copies from piling up on disk.
+pub fn existing_copy_for_preset(in_p: &Path, preset: ImportResolution) -> Option<PathBuf> {
+    let target = compute_output_path(in_p, preset);
+    if target
         .to_string_lossy()
         .eq_ignore_ascii_case(&in_p.to_string_lossy())
     {
-        out_dir.join(format!("{}_{}_copy.mp4", base_stem, preset.file_tag()))
-    } else {
-        candidate
+        return Some(target);
     }
+    if target.is_file() && std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0) > 4096 {
+        return Some(target);
+    }
+    None
 }
 
 unsafe fn transcode_inner(
@@ -650,6 +657,14 @@ unsafe fn transcode_inner(
     let in_p = Path::new(input_path);
     if !in_p.exists() {
         return Err("source video does not exist".to_string());
+    }
+
+    // Strict 1-copy-per-resolution guard: never create duplicates or re-encode an existing copy.
+    if let Some(existing) = existing_copy_for_preset(in_p, preset) {
+        if let Some(p) = progress {
+            p.set_file_progress(batch_idx, 1.0);
+        }
+        return Ok(existing);
     }
 
     let mut out_path = compute_output_path(in_p, preset);
@@ -990,13 +1005,13 @@ mod tests {
     }
 
     #[test]
-    fn saves_converted_and_compressed_copies_next_to_source_without_overwriting_original() {
+    fn saves_converted_and_compressed_copies_next_to_source_with_single_copy_per_resolution() {
         // Non-MP4 imported at Original resolution produces clean `<name>.mp4` next to source
         assert_eq!(
             compute_output_path(Path::new(r"D:\app\scene.mov"), ImportResolution::Original),
             PathBuf::from(r"D:\app\scene.mp4")
         );
-        // Lower-resolution compression copies carry their resolution suffix next to source
+        // Each lower resolution maps to strictly ONE canonical path (no `_copy` duplicates!)
         assert_eq!(
             compute_output_path(Path::new(r"D:\app\scene.mp4"), ImportResolution::P1440),
             PathBuf::from(r"D:\app\scene_2k.mp4")
@@ -1005,9 +1020,14 @@ mod tests {
             compute_output_path(Path::new(r"D:\app\scene_4k.mp4"), ImportResolution::P1080),
             PathBuf::from(r"D:\app\scene_4k_1080p.mp4")
         );
+        // Requesting 2K again on `scene_2k.mp4` resolves to the exact same path -> blocked as existing!
         assert_eq!(
             compute_output_path(Path::new(r"D:\app\scene_2k.mp4"), ImportResolution::P1440),
-            PathBuf::from(r"D:\app\scene_2k_copy.mp4")
+            PathBuf::from(r"D:\app\scene_2k.mp4")
+        );
+        assert_eq!(
+            existing_copy_for_preset(Path::new(r"D:\app\scene_2k.mp4"), ImportResolution::P1440),
+            Some(PathBuf::from(r"D:\app\scene_2k.mp4"))
         );
     }
 
