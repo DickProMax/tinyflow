@@ -37,7 +37,7 @@ use crate::config::{
     OcclusionMode, ScaleMode,
 };
 use crate::i18n::{tr, Lang, LanguageSetting};
-use crate::icon::create_app_icon;
+use crate::icon::{create_window_icons, render_app_icon_bgra};
 use crate::install::{
     detect_install_status, install_self, open_install_folder, open_releases_page, uninstall_self,
     InstallStatus, APP_VERSION,
@@ -50,6 +50,7 @@ use theme::{apply_win11_mica, is_system_dark_mode, rgba, ThemePalette};
 use thumbnails::{ThumbnailLoader, WM_THUMBNAIL_READY};
 
 const SETTINGS_CLASS: PCWSTR = w!("TinyFlowSettingsWindow");
+const BRAND_ICON_KEY: &str = "__tinyflow_brand_icon__";
 const TIMER_TELEMETRY_POLL: usize = 101;
 const WM_OPTIMIZE_DONE: u32 = WM_APP + 41;
 const DEFAULT_W_DIP: i32 = 780;
@@ -134,7 +135,8 @@ struct SettingsApp {
     scroll_y: f32,
     max_scroll: f32,
     hits: Vec<HitRegion>,
-    icon: Option<HICON>,
+    icon_big: Option<HICON>,
+    icon_small: Option<HICON>,
     toast: Option<String>,
     confirm_uninstall: bool,
     optimizing: bool,
@@ -231,14 +233,16 @@ pub fn run_settings_window(auto_start_daemon: bool) {
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
 
-        let icon = create_app_icon();
-        if let Some(ic) = icon {
+        let (icon_big, icon_small) = create_window_icons(dpi_u32);
+        if let Some(ic) = icon_big {
             SendMessageW(
                 hwnd,
                 WM_SETICON,
                 WPARAM(ICON_BIG as usize),
                 LPARAM(ic.0 as isize),
             );
+        }
+        if let Some(ic) = icon_small.or(icon_big) {
             SendMessageW(
                 hwnd,
                 WM_SETICON,
@@ -259,16 +263,26 @@ pub fn run_settings_window(auto_start_daemon: bool) {
         let config = AppConfig::load();
         let lang = config.language.resolve();
 
-        let Ok(renderer) = D2DRenderer::new(
+        let Ok(mut renderer) = D2DRenderer::new(
             hwnd,
             (cr.right - cr.left).max(64) as u32,
             (cr.bottom - cr.top).max(64) as u32,
             dpi,
             lang,
         ) else {
+            if let Some(ic) = icon_big {
+                let _ = DestroyIcon(ic);
+            }
+            if let Some(ic) = icon_small {
+                let _ = DestroyIcon(ic);
+            }
             CoUninitialize();
             return;
         };
+
+        if let Some(bgra) = render_app_icon_bgra(64) {
+            renderer.upload_thumbnail(BRAND_ICON_KEY, 64, 64, &bgra);
+        }
 
         let mut thumbs = ThumbnailLoader::new(hwnd);
         let mut missing_paths = HashSet::new();
@@ -299,7 +313,8 @@ pub fn run_settings_window(auto_start_daemon: bool) {
             scroll_y: 0.0,
             max_scroll: 0.0,
             hits: Vec::new(),
-            icon,
+            icon_big,
+            icon_small,
             toast: None,
             confirm_uninstall: false,
             optimizing: false,
@@ -325,7 +340,10 @@ pub fn run_settings_window(auto_start_daemon: bool) {
         let _ = KillTimer(hwnd, TIMER_TELEMETRY_POLL);
         SETTINGS_APP.with(|cell| {
             if let Some(app) = cell.borrow_mut().take() {
-                if let Some(ic) = app.icon {
+                if let Some(ic) = app.icon_big {
+                    let _ = DestroyIcon(ic);
+                }
+                if let Some(ic) = app.icon_small {
                     let _ = DestroyIcon(ic);
                 }
             }
@@ -922,19 +940,22 @@ impl SettingsApp {
         let p = self.palette;
         let s = tr(self.lang);
 
-        // Left: compact brand mark + version pill
-        self.renderer
-            .fill_circle(24.0, HEADER_H * 0.5, 5.5, p.accent);
+        // Left: Edge-inspired flowing-water brand icon + title + version pill
+        let logo_rc = rect(16.0, 12.0, 38.0, 34.0);
+        if !self.renderer.draw_thumbnail(BRAND_ICON_KEY, logo_rc) {
+            self.renderer
+                .fill_circle(27.0, HEADER_H * 0.5, 6.5, p.accent);
+        }
         self.renderer.draw_text(
             "TinyFlow",
-            rect(35.0, 0.0, 114.0, HEADER_H),
+            rect(44.0, 0.0, 120.0, HEADER_H),
             &self.renderer.font_title,
             p.text_primary,
             false,
             false,
             true,
         );
-        let ver_rc = rect(110.0, 15.0, 152.0, 31.0);
+        let ver_rc = rect(118.0, 15.0, 160.0, 31.0);
         self.renderer.fill_round_rect(ver_rc, 5.0, p.control_bg);
         self.renderer.draw_text(
             &format!("v{}", APP_VERSION),
@@ -954,7 +975,7 @@ impl SettingsApp {
         ];
         let tab_w = 104.0;
         let rail_w = tab_w * 3.0 + 6.0;
-        let rail_x = ((w - rail_w) * 0.5).clamp(160.0, (w - rail_w - 190.0).max(160.0));
+        let rail_x = ((w - rail_w) * 0.5).clamp(168.0, (w - rail_w - 190.0).max(168.0));
         let rail_rc = rect(rail_x, 8.0, rail_x + rail_w, HEADER_H - 8.0);
         self.renderer.fill_round_rect(rail_rc, 8.0, p.control_bg);
         self.renderer

@@ -1,6 +1,10 @@
-# TinyFlow
+<p align="center">
+  <img src="assets/tinyflow-icon.svg" alt="TinyFlow Logo" width="108" height="108"/>
+</p>
 
-> 面向 **Windows 11** 的极致省电、零外部依赖视频动态壁纸引擎（纯 Rust + Win32 / Media Foundation / DirectComposition，单文件约 **645 KB**，内置 **中文 / 日本語 / English / Español / Français** 五国语言）。
+<h1 align="center">TinyFlow</h1>
+
+> 面向 **Windows 11** 的极致省电、零外部依赖视频动态壁纸引擎（纯 Rust + Win32 / Media Foundation / DirectComposition，单文件约 **720 KB**，内置 **中文 / 日本語 / English / Español / Français** 五国语言）。
 
 [![Platform](https://img.shields.io/badge/Windows-11%2022H2--25H2-0078D4?logo=windows11)](https://github.com/DickProMax/tinyflow/releases)
 [![Release](https://img.shields.io/github/v/release/DickProMax/tinyflow?label=Download)](https://github.com/DickProMax/tinyflow/releases/latest)
@@ -16,7 +20,7 @@ TinyFlow 采用 **单文件自安装架构**（绿色免安装 + 内置规范安
 
 ### 方式 1：直接下载单文件（最简单 · 推荐）
 
-1. 前往 [**Releases 最新版本页**](https://github.com/DickProMax/tinyflow/releases/latest)，下载 **`tinyflow-x86_64-windows.exe`**（仅约 645 KB）。
+1. 前往 [**Releases 最新版本页**](https://github.com/DickProMax/tinyflow/releases/latest)，下载 **`tinyflow-x86_64-windows.exe`**（仅约 726 KB）。
 2. 直接双击运行：
    - **首次运行**会自动检测 Windows 系统显示语言（支持中/日/英/西/法）并弹出紧凑型 Win11 Mica 引导界面，**直接把本地 MP4 / MOV / MKV / WebM 视频拖进窗口**即可立即播放。
    - 若从「下载」文件夹运行，顶部会提示 **「一键安装」**，点击即可安装到 `%LOCALAPPDATA%\TinyFlow\tinyflow.exe`，同时自动创建 **开始菜单快捷方式** 与 **Windows「应用和功能」标准卸载项**。

@@ -11,7 +11,9 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
     KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
-use windows::Win32::UI::Shell::{IShellLinkW, ShellExecuteW, ShellLink};
+use windows::Win32::UI::Shell::{
+    IShellLinkW, SHChangeNotify, ShellExecuteW, ShellLink, SHCNE_ASSOCCHANGED, SHCNF_IDLIST,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, MB_ICONINFORMATION, MB_OK, SW_SHOWNORMAL,
 };
@@ -119,6 +121,10 @@ pub fn install_self(enable_autostart: bool, relaunch_daemon: bool) -> Result<Pat
 
     create_start_menu_shortcuts(&target)?;
     register_uninstall_entry(&target)?;
+    // Notify Windows Shell so Explorer & Start Menu immediately refresh tinyflow.exe's icon cache.
+    unsafe {
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+    }
 
     if enable_autostart {
         set_autostart_to_path(&target);

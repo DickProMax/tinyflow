@@ -1,0 +1,168 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <!-- Mathematically exact circular outer Fluent silhouette (center 256,256, r = 228) -->
+    <clipPath id="orbClip">
+      <circle cx="256" cy="256" r="228"/>
+    </clipPath>
+
+    <!--
+      Ribbon 1 (Back / Bottom): Deep Ocean Tide
+      Cradles lower-left through bottom (256,484) up to lower-right tapered wave crest (454,368).
+    -->
+    <path id="shapeBase"
+          d="M 74 394
+             A 228 228 0 0 0 454 368
+             C 406 406, 342 418, 280 398
+             C 224 380, 178 342, 128 338
+             C 96 335, 74 358, 74 394 Z"/>
+
+    <!--
+      Ribbon 2 (Middle): Electric Azure Current
+      Wraps lower-left arc cleanly, rises in a sweeping fluid S-wave across the heart,
+      and curls out toward the right rim with a graceful liquid tip.
+    -->
+    <path id="shapeMid"
+          d="M 30 282
+             A 228 228 0 0 0 174 469
+             C 150 426, 164 374, 212 354
+             C 260 334, 318 352, 372 350
+             C 428 348, 468 320, 482 278
+             C 454 292, 412 288, 364 264
+             C 302 234, 234 202, 164 218
+             C 102 232, 54 252, 30 282 Z"/>
+
+    <!--
+      Ribbon 3 (Front / Top): Signature Edge-family Aqua-to-Mint Breaking Wave
+      Arches continuously along the full top circle, rounds smoothly at the right wave lip,
+      glides back in a generous S-wave, and wraps smoothly down the left flank with zero pinch.
+    -->
+    <path id="shapeTop"
+          d="M 32 300
+             A 228 228 0 0 1 482 222
+             C 476 246, 452 262, 418 260
+             C 380 258, 346 238, 308 216
+             C 256 186, 196 160, 134 178
+             C 82 194, 52 238, 52 292
+             C 52 316, 58 338, 70 356
+             C 46 338, 35 320, 32 300 Z"/>
+
+    <!-- Strict per-ribbon clip paths so Fluent 3D overlap shadows NEVER bleed into transparent channels -->
+    <clipPath id="clipBase">
+      <use href="#shapeBase"/>
+    </clipPath>
+    <clipPath id="clipMid">
+      <use href="#shapeMid"/>
+    </clipPath>
+    <clipPath id="clipTop">
+      <use href="#shapeTop"/>
+    </clipPath>
+
+    <!-- Soft Fluent directional blur filters -->
+    <filter id="blurShadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="15"/>
+    </filter>
+    <filter id="blurSoft" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="8"/>
+    </filter>
+
+    <!-- Ribbon 1: Deep oceanic cobalt -> royal sapphire -> vibrant cerulean tail -->
+    <linearGradient id="gradBase" x1="18%" y1="78%" x2="90%" y2="70%">
+      <stop offset="0%" stop-color="#052263"/>
+      <stop offset="38%" stop-color="#094BA4"/>
+      <stop offset="76%" stop-color="#0E73D8"/>
+      <stop offset="100%" stop-color="#22A8F4"/>
+    </linearGradient>
+    <radialGradient id="gradBaseGlow" cx="68%" cy="92%" r="48%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.46"/>
+      <stop offset="65%" stop-color="#0B5BC4" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#052263" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Ribbon 2: Deep royal blue -> Microsoft Fluent azure -> electric sky cyan -->
+    <linearGradient id="gradMid" x1="10%" y1="70%" x2="94%" y2="46%">
+      <stop offset="0%" stop-color="#073B94"/>
+      <stop offset="32%" stop-color="#0074D2"/>
+      <stop offset="68%" stop-color="#0EA5E9"/>
+      <stop offset="100%" stop-color="#38E2F8"/>
+    </linearGradient>
+    <linearGradient id="gradMidLip" x1="28%" y1="76%" x2="94%" y2="56%">
+      <stop offset="0%" stop-color="#BAE6FD" stop-opacity="0"/>
+      <stop offset="28%" stop-color="#BAE6FD" stop-opacity="0.34"/>
+      <stop offset="75%" stop-color="#E0F2FE" stop-opacity="0.48"/>
+      <stop offset="100%" stop-color="#F0F9FF" stop-opacity="0.22"/>
+    </linearGradient>
+    <linearGradient id="gradMidSheen" x1="16%" y1="42%" x2="88%" y2="62%">
+      <stop offset="0%" stop-color="#BAE6FD" stop-opacity="0"/>
+      <stop offset="45%" stop-color="#7DD3FC" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#E0F2FE" stop-opacity="0.44"/>
+    </linearGradient>
+
+    <!-- Ribbon 3: Signature Edge-family cerulean -> turquoise -> luminous mint-emerald crest -->
+    <linearGradient id="gradTop" x1="6%" y1="56%" x2="92%" y2="18%">
+      <stop offset="0%" stop-color="#0280C5"/>
+      <stop offset="28%" stop-color="#06B6D4"/>
+      <stop offset="62%" stop-color="#20D4B8"/>
+      <stop offset="88%" stop-color="#52E6B8"/>
+      <stop offset="100%" stop-color="#9AF7D6"/>
+    </linearGradient>
+    <linearGradient id="gradTopSheen" x1="22%" y1="4%" x2="66%" y2="64%">
+      <stop offset="0%" stop-color="#ECFEFF" stop-opacity="0.48"/>
+      <stop offset="42%" stop-color="#99F6E4" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#0284C7" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="gradTopLip" x1="14%" y1="54%" x2="94%" y2="44%">
+      <stop offset="0%" stop-color="#CCFBF1" stop-opacity="0"/>
+      <stop offset="25%" stop-color="#CCFBF1" stop-opacity="0.42"/>
+      <stop offset="78%" stop-color="#E6FFFA" stop-opacity="0.54"/>
+      <stop offset="100%" stop-color="#F0FDFA" stop-opacity="0.24"/>
+    </linearGradient>
+    <linearGradient id="gradBaseLip" x1="28%" y1="68%" x2="90%" y2="74%">
+      <stop offset="0%" stop-color="#7DD3FC" stop-opacity="0"/>
+      <stop offset="35%" stop-color="#7DD3FC" stop-opacity="0.36"/>
+      <stop offset="85%" stop-color="#BAE6FD" stop-opacity="0.46"/>
+      <stop offset="100%" stop-color="#E0F2FE" stop-opacity="0.18"/>
+    </linearGradient>
+  </defs>
+
+  <g clip-path="url(#orbClip)">
+    <!-- 1. Deep Sapphire Bottom Tide -->
+    <use href="#shapeBase" fill="url(#gradBase)"/>
+    <use href="#shapeBase" fill="url(#gradBaseGlow)"/>
+
+    <!-- Clipped 3D overlap shadow from Mid Stream onto Bottom Tide ONLY -->
+    <g clip-path="url(#clipBase)">
+      <use href="#shapeMid" fill="#02102E" opacity="0.72" filter="url(#blurShadow)" transform="translate(6, 14)"/>
+      <path d="M 142 344 C 198 352, 246 384, 294 398 C 350 412, 406 402, 452 368"
+            fill="none" stroke="url(#gradBaseLip)" stroke-width="4" stroke-linecap="round"/>
+    </g>
+
+    <!-- 2. Mid-Stream Electric Azure S-Current -->
+    <use href="#shapeMid" fill="url(#gradMid)"/>
+
+    <!-- Clipped 3D overlap shadow from Top Mint Wave onto Mid Stream ONLY -->
+    <g clip-path="url(#clipMid)">
+      <use href="#shapeTop" fill="#031946" opacity="0.68" filter="url(#blurShadow)" transform="translate(8, 12)"/>
+      <path d="M 52 282 C 94 250, 142 226, 198 222 C 266 218, 326 250, 384 276 C 422 292, 456 294, 480 280"
+            fill="none" stroke="url(#gradMidSheen)" stroke-width="8" stroke-linecap="round" filter="url(#blurSoft)"/>
+      <path d="M 164 406 C 182 362, 226 344, 286 348 C 352 352, 426 348, 478 284"
+            fill="none" stroke="url(#gradMidLip)" stroke-width="4" stroke-linecap="round"/>
+    </g>
+
+    <!-- 3. Signature Luminous Aqua-to-Mint Top Breaking Wave -->
+    <use href="#shapeTop" fill="url(#gradTop)"/>
+    <use href="#shapeTop" fill="url(#gradTopSheen)"/>
+
+    <!-- Clipped highlights & fluid curvature inside Top Wave ONLY -->
+    <g clip-path="url(#clipTop)">
+      <!-- Soft blue-teal depth along left lower wrap so it folds naturally onto the azure orb -->
+      <path d="M 28 242 C 32 296, 48 336, 74 360"
+            fill="none" stroke="#03427E" stroke-width="24" opacity="0.34" filter="url(#blurShadow)"/>
+      <!-- Silky arch sheen along top outer contour -->
+      <path d="M 76 146 A 216 216 0 0 1 456 174"
+            fill="none" stroke="#F0FDFA" stroke-width="7" stroke-linecap="round" opacity="0.38" filter="url(#blurSoft)"/>
+      <!-- Luminous liquid edge along the sweeping S-wave underside -->
+      <path d="M 58 290 C 60 226, 102 184, 162 178 C 228 172, 294 214, 360 246 C 408 268, 458 262, 480 226"
+            fill="none" stroke="url(#gradTopLip)" stroke-width="4.5" stroke-linecap="round"/>
+    </g>
+  </g>
+</svg>
