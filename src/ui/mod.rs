@@ -47,7 +47,7 @@ use crate::ipc::{self, DaemonTelemetry};
 use crate::monitor::occlusion::enumerate_running_window_apps;
 use crate::tray::{pick_executable_name, pick_video_files};
 use renderer::D2DRenderer;
-use theme::{apply_win11_mica, is_system_dark_mode, rgba, ThemePalette};
+use theme::{apply_win11_mica, rgba, ThemePalette};
 use thumbnails::{ThumbnailLoader, WM_THUMBNAIL_READY};
 
 const SETTINGS_CLASS: PCWSTR = w!("TinyFlowSettingsWindow");
@@ -88,8 +88,6 @@ enum Action {
     NextInGroup,
     RemoveLibraryVideo(String),
     CleanMissingVideos,
-    SetLightVideo(String),
-    SetDarkVideo(String),
     OptimizeActiveVideo(String),
     SetScaleMode(ScaleMode),
     SetFpsCap(u32),
@@ -106,7 +104,6 @@ enum Action {
     SetPlaylistOrder(PlaylistOrder),
     TogglePreferIgpu,
     ToggleEcoQos,
-    ToggleThemeAutoSwitch,
     ToggleForceHibernateApp(String),
     ToggleIgnoreOcclusionApp(String),
     PickBlacklistExe,
@@ -535,15 +532,7 @@ impl SettingsApp {
         self.config.manual_paused = false;
 
         if self.config.multi_monitor_mode != MultiMonitorMode::Independent {
-            self.config.video_path = path.clone();
-            // If theme auto-switch is active, update the current theme slot so user selection takes effect immediately.
-            if self.config.theme_auto_switch {
-                if is_system_dark_mode() {
-                    self.config.dark_video_path = path;
-                } else {
-                    self.config.light_video_path = path;
-                }
-            }
+            self.config.video_path = path;
         } else if let Some(dev) = self.selected_monitor_device() {
             self.config.set_monitor_video(&dev, path.clone());
             if self.config.video_path.is_empty() {
@@ -619,11 +608,10 @@ impl SettingsApp {
     }
 
     fn active_video_for_selected(&self) -> &str {
-        let dark = is_system_dark_mode();
         if let Some(dev) = self.selected_monitor_device() {
-            self.config.video_for_monitor(&dev, dark)
+            self.config.video_for_monitor(&dev)
         } else {
-            self.config.effective_global_video(dark)
+            &self.config.video_path
         }
     }
 
@@ -831,16 +819,6 @@ impl SettingsApp {
                     self.request_repaint();
                 }
             }
-            Action::SetLightVideo(path) => {
-                self.config.light_video_path = path;
-                self.config.theme_auto_switch = true;
-                self.save_and_reload(s.toast_saved);
-            }
-            Action::SetDarkVideo(path) => {
-                self.config.dark_video_path = path;
-                self.config.theme_auto_switch = true;
-                self.save_and_reload(s.toast_saved);
-            }
             Action::OptimizeActiveVideo(path) => self.start_eco_optimize(path),
             Action::SetScaleMode(m) => {
                 self.config.scale_mode = m;
@@ -913,10 +891,6 @@ impl SettingsApp {
             }
             Action::ToggleEcoQos => {
                 self.config.eco_qos = !self.config.eco_qos;
-                self.save_and_reload(s.toast_saved);
-            }
-            Action::ToggleThemeAutoSwitch => {
-                self.config.theme_auto_switch = !self.config.theme_auto_switch;
                 self.save_and_reload(s.toast_saved);
             }
             Action::ToggleForceHibernateApp(proc_name) => {
@@ -1440,7 +1414,7 @@ impl SettingsApp {
                 .unwrap_or_else(|| active_name.to_string());
             self.renderer.draw_text(
                 &meta,
-                rect(x + 12.0, y, x + w - 278.0, y + 34.0),
+                rect(x + 12.0, y, x + w - 108.0, y + 34.0),
                 &self.renderer.font_small,
                 p.text_primary,
                 false,
@@ -1448,23 +1422,6 @@ impl SettingsApp {
                 true,
             );
 
-            let is_day = !self.config.light_video_path.is_empty()
-                && self.config.light_video_path.eq_ignore_ascii_case(&active_path);
-            let is_night = !self.config.dark_video_path.is_empty()
-                && self.config.dark_video_path.eq_ignore_ascii_case(&active_path);
-
-            self.draw_button(
-                rect(x + w - 270.0, y + 5.0, x + w - 190.0, y + 29.0),
-                s.btn_set_day,
-                is_day,
-                Action::SetLightVideo(active_path.clone()),
-            );
-            self.draw_button(
-                rect(x + w - 184.0, y + 5.0, x + w - 104.0, y + 29.0),
-                s.btn_set_night,
-                is_night,
-                Action::SetDarkVideo(active_path.clone()),
-            );
             self.draw_button(
                 rect(x + w - 98.0, y + 5.0, x + w - 8.0, y + 29.0),
                 if self.optimizing { "..." } else { s.btn_optimize_eco },
@@ -1993,10 +1950,6 @@ impl SettingsApp {
                     None
                 };
                 let is_missing = self.missing_paths.contains(path);
-                let is_day = !self.config.light_video_path.is_empty()
-                    && self.config.light_video_path.eq_ignore_ascii_case(path);
-                let is_night = !self.config.dark_video_path.is_empty()
-                    && self.config.dark_video_path.eq_ignore_ascii_case(path);
                 let hovered = pt_in_rect(self.mouse_x, self.mouse_y, crc);
 
                 let inner = rect(cx + 1.5, cy + 1.5, cx + card_w - 1.5, cy + card_h - 1.5);
@@ -2052,49 +2005,15 @@ impl SettingsApp {
                     true,
                 );
 
-                // Top-left status & Day/Night badges
-                let mut bx = cx + 8.0;
+                // Top-left active badge
                 if is_active {
-                    let bw = 48.0;
-                    let badge = rect(bx, cy + 8.0, bx + bw, cy + 25.0);
+                    let badge = rect(cx + 8.0, cy + 8.0, cx + 56.0, cy + 25.0);
                     self.renderer.fill_round_rect_gradient(badge, 4.0, p.accent_start, p.accent_mid, p.accent_end);
                     self.renderer.draw_text(
                         s.badge_active,
                         badge,
                         &self.renderer.font_caption,
                         p.accent_text,
-                        true,
-                        false,
-                        true,
-                    );
-                    bx += bw + 4.0;
-                }
-                if is_day {
-                    let bw = 34.0;
-                    let badge = rect(bx, cy + 8.0, bx + bw, cy + 25.0);
-                    self.renderer
-                        .fill_round_rect(badge, 4.0, rgba(245, 158, 11, 0.92));
-                    self.renderer.draw_text(
-                        s.badge_day,
-                        badge,
-                        &self.renderer.font_caption,
-                        rgba(15, 23, 42, 1.0),
-                        true,
-                        false,
-                        true,
-                    );
-                    bx += bw + 4.0;
-                }
-                if is_night {
-                    let bw = 38.0;
-                    let badge = rect(bx, cy + 8.0, bx + bw, cy + 25.0);
-                    self.renderer
-                        .fill_round_rect(badge, 4.0, rgba(99, 102, 241, 0.92));
-                    self.renderer.draw_text(
-                        s.badge_night,
-                        badge,
-                        &self.renderer.font_caption,
-                        rgba(248, 250, 252, 1.0),
                         true,
                         false,
                         true,
@@ -2437,9 +2356,9 @@ impl SettingsApp {
         );
         y += row_h * 4.0 + 10.0;
 
-        // Section 3: Battery, Day/Night & Playlist Group (5 rows)
+        // Section 3: Battery & Playlist Group (4 rows)
         y = self.draw_section_label(x, y, w, s.sec_laptop_auto);
-        let grp3 = rect(x, y, x + w, y + row_h * 5.0);
+        let grp3 = rect(x, y, x + w, y + row_h * 4.0);
         self.renderer.fill_glass(grp3, 9.0, self.palette.card_bg, self.palette.glass_rim);
         self.renderer
             .stroke_round_rect(grp3, 9.0, self.palette.card_border, 1.0);
@@ -2507,50 +2426,8 @@ impl SettingsApp {
             ),
             (s.tog_eco_qos, self.config.eco_qos, Action::ToggleEcoQos),
         );
-        self.draw_divider(x, y + row_h * 4.0, w);
-
-        // Row 5: Win11 Light/Dark theme auto-switch toggle (left) + Day/Night summary (right)
-        let r4y = y + row_h * 4.0;
         let p = self.palette;
-        let mid = x + w * 0.56;
-        let theme_rc = rect(x + 4.0, r4y + 2.0, mid - 4.0, r4y + row_h - 2.0);
-        if pt_in_rect(self.mouse_x, self.mouse_y, theme_rc) {
-            self.renderer.fill_round_rect(theme_rc, 6.0, p.nav_hover);
-        }
-        self.renderer.draw_text(
-            s.tog_theme_switch,
-            rect(x + 14.0, r4y + 2.0, mid - 56.0, r4y + row_h - 2.0),
-            &self.renderer.font_body,
-            p.text_primary,
-            false,
-            false,
-            true,
-        );
-        self.draw_toggle_pill(mid - 50.0, r4y + 10.0, self.config.theme_auto_switch);
-        self.hits.push(HitRegion {
-            rect: theme_rc,
-            action: Action::ToggleThemeAutoSwitch,
-        });
-
-        let day_ok = !self.config.light_video_path.is_empty();
-        let night_ok = !self.config.dark_video_path.is_empty();
-        let summary = format!(
-            "{}: {}  ·  {}: {}",
-            s.badge_day,
-            if day_ok { "✓" } else { "—" },
-            s.badge_night,
-            if night_ok { "✓" } else { "—" }
-        );
-        self.renderer.draw_text(
-            &summary,
-            rect(mid + 10.0, r4y + 2.0, x + w - 14.0, r4y + row_h - 2.0),
-            &self.renderer.font_small,
-            p.text_secondary,
-            false,
-            true,
-            true,
-        );
-        y += row_h * 5.0 + 10.0;
+        y += row_h * 4.0 + 10.0;
 
         // Section 4: Zero-INI Graphical Per-App Rules (Blacklist & Whitelist + Running Apps + .exe Picker)
         y = self.draw_section_label(x, y, w, s.sec_app_rules);

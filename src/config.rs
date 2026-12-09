@@ -208,10 +208,6 @@ pub struct AppConfig {
     pub original_static_position: i32,
     /// Register global hotkeys (`Ctrl+Alt+Shift+P` pause, `Ctrl+Alt+Shift+N` next).
     pub hotkeys_enabled: bool,
-    /// Automatically switch between `light_video_path` and `dark_video_path` based on Win11 Light/Dark theme.
-    pub theme_auto_switch: bool,
-    pub light_video_path: String,
-    pub dark_video_path: String,
     /// Automatic playlist rotation trigger (0 = off, 1 = on video end, 5/15/30/60 = mins, 1440 = on boot).
     pub playlist_interval_mins: u32,
     /// Playback order for the active video group (`Sequential` in checked order or fair `Random` shuffle).
@@ -258,9 +254,6 @@ impl Default for AppConfig {
             original_static_wallpaper: String::new(),
             original_static_position: -1,
             hotkeys_enabled: true,
-            theme_auto_switch: false,
-            light_video_path: String::new(),
-            dark_video_path: String::new(),
             playlist_interval_mins: 0,
             playlist_order: PlaylistOrder::Sequential,
             groups: Vec::new(),
@@ -342,9 +335,6 @@ impl AppConfig {
                         cfg.original_static_position = val.parse().unwrap_or(-1)
                     }
                     "hotkeys_enabled" => cfg.hotkeys_enabled = parse_bool(val, true),
-                    "theme_auto_switch" => cfg.theme_auto_switch = parse_bool(val, false),
-                    "light_video_path" => cfg.light_video_path = val.to_string(),
-                    "dark_video_path" => cfg.dark_video_path = val.to_string(),
                     "playlist_interval_mins" => {
                         cfg.playlist_interval_mins = match val.to_ascii_lowercase().as_str() {
                             "eof" | "end" => PLAYLIST_ON_VIDEO_END,
@@ -503,12 +493,6 @@ impl AppConfig {
             "hotkeys_enabled={}\n",
             bool_str(self.hotkeys_enabled)
         ));
-        out.push_str(&format!(
-            "theme_auto_switch={}\n",
-            bool_str(self.theme_auto_switch)
-        ));
-        out.push_str(&format!("light_video_path={}\n", self.light_video_path));
-        out.push_str(&format!("dark_video_path={}\n", self.dark_video_path));
         if self.playlist_interval_mins == PLAYLIST_ON_VIDEO_END {
             out.push_str("playlist_interval_mins=eof\n");
         } else {
@@ -563,23 +547,9 @@ impl AppConfig {
         Ok(())
     }
 
-    pub fn effective_global_video(&self, system_dark: bool) -> &str {
-        if self.theme_auto_switch {
-            let preferred = if system_dark {
-                &self.dark_video_path
-            } else {
-                &self.light_video_path
-            };
-            if !preferred.is_empty() {
-                return preferred;
-            }
-        }
-        &self.video_path
-    }
-
-    pub fn video_for_monitor(&self, device_name: &str, system_dark: bool) -> &str {
+    pub fn video_for_monitor(&self, device_name: &str) -> &str {
         if self.multi_monitor_mode != MultiMonitorMode::Independent {
-            return self.effective_global_video(system_dark);
+            return &self.video_path;
         }
         if let Some((_, p)) = self
             .monitor_videos
@@ -590,7 +560,7 @@ impl AppConfig {
                 return p;
             }
         }
-        self.effective_global_video(system_dark)
+        &self.video_path
     }
 
     pub fn set_monitor_video(&mut self, device_name: &str, path: String) {

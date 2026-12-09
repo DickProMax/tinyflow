@@ -57,7 +57,6 @@ use tray::{
     CMD_PICK_VIDEO, CMD_QUIT, CMD_REATTACH, CMD_RECENT_BASE, CMD_RECENT_MAX, CMD_TOGGLE_PAUSE,
     CMD_TRIM_VRAM, WM_TRAY_ICON,
 };
-use ui::theme::is_system_dark_mode;
 
 const CTRL_CLASS: PCWSTR = w!("TinyFlowControllerWindow");
 const WM_IPC_WAKE: u32 = WM_APP + 20;
@@ -101,7 +100,6 @@ struct DaemonState {
     hibernate_timer_armed: bool,
     playlist_timer_mins: u32,
     hotkeys_registered: bool,
-    system_dark: bool,
     last_static_synced: String,
     last_gpu_recovery: Option<Instant>,
     playlist_scheduler: PlaylistScheduler,
@@ -410,8 +408,7 @@ fn run_daemon(silent: bool) {
         );
 
         let is_first_run = config.video_path.is_empty() && config.library.is_empty();
-        let system_dark = is_system_dark_mode();
-        let (topology, slots) = build_monitor_slots(&gpu, &config, ctrl_hwnd, system_dark);
+        let (topology, slots) = build_monitor_slots(&gpu, &config, ctrl_hwnd);
 
         let mut state = DaemonState {
             ctrl_hwnd,
@@ -429,7 +426,6 @@ fn run_daemon(silent: bool) {
             hibernate_timer_armed: false,
             playlist_timer_mins: 0,
             hotkeys_registered: false,
-            system_dark,
             last_static_synced: String::new(),
             last_gpu_recovery: None,
             playlist_scheduler,
@@ -488,7 +484,6 @@ fn build_monitor_slots(
     gpu: &Arc<GpuContext>,
     config: &AppConfig,
     ctrl_hwnd: HWND,
-    system_dark: bool,
 ) -> (DesktopTopology, Vec<MonitorSlot>) {
     let anchor = probe_desktop_anchor();
     let monitors = enumerate_monitors();
@@ -506,7 +501,7 @@ fn build_monitor_slots(
     for (idx, desc) in monitors.into_iter().enumerate() {
         if let Ok(host) = WallpaperHostWindow::create(&anchor, &desc) {
             let video = config
-                .video_for_monitor(&desc.device_name, system_dark)
+                .video_for_monitor(&desc.device_name)
                 .to_string();
             let slot_eof = eof_enabled
                 && (config.multi_monitor_mode == MultiMonitorMode::Independent || idx == 0);
@@ -611,17 +606,14 @@ impl DaemonState {
                             monitor_rect: Some((r.left, r.top, r.right, r.bottom)),
                             video_path: self
                                 .config
-                                .video_for_monitor(&s.desc.device_name, self.system_dark)
+                                .video_for_monitor(&s.desc.device_name)
                                 .to_string(),
                         }
                     })
                     .filter(|t| !t.video_path.is_empty())
                     .collect()
             } else {
-                let global = self
-                    .config
-                    .effective_global_video(self.system_dark)
-                    .to_string();
+                let global = self.config.video_path.clone();
                 if global.is_empty() {
                     Vec::new()
                 } else {
@@ -705,7 +697,7 @@ impl DaemonState {
 
             let has_video = !self
                 .config
-                .video_for_monitor(&slot.desc.device_name, self.system_dark)
+                .video_for_monitor(&slot.desc.device_name)
                 .is_empty();
             let (desired, fps_cap) = evaluate_eco_state(
                 &self.config,
@@ -787,7 +779,7 @@ impl DaemonState {
         for slot in &self.slots {
             let video = self
                 .config
-                .video_for_monitor(&slot.desc.device_name, self.system_dark)
+                .video_for_monitor(&slot.desc.device_name)
                 .to_string();
             slot.player.update(
                 video,
@@ -808,7 +800,7 @@ impl DaemonState {
     fn rebuild_hosts(&mut self) {
         self.slots.clear();
         let (topology, slots) =
-            build_monitor_slots(&self.gpu, &self.config, self.ctrl_hwnd, self.system_dark);
+            build_monitor_slots(&self.gpu, &self.config, self.ctrl_hwnd);
         self.topology = topology;
         self.slots = slots;
         self.maybe_sync_static_wallpaper();
@@ -869,7 +861,7 @@ impl DaemonState {
 
             let video = self
                 .config
-                .video_for_monitor(&slot.desc.device_name, self.system_dark)
+                .video_for_monitor(&slot.desc.device_name)
                 .to_string();
             slot.player.update(
                 video,
@@ -960,7 +952,7 @@ impl DaemonState {
             for slot in &self.slots {
                 let video = self
                     .config
-                    .video_for_monitor(&slot.desc.device_name, self.system_dark)
+                    .video_for_monitor(&slot.desc.device_name)
                     .to_string();
                 slot.player.update(
                     video,
@@ -1001,7 +993,7 @@ impl DaemonState {
             Ok(new_gpu) => {
                 self.gpu = Arc::new(new_gpu);
                 let (topology, slots) =
-                    build_monitor_slots(&self.gpu, &self.config, self.ctrl_hwnd, self.system_dark);
+                    build_monitor_slots(&self.gpu, &self.config, self.ctrl_hwnd);
                 self.topology = topology;
                 self.slots = slots;
                 self.maybe_sync_static_wallpaper();
@@ -1019,13 +1011,6 @@ impl DaemonState {
 
     fn switch_global_video(&mut self, path: String) {
         self.config.video_path = path.clone();
-        if self.config.theme_auto_switch {
-            if self.system_dark {
-                self.config.dark_video_path = path.clone();
-            } else {
-                self.config.light_video_path = path.clone();
-            }
-        }
         self.config.add_to_library(&path);
         self.config.manual_paused = false;
         let _ = self.config.save();
@@ -1041,20 +1026,13 @@ impl DaemonState {
         };
         if pool.len() <= 1 {
             if let Some(only) = pool.first() {
-                if !self
-                    .config
-                    .effective_global_video(self.system_dark)
-                    .eq_ignore_ascii_case(only)
-                {
+                if !self.config.video_path.eq_ignore_ascii_case(only) {
                     self.switch_global_video(only.clone());
                 }
             }
             return;
         }
-        let cur = self
-            .config
-            .effective_global_video(self.system_dark)
-            .to_string();
+        let cur = self.config.video_path.clone();
         if let Some(next) =
             self.playlist_scheduler
                 .pick_next(&pool, &cur, self.config.playlist_order)
@@ -1084,10 +1062,7 @@ impl DaemonState {
         if self.config.multi_monitor_mode == MultiMonitorMode::Independent {
             if let Some(slot) = self.slots.get(monitor_idx) {
                 let dev = slot.desc.device_name.clone();
-                let cur = self
-                    .config
-                    .video_for_monitor(&dev, self.system_dark)
-                    .to_string();
+                let cur = self.config.video_for_monitor(&dev).to_string();
                 if let Some(next) =
                     self.playlist_scheduler
                         .pick_next(&pool, &cur, self.config.playlist_order)
@@ -1108,17 +1083,6 @@ impl DaemonState {
         let _ = self.config.save();
         let cfg = self.config.clone();
         self.apply_config(cfg);
-    }
-
-    fn handle_system_theme_change(&mut self) {
-        let dark = is_system_dark_mode();
-        if dark != self.system_dark {
-            self.system_dark = dark;
-            if self.config.theme_auto_switch {
-                let cfg = self.config.clone();
-                self.apply_config(cfg);
-            }
-        }
     }
 
     fn drain_ipc(&mut self) {
@@ -1273,10 +1237,7 @@ unsafe extern "system" fn ctrl_wnd_proc(
                 let ev = (lparam.0 & 0xFFFF) as u32;
                 if ev == WM_RBUTTONUP {
                     let lang = state.config.language.resolve();
-                    let active_video = state
-                        .config
-                        .effective_global_video(state.system_dark)
-                        .to_string();
+                    let active_video = state.config.video_path.clone();
                     deferred_task = Some(DeferredDaemonTask::ShowTrayMenu {
                         hwnd: state.ctrl_hwnd,
                         lang,
@@ -1342,7 +1303,6 @@ unsafe extern "system" fn ctrl_wnd_proc(
                 true
             }
             WM_SETTINGCHANGE => {
-                state.handle_system_theme_change();
                 // Taskbar work-area changes or Display Scaling (DPI %) changes also arrive here.
                 state.schedule_display_sync();
                 true
