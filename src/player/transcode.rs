@@ -561,26 +561,63 @@ unsafe fn build_gpu_dxgi_nv12_sample(
     Ok(sample)
 }
 
+/// Computes the output `.mp4` path right alongside the original source file,
+/// falling back to `%LOCALAPPDATA%\TinyFlow\optimized\` only if the source has no parent folder.
+/// Never overwrites the source file itself.
+pub fn compute_output_path(in_p: &Path, preset: ImportResolution) -> PathBuf {
+    let out_dir = in_p
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| AppConfig::config_dir().join("optimized"));
+    let raw_stem = in_p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("wallpaper");
+    let base_stem = strip_resolution_suffix(raw_stem);
+    let candidate = out_dir.join(format!("{}_{}.mp4", base_stem, preset.file_tag()));
+    if candidate
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&in_p.to_string_lossy())
+    {
+        out_dir.join(format!("{}_{}_copy.mp4", base_stem, preset.file_tag()))
+    } else {
+        candidate
+    }
+}
+
 unsafe fn transcode_inner(input_path: &str, preset: ImportResolution) -> Result<PathBuf, String> {
     let in_p = Path::new(input_path);
     if !in_p.exists() {
         return Err("source video does not exist".to_string());
     }
 
-    let out_dir = AppConfig::config_dir().join("optimized");
-    std::fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir failed: {e}"))?;
-    let raw_stem = in_p
+    let mut out_path = compute_output_path(in_p, preset);
+    let out_dir = out_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| AppConfig::config_dir().join("optimized"));
+
+    // Verify source folder is writable; fall back cleanly to `%LOCALAPPDATA%\TinyFlow\optimized\`
+    // only on read-only media (e.g., optical drives or write-protected shares).
+    let probe_tmp = out_dir.join(format!(".tinyflow_write_test_{}.tmp", std::process::id()));
+    let effective_dir = if std::fs::File::create(&probe_tmp).is_ok() {
+        let _ = std::fs::remove_file(&probe_tmp);
+        out_dir
+    } else {
+        let fallback = AppConfig::config_dir().join("optimized");
+        std::fs::create_dir_all(&fallback).map_err(|e| format!("mkdir failed: {e}"))?;
+        if let Some(fname) = out_path.file_name() {
+            out_path = fallback.join(fname);
+        }
+        fallback
+    };
+
+    let out_stem = out_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("wallpaper");
-    let base_stem = strip_resolution_suffix(raw_stem);
-    let out_path = out_dir.join(format!("{}_{}.mp4", base_stem, preset.file_tag()));
-    let tmp_path = out_dir.join(format!(
-        "{}_{}.{}.tmp.mp4",
-        base_stem,
-        preset.file_tag(),
-        std::process::id()
-    ));
+    let tmp_path = effective_dir.join(format!("{}.{}.tmp.mp4", out_stem, std::process::id()));
     let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
 
     let gpu = GpuContext::new(true)
@@ -678,8 +715,9 @@ unsafe fn transcode_inner(input_path: &str, preset: ImportResolution) -> Result<
         Ok(())
     })();
 
-    // Always drop sink BEFORE removing or renaming temp file so Windows releases the file handle!
+    // Always drop sink & decoder BEFORE removing or renaming temp file so Windows releases handles!
     drop(sink);
+    drop(decoder);
     encode_res?;
 
     if written_frames == 0 {
@@ -813,5 +851,21 @@ mod tests {
             2560,
             1440
         ));
+    }
+
+    #[test]
+    fn saves_converted_and_compressed_copies_next_to_source_without_overwriting_original() {
+        assert_eq!(
+            compute_output_path(Path::new(r"D:\app\scene.mov"), ImportResolution::P1440),
+            PathBuf::from(r"D:\app\scene_2k.mp4")
+        );
+        assert_eq!(
+            compute_output_path(Path::new(r"D:\app\scene_4k.mp4"), ImportResolution::P1080),
+            PathBuf::from(r"D:\app\scene_4k_1080p.mp4")
+        );
+        assert_eq!(
+            compute_output_path(Path::new(r"D:\app\scene_2k.mp4"), ImportResolution::P1440),
+            PathBuf::from(r"D:\app\scene_2k_copy.mp4")
+        );
     }
 }
