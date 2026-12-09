@@ -8,7 +8,8 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
     MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
     MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READER_ALL_STREAMS,
-    MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_VERSION,
+    MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
+    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_VERSION,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
@@ -48,15 +49,24 @@ unsafe fn transcode_inner(input_path: &str) -> Result<PathBuf, String> {
         .unwrap_or("wallpaper");
     let out_path = out_dir.join(format!("{}_eco.mp4", stem));
 
-    // Reader with video processing enabled (allows NV12 scaling / conversion from exotic codecs).
-    let mut r_attrs: Option<IMFAttributes> = None;
-    MFCreateAttributes(&mut r_attrs, 3).map_err(|e| e.to_string())?;
-    let r_attrs = r_attrs.unwrap();
-    let _ = r_attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
-    let _ = r_attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
-
-    let reader = MFCreateSourceReaderFromURL(&HSTRING::from(input_path), &r_attrs)
-        .map_err(|e| format!("open source failed: {e}"))?;
+    // Reader with Advanced Video Processing enabled (handles rotated QuickTime `.mov`, 10-bit/4:2:2/RGB MOV).
+    let in_url = HSTRING::from(input_path);
+    let reader = {
+        let mut r_attrs: Option<IMFAttributes> = None;
+        MFCreateAttributes(&mut r_attrs, 3).map_err(|e| e.to_string())?;
+        let r_attrs = r_attrs.unwrap();
+        let _ = r_attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+        let _ = r_attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1);
+        MFCreateSourceReaderFromURL(&in_url, &r_attrs).or_else(|_| {
+            let mut fb: Option<IMFAttributes> = None;
+            MFCreateAttributes(&mut fb, 3)?;
+            let fb = fb.unwrap();
+            let _ = fb.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+            let _ = fb.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
+            MFCreateSourceReaderFromURL(&in_url, &fb)
+        })
+    }
+    .map_err(|e| format!("open source failed: {e}"))?;
     let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
     reader
         .SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, true)
@@ -85,7 +95,7 @@ unsafe fn transcode_inner(input_path: &str) -> Result<PathBuf, String> {
     let (dst_w, dst_h, bitrate) = compute_eco_target_size(src_w, src_h, cap_long, cap_short);
     let dst_fps: u32 = if src_fps <= 25.5 { 24 } else { 30 };
 
-    // Request NV12 output from reader at target resolution
+    // Request NV12 output from reader at target resolution (fall back to native size if source rejects scaling).
     let dec_mt: IMFMediaType = MFCreateMediaType().map_err(|e| e.to_string())?;
     dec_mt
         .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
@@ -97,9 +107,25 @@ unsafe fn transcode_inner(input_path: &str) -> Result<PathBuf, String> {
         &MF_MT_FRAME_SIZE,
         ((dst_w as u64) << 32) | (dst_h as u64),
     );
-    reader
+    if reader
         .SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, None, &dec_mt)
-        .map_err(|e| format!("set NV12 reader type failed: {e}"))?;
+        .is_err()
+    {
+        let fallback_mt: IMFMediaType = MFCreateMediaType().map_err(|e| e.to_string())?;
+        fallback_mt
+            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+            .map_err(|e| e.to_string())?;
+        fallback_mt
+            .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
+            .map_err(|e| e.to_string())?;
+        reader
+            .SetCurrentMediaType(
+                MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                None,
+                &fallback_mt,
+            )
+            .map_err(|e| format!("set NV12 reader type failed: {e}"))?;
+    }
 
     // Re-read actual reader size (in case MFT kept native dimensions)
     let cur_mt = reader

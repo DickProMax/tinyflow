@@ -10,9 +10,9 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer, IMFAttributes, IMFMediaType, IMFSample, MFCreateAttributes, MFCreateMediaType,
     MFCreateSourceReaderFromURL, MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_RGB32,
-    MFSTARTUP_LITE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
-    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
-    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_VERSION,
+    MFSTARTUP_LITE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_VIDEO_ROTATION,
+    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
+    MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_VERSION,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
@@ -258,15 +258,22 @@ unsafe fn extract_and_apply_all(
 }
 
 unsafe fn extract_first_frame_bmp(video_path: &str, bmp_path: &PathBuf) -> Result<(), String> {
-    let mut attrs: Option<IMFAttributes> = None;
-    MFCreateAttributes(&mut attrs, 2).map_err(|e| e.to_string())?;
-    let attrs = attrs.unwrap();
-    attrs
-        .SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)
-        .map_err(|e| e.to_string())?;
-
     let url = HSTRING::from(video_path);
-    let reader = MFCreateSourceReaderFromURL(&url, &attrs).map_err(|e| e.to_string())?;
+    // Prefer Advanced Video Processing so rotated QuickTime `.mov` files render upright in static fallback.
+    let reader = {
+        let mut attrs: Option<IMFAttributes> = None;
+        MFCreateAttributes(&mut attrs, 2).map_err(|e| e.to_string())?;
+        let attrs = attrs.unwrap();
+        let _ = attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1);
+        MFCreateSourceReaderFromURL(&url, &attrs).or_else(|_| {
+            let mut fb: Option<IMFAttributes> = None;
+            MFCreateAttributes(&mut fb, 2)?;
+            let fb = fb.unwrap();
+            fb.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
+            MFCreateSourceReaderFromURL(&url, &fb)
+        })
+    }
+    .map_err(|e| e.to_string())?;
     let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
     reader
         .SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, true)
@@ -279,9 +286,35 @@ unsafe fn extract_first_frame_bmp(video_path: &str, bmp_path: &PathBuf) -> Resul
     out_type
         .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
         .map_err(|e| e.to_string())?;
-    reader
+    if let Ok(native_mt) = reader.GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, 0)
+    {
+        let rot = native_mt.GetUINT32(&MF_MT_VIDEO_ROTATION).unwrap_or(0) % 360;
+        if rot != 0 {
+            let _ = out_type.SetUINT32(&MF_MT_VIDEO_ROTATION, 0);
+            if rot == 90 || rot == 270 {
+                if let Ok(packed) = native_mt.GetUINT64(&MF_MT_FRAME_SIZE) {
+                    let nw = ((packed >> 32) as u32).max(2);
+                    let nh = ((packed & 0xFFFF_FFFF) as u32).max(2);
+                    let _ = out_type.SetUINT64(&MF_MT_FRAME_SIZE, ((nh as u64) << 32) | (nw as u64));
+                }
+            }
+        }
+    }
+    if reader
         .SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, None, &out_type)
-        .map_err(|e| e.to_string())?;
+        .is_err()
+    {
+        let plain: IMFMediaType = MFCreateMediaType().map_err(|e| e.to_string())?;
+        plain
+            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+            .map_err(|e| e.to_string())?;
+        plain
+            .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
+            .map_err(|e| e.to_string())?;
+        reader
+            .SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, None, &plain)
+            .map_err(|e| e.to_string())?;
+    }
 
     let mut sample: Option<IMFSample> = None;
     for _ in 0..8 {

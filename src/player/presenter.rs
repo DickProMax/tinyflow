@@ -18,9 +18,9 @@ use windows::Win32::Graphics::DirectComposition::{
     IDCompositionSurface, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED,
-    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
-    DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC,
+    DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+    DXGI_COLOR_SPACE_TYPE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12,
+    DXGI_FORMAT_P010, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     IDXGIDecodeSwapChain, IDXGIFactory2, IDXGIFactoryMedia, IDXGIResource, IDXGISwapChain1,
@@ -113,7 +113,7 @@ struct VideoProcessorState {
     processor: ID3D11VideoProcessor,
     /// Cached `ID3D11VideoProcessorOutputView` per flip-chain backbuffer pointer (BufferCount = 2).
     out_views: Vec<(usize, windows::Win32::Graphics::Direct3D11::ID3D11VideoProcessorOutputView)>,
-    last_cs: Option<VideoColorSpace>,
+    last_in_cs: Option<DXGI_COLOR_SPACE_TYPE>,
     last_src: Option<RECT>,
     last_dst: Option<RECT>,
     in_w: u32,
@@ -777,7 +777,7 @@ impl DirectCompPresenter {
                     enumerator,
                     processor,
                     out_views: Vec::with_capacity(2),
-                    last_cs: None,
+                    last_in_cs: None,
                     last_src: None,
                     last_dst: None,
                     in_w: desc.Width,
@@ -805,20 +805,24 @@ impl DirectCompPresenter {
         };
 
         unsafe {
-            // Configure exact input/output color space only when changed (HDR-to-SDR tone mapping).
-            if st.last_cs != Some(frame.color_space) {
+            // Configure exact input/output color space only when changed:
+            // - NV12 / P010 streams use their exact YCbCr matrix (including HDR10/HLG BT.2020 tone mapping)
+            // - RGB32 / BGRA streams (e.g. QuickTime RGB/PNG/ProRes MOV fallback) MUST declare RGB input!
+            let input_dxgi_cs = if desc.Format == DXGI_FORMAT_NV12 || desc.Format == DXGI_FORMAT_P010
+            {
+                frame.color_space.to_dxgi_ycbcr()
+            } else {
+                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+            };
+            if st.last_in_cs != Some(input_dxgi_cs) {
                 if let Ok(vc1) = st.video_context.cast::<ID3D11VideoContext1>() {
-                    vc1.VideoProcessorSetStreamColorSpace1(
-                        &st.processor,
-                        0,
-                        frame.color_space.to_dxgi_ycbcr(),
-                    );
+                    vc1.VideoProcessorSetStreamColorSpace1(&st.processor, 0, input_dxgi_cs);
                     vc1.VideoProcessorSetOutputColorSpace1(
                         &st.processor,
                         DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
                     );
                 }
-                st.last_cs = Some(frame.color_space);
+                st.last_in_cs = Some(input_dxgi_cs);
             }
 
             let backbuffer: ID3D11Texture2D = st.swapchain.GetBuffer(0)?;
