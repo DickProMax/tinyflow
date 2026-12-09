@@ -743,7 +743,8 @@ impl DaemonState {
     fn apply_config(&mut self, mut new_cfg: AppConfig) {
         let gpu_pref_changed = self.config.prefer_igpu != new_cfg.prefer_igpu;
         let eco_changed = self.config.eco_qos != new_cfg.eco_qos;
-        let group_changed = self.config.playlist_group != new_cfg.playlist_group
+        let group_changed = self.config.groups != new_cfg.groups
+            || self.config.active_group != new_cfg.active_group
             || self.config.playlist_order != new_cfg.playlist_order;
         let was_sync = self.config.sync_static_wallpaper;
         // Preserve backed-up original wallpaper if Settings wrote an older snapshot
@@ -1032,8 +1033,12 @@ impl DaemonState {
         self.apply_config(cfg);
     }
 
-    fn next_wallpaper(&mut self) {
-        let pool = self.config.active_playlist_pool();
+    fn next_wallpaper(&mut self, manual: bool) {
+        let pool = if manual {
+            self.config.manual_next_pool()
+        } else {
+            self.config.active_playlist_pool()
+        };
         if pool.len() <= 1 {
             if let Some(only) = pool.first() {
                 if !self
@@ -1095,7 +1100,7 @@ impl DaemonState {
                 }
             }
         }
-        self.next_wallpaper();
+        self.next_wallpaper(false);
     }
 
     fn toggle_pause(&mut self) {
@@ -1126,7 +1131,7 @@ impl DaemonState {
                 }
                 IpcCommand::OpenSettings => launch_settings_process(),
                 IpcCommand::TogglePause => self.toggle_pause(),
-                IpcCommand::NextWallpaper => self.next_wallpaper(),
+                IpcCommand::NextWallpaper => self.next_wallpaper(true),
                 IpcCommand::ReattachDesktop => self.rebuild_hosts(),
                 IpcCommand::TrimVram => self.gpu.trim_vram(),
                 IpcCommand::Quit => quit = true,
@@ -1303,7 +1308,7 @@ unsafe extern "system" fn ctrl_wnd_proc(
                             lang: state.config.language.resolve(),
                         });
                     }
-                    CMD_NEXT_WALL => state.next_wallpaper(),
+                    CMD_NEXT_WALL => state.next_wallpaper(true),
                     CMD_TOGGLE_PAUSE => state.toggle_pause(),
                     CMD_REATTACH => state.rebuild_hosts(),
                     CMD_TRIM_VRAM => state.gpu.trim_vram(),
@@ -1315,7 +1320,7 @@ unsafe extern "system" fn ctrl_wnd_proc(
             WM_HOTKEY => {
                 match wparam.0 as i32 {
                     HOTKEY_PAUSE_ID => state.toggle_pause(),
-                    HOTKEY_NEXT_ID => state.next_wallpaper(),
+                    HOTKEY_NEXT_ID => state.next_wallpaper(true),
                     _ => {}
                 }
                 true
@@ -1420,7 +1425,7 @@ unsafe extern "system" fn ctrl_wnd_proc(
                         state.sync_display_geometry();
                     }
                     TIMER_PLAYLIST => {
-                        state.next_wallpaper();
+                        state.next_wallpaper(false);
                     }
                     TIMER_TELEMETRY => {
                         state.refresh_telemetry();

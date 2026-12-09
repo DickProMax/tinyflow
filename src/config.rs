@@ -135,6 +135,14 @@ impl PlaylistOrder {
     }
 }
 
+/// A user-created named wallpaper video group whose playback sequence strictly follows
+/// the order in which the user checked videos from the library (`#1 → #2 → #3...`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoGroup {
+    pub name: String,
+    pub videos: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppConfig {
     /// UI & tray language (`Auto` detects system language on startup; user can switch manually anytime).
@@ -179,10 +187,12 @@ pub struct AppConfig {
     pub dark_video_path: String,
     /// Automatic playlist rotation trigger (0 = off, 1 = on video end, 5/15/30/60 = mins, 1440 = on boot).
     pub playlist_interval_mins: u32,
-    /// Playback order for the active wallpaper group (`Sequential` loop or fair `Random` shuffle).
+    /// Playback order for the active video group (`Sequential` in checked order or fair `Random` shuffle).
     pub playlist_order: PlaylistOrder,
-    /// User-curated wallpaper video group for sequential/random rotation (empty = fallback to full library).
-    pub playlist_group: Vec<String>,
+    /// User-created named wallpaper video groups (each stores videos in exact check-in order).
+    pub groups: Vec<VideoGroup>,
+    /// Name of the currently selected/active video group (`""` = single-wallpaper mode).
+    pub active_group: String,
     /// Process basenames that force immediate VRAM hibernate even when windowed (e.g. `blender.exe`).
     pub force_hibernate_apps: Vec<String>,
     /// Process basenames ignored by occlusion detection (e.g. `rainmeter.exe`).
@@ -225,7 +235,8 @@ impl Default for AppConfig {
             dark_video_path: String::new(),
             playlist_interval_mins: 0,
             playlist_order: PlaylistOrder::Sequential,
-            playlist_group: Vec::new(),
+            groups: Vec::new(),
+            active_group: String::new(),
             force_hibernate_apps: Vec::new(),
             ignore_occlusion_apps: vec![
                 "rainmeter.exe".to_string(),
@@ -315,14 +326,53 @@ impl AppConfig {
                     "playlist_order" => {
                         cfg.playlist_order = PlaylistOrder::from_str(val);
                     }
+                    "active_group" => {
+                        cfg.active_group = val.to_string();
+                    }
+                    "group_def" => {
+                        let name = val.trim();
+                        if !name.is_empty() && !cfg.groups.iter().any(|g| g.name == name) {
+                            cfg.groups.push(VideoGroup {
+                                name: name.to_string(),
+                                videos: Vec::new(),
+                            });
+                        }
+                    }
+                    "group_item" => {
+                        if let Some((gname, vpath)) = val.split_once('|') {
+                            let gname = gname.trim();
+                            let vpath = vpath.trim();
+                            if !gname.is_empty() && !vpath.is_empty() {
+                                if let Some(g) = cfg.groups.iter_mut().find(|g| g.name == gname) {
+                                    if !g.videos.iter().any(|x| x.eq_ignore_ascii_case(vpath)) {
+                                        g.videos.push(vpath.to_string());
+                                    }
+                                } else {
+                                    cfg.groups.push(VideoGroup {
+                                        name: gname.to_string(),
+                                        videos: vec![vpath.to_string()],
+                                    });
+                                }
+                            }
+                        }
+                    }
                     "playlist_group" => {
-                        if !val.is_empty()
-                            && !cfg
-                                .playlist_group
-                                .iter()
-                                .any(|x| x.eq_ignore_ascii_case(val))
-                        {
-                            cfg.playlist_group.push(val.to_string());
+                        // Backwards-compatible migration from v0.8.0 flat `playlist_group=` entries
+                        if !val.is_empty() {
+                            const LEGACY_NAME: &str = "Group 1";
+                            if let Some(g) = cfg.groups.iter_mut().find(|g| g.name == LEGACY_NAME) {
+                                if !g.videos.iter().any(|x| x.eq_ignore_ascii_case(val)) {
+                                    g.videos.push(val.to_string());
+                                }
+                            } else {
+                                cfg.groups.push(VideoGroup {
+                                    name: LEGACY_NAME.to_string(),
+                                    videos: vec![val.to_string()],
+                                });
+                            }
+                            if cfg.active_group.is_empty() {
+                                cfg.active_group = LEGACY_NAME.to_string();
+                            }
                         }
                     }
                     "force_hibernate_apps" => {
@@ -438,6 +488,7 @@ impl AppConfig {
             ));
         }
         out.push_str(&format!("playlist_order={}\n", self.playlist_order.as_str()));
+        out.push_str(&format!("active_group={}\n", self.active_group));
         out.push_str(&format!(
             "force_hibernate_apps={}\n",
             self.force_hibernate_apps.join(",")
@@ -464,8 +515,12 @@ impl AppConfig {
         for item in &self.library {
             out.push_str(&format!("library={}\n", item));
         }
-        for item in &self.playlist_group {
-            out.push_str(&format!("playlist_group={}\n", item));
+        for group in &self.groups {
+            let safe_name = group.name.replace(['|', '\r', '\n'], " ");
+            out.push_str(&format!("group_def={}\n", safe_name));
+            for v in &group.videos {
+                out.push_str(&format!("group_item={}|{}\n", safe_name, v));
+            }
         }
 
         let path = Self::config_path();
@@ -534,73 +589,101 @@ impl AppConfig {
 
     pub fn remove_from_library(&mut self, path: &str) {
         self.library.retain(|x| !x.eq_ignore_ascii_case(path));
-        self.playlist_group
-            .retain(|x| !x.eq_ignore_ascii_case(path));
+        for g in &mut self.groups {
+            g.videos.retain(|x| !x.eq_ignore_ascii_case(path));
+        }
     }
 
     pub fn prune_missing_library(&mut self) -> usize {
         let before = self.library.len();
         self.library.retain(|p| Path::new(p).exists());
-        self.playlist_group.retain(|p| Path::new(p).exists());
+        for g in &mut self.groups {
+            g.videos.retain(|p| Path::new(p).exists());
+        }
         before.saturating_sub(self.library.len())
     }
 
-    pub fn is_in_playlist_group(&self, path: &str) -> bool {
-        !path.is_empty()
-            && self
-                .playlist_group
-                .iter()
-                .any(|x| x.eq_ignore_ascii_case(path))
+    /// Creates a new uniquely named video group (`{prefix} 1`, `{prefix} 2`, ...) and selects it.
+    pub fn create_group(&mut self, prefix: &str) -> String {
+        let base = if prefix.trim().is_empty() {
+            "Group"
+        } else {
+            prefix.trim()
+        };
+        let mut idx = 1usize;
+        let name = loop {
+            let candidate = format!("{} {}", base, idx);
+            if !self.groups.iter().any(|g| g.name == candidate) {
+                break candidate;
+            }
+            idx += 1;
+        };
+        self.groups.push(VideoGroup {
+            name: name.clone(),
+            videos: Vec::new(),
+        });
+        self.active_group = name.clone();
+        name
     }
 
-    pub fn add_to_playlist_group(&mut self, path: &str) {
-        if path.is_empty() {
-            return;
+    pub fn delete_group(&mut self, name: &str) {
+        self.groups.retain(|g| g.name != name);
+        if self.active_group == name {
+            self.active_group.clear();
+        }
+    }
+
+    pub fn active_group_ref(&self) -> Option<&VideoGroup> {
+        if self.active_group.is_empty() {
+            return None;
+        }
+        self.groups.iter().find(|g| g.name == self.active_group)
+    }
+
+    /// Returns the 1-based playback order (`1, 2, 3...`) of `path` inside the currently active group.
+    pub fn active_group_video_order(&self, path: &str) -> Option<usize> {
+        let g = self.active_group_ref()?;
+        g.videos
+            .iter()
+            .position(|x| x.eq_ignore_ascii_case(path))
+            .map(|i| i + 1)
+    }
+
+    /// Toggles `path` inside the currently active group, appending to the tail when checked so
+    /// the exact check-in order determines playback order (`#1 → #2 → #3...`).
+    /// Returns `Some(order_1_based)` when checked, or `None` when unchecked.
+    pub fn toggle_video_in_active_group(&mut self, path: &str) -> Option<usize> {
+        if path.is_empty() || self.active_group.is_empty() {
+            return None;
         }
         self.add_to_library(path);
-        if !self.is_in_playlist_group(path) {
-            self.playlist_group.push(path.to_string());
-        }
-    }
-
-    /// Toggles `path` inside the curated wallpaper video group. Returns `true` if now included.
-    pub fn toggle_playlist_group(&mut self, path: &str) -> bool {
-        if path.is_empty() {
-            return false;
-        }
-        if self.is_in_playlist_group(path) {
-            self.playlist_group
-                .retain(|x| !x.eq_ignore_ascii_case(path));
-            false
+        let active_name = self.active_group.clone();
+        let g = self.groups.iter_mut().find(|g| g.name == active_name)?;
+        if let Some(pos) = g.videos.iter().position(|x| x.eq_ignore_ascii_case(path)) {
+            g.videos.remove(pos);
+            None
         } else {
-            self.add_to_library(path);
-            self.playlist_group.push(path.to_string());
-            true
+            g.videos.push(path.to_string());
+            Some(g.videos.len())
         }
     }
 
-    pub fn select_all_to_playlist_group(&mut self) {
-        for p in self.library.clone() {
-            if Path::new(&p).exists() && !self.is_in_playlist_group(&p) {
-                self.playlist_group.push(p);
-            }
+    pub fn clear_active_group_videos(&mut self) {
+        let active_name = self.active_group.clone();
+        if let Some(g) = self.groups.iter_mut().find(|g| g.name == active_name) {
+            g.videos.clear();
         }
     }
 
-    pub fn clear_playlist_group(&mut self) {
-        self.playlist_group.clear();
-    }
-
-    /// Returns the active playlist pool: user's curated `playlist_group` if non-empty,
-    /// otherwise falls back to the full `library`. Missing files on disk are skipped when
-    /// at least one existing file is available.
+    /// Returns the active playlist pool strictly from the selected `active_group` (in exact
+    /// check-in order). When no group is selected (`active_group == ""`), returns empty so
+    /// single-wallpaper mode never unexpectedly rotates unchecked videos.
     pub fn active_playlist_pool(&self) -> Vec<String> {
-        let source = if !self.playlist_group.is_empty() {
-            &self.playlist_group
-        } else {
-            &self.library
+        let Some(g) = self.active_group_ref() else {
+            return Vec::new();
         };
-        let existing: Vec<String> = source
+        let existing: Vec<String> = g
+            .videos
             .iter()
             .filter(|p| Path::new(p).exists())
             .cloned()
@@ -608,7 +691,27 @@ impl AppConfig {
         if !existing.is_empty() {
             existing
         } else {
-            source.clone()
+            g.videos.clone()
+        }
+    }
+
+    /// Candidate pool for manual "Next Wallpaper" (tray / hotkey): uses the active group when
+    /// selected, otherwise falls back gracefully to the full library.
+    pub fn manual_next_pool(&self) -> Vec<String> {
+        let group_pool = self.active_playlist_pool();
+        if !group_pool.is_empty() {
+            return group_pool;
+        }
+        let existing: Vec<String> = self
+            .library
+            .iter()
+            .filter(|p| Path::new(p).exists())
+            .cloned()
+            .collect();
+        if !existing.is_empty() {
+            existing
+        } else {
+            self.library.clone()
         }
     }
 }
@@ -802,27 +905,50 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn playlist_group_overrides_library_and_cascades_removal() {
+    fn named_video_groups_preserve_exact_check_order_and_cascade_removal() {
         let mut cfg = AppConfig::default();
         cfg.add_to_library("a.mp4");
         cfg.add_to_library("b.mp4");
         cfg.add_to_library("c.mp4");
 
-        // Empty custom group falls back to full library
-        assert_eq!(cfg.active_playlist_pool().len(), 3);
+        // No active group initially -> auto pool is empty (single-wallpaper mode)
+        assert!(cfg.active_playlist_pool().is_empty());
 
-        // Curated group restricts active rotation strictly to selected videos
-        assert!(cfg.toggle_playlist_group("a.mp4"));
-        assert!(cfg.toggle_playlist_group("c.mp4"));
+        // Create Group 1 and check videos in custom order: c -> a -> b
+        let g1 = cfg.create_group("分组");
+        assert_eq!(g1, "分组 1");
+        assert_eq!(cfg.toggle_video_in_active_group("c.mp4"), Some(1));
+        assert_eq!(cfg.toggle_video_in_active_group("a.mp4"), Some(2));
+        assert_eq!(cfg.toggle_video_in_active_group("b.mp4"), Some(3));
+        assert_eq!(cfg.active_group_video_order("c.mp4"), Some(1));
+        assert_eq!(cfg.active_group_video_order("a.mp4"), Some(2));
+        assert_eq!(cfg.active_group_video_order("b.mp4"), Some(3));
         assert_eq!(
             cfg.active_playlist_pool(),
-            vec!["a.mp4".to_string(), "c.mp4".to_string()]
+            vec!["c.mp4".to_string(), "a.mp4".to_string(), "b.mp4".to_string()]
         );
 
-        // Removing a video from library removes it from playlist_group too
-        cfg.remove_from_library("a.mp4");
-        assert!(!cfg.is_in_playlist_group("a.mp4"));
+        // Unchecking #2 ("a.mp4") shifts #3 ("b.mp4") to #2 while keeping exact relative order!
+        assert_eq!(cfg.toggle_video_in_active_group("a.mp4"), None);
+        assert_eq!(cfg.active_group_video_order("c.mp4"), Some(1));
+        assert_eq!(cfg.active_group_video_order("b.mp4"), Some(2));
+
+        // Creating Group 2 gets unique name & independent selection
+        let g2 = cfg.create_group("分组");
+        assert_eq!(g2, "分组 2");
+        assert_eq!(cfg.toggle_video_in_active_group("b.mp4"), Some(1));
+        assert_eq!(cfg.active_playlist_pool(), vec!["b.mp4".to_string()]);
+
+        // Removing from library cascades across ALL groups
+        cfg.remove_from_library("b.mp4");
+        assert!(cfg.active_playlist_pool().is_empty());
+        cfg.active_group = g1;
         assert_eq!(cfg.active_playlist_pool(), vec!["c.mp4".to_string()]);
+
+        // Deleting active group returns cleanly to single-wallpaper mode
+        cfg.delete_group("分组 1");
+        assert!(cfg.active_group.is_empty());
+        assert_eq!(cfg.groups.len(), 1);
     }
 
     #[test]
