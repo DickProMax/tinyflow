@@ -256,9 +256,7 @@ pub fn pick_video_files(owner: HWND, lang: Lang) -> Vec<String> {
     let s = tr(lang);
     let title_h = HSTRING::from(s.picker_title);
     let vid_name = HSTRING::from(s.picker_videos);
-    let vid_spec = HSTRING::from(
-        "*.mp4;*.mov;*.m4v;*.mkv;*.webm;*.wmv;*.avi;*.ts;*.m2ts;*.mpg;*.mpeg;*.flv;*.gif;*.webp",
-    );
+    let vid_spec = HSTRING::from("*.mp4;*.mov;*.m4v;*.mkv;*.wmv;*.webm");
     let all_name = HSTRING::from(s.picker_all);
     let all_spec = HSTRING::from("*.*");
 
@@ -314,9 +312,7 @@ pub fn pick_video_file(owner: HWND, lang: Lang) -> Option<String> {
     let s = tr(lang);
     let title_h = HSTRING::from(s.picker_title);
     let vid_name = HSTRING::from(s.picker_videos);
-    let vid_spec = HSTRING::from(
-        "*.mp4;*.mov;*.m4v;*.mkv;*.webm;*.wmv;*.avi;*.ts;*.m2ts;*.mpg;*.mpeg;*.flv;*.gif;*.webp",
-    );
+    let vid_spec = HSTRING::from("*.mp4;*.mov;*.m4v;*.mkv;*.wmv;*.webm");
     let all_name = HSTRING::from(s.picker_all);
     let all_spec = HSTRING::from("*.*");
 

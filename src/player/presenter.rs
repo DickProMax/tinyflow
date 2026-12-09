@@ -18,9 +18,9 @@ use windows::Win32::Graphics::DirectComposition::{
     IDCompositionSurface, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
-    DXGI_COLOR_SPACE_TYPE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12,
-    DXGI_FORMAT_P010, DXGI_SAMPLE_DESC,
+    DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED,
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     IDXGIDecodeSwapChain, IDXGIFactory2, IDXGIFactoryMedia, IDXGIResource, IDXGISwapChain1,
@@ -105,16 +105,6 @@ impl Drop for Nv12DirectState {
     }
 }
 
-struct BgraDirectState {
-    swapchain: IDXGISwapChain1,
-    _scale: IDCompositionScaleTransform,
-    crop_w: u32,
-    crop_h: u32,
-    dst_w: u32,
-    dst_h: u32,
-    scale_mode: ScaleMode,
-}
-
 struct VideoProcessorState {
     swapchain: IDXGISwapChain1,
     video_device: ID3D11VideoDevice,
@@ -123,7 +113,7 @@ struct VideoProcessorState {
     processor: ID3D11VideoProcessor,
     /// Cached `ID3D11VideoProcessorOutputView` per flip-chain backbuffer pointer (BufferCount = 2).
     out_views: Vec<(usize, windows::Win32::Graphics::Direct3D11::ID3D11VideoProcessorOutputView)>,
-    last_in_cs: Option<DXGI_COLOR_SPACE_TYPE>,
+    last_cs: Option<VideoColorSpace>,
     last_src: Option<RECT>,
     last_dst: Option<RECT>,
     in_w: u32,
@@ -161,7 +151,6 @@ pub struct DirectCompPresenter {
     decode_sc_blocked: bool,
     nv12_direct: Option<Nv12DirectState>,
     nv12_direct_blocked: bool,
-    bgra_direct: Option<BgraDirectState>,
     vp_state: Option<VideoProcessorState>,
     dim_state: Option<DimOverlayState>,
     active_path: RenderPath,
@@ -202,7 +191,6 @@ impl DirectCompPresenter {
                 decode_sc_blocked: false,
                 nv12_direct: None,
                 nv12_direct_blocked: false,
-                bgra_direct: None,
                 vp_state: None,
                 dim_state: None,
                 active_path: RenderPath::Idle,
@@ -216,7 +204,6 @@ impl DirectCompPresenter {
             self.scale_mode = mode;
             self.decode_sc = None;
             self.nv12_direct = None;
-            self.bgra_direct = None;
             if mode != ScaleMode::Contain {
                 self.nv12_direct_blocked = false;
             }
@@ -246,7 +233,6 @@ impl DirectCompPresenter {
             self.dst_h = h;
             self.decode_sc = None;
             self.nv12_direct = None;
-            self.bgra_direct = None;
             self.vp_state = None;
             self.update_dim_overlay(gpu);
         }
@@ -266,7 +252,6 @@ impl DirectCompPresenter {
     pub fn release_surfaces(&mut self, gpu: &GpuContext) {
         self.decode_sc = None;
         self.nv12_direct = None;
-        self.bgra_direct = None;
         self.vp_state = None;
         self.dim_state = None;
         self.fade_effect = None;
@@ -459,16 +444,6 @@ impl DirectCompPresenter {
             }
         }
 
-        // Direct BGRA Flip Composition path for WIC GIF/WebP & QuickTime RGB32 MOV fallback:
-        // zero shaders, zero VideoProcessorInputView format rejections, works on 100% of GPUs!
-        if desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM {
-            self.present_bgra_direct(gpu, frame, &desc)?;
-            self.active_path = RenderPath::Nv12DirectMpo;
-            self.last_mpo_fallback_reason = None;
-            self.sync_fade_animation(gpu, true);
-            return Ok(());
-        }
-
         // Tier 3 (Path C): Hardware D3D11 VideoProcessorBlt -> BGRA Flip Composition SwapChain.
         self.present_video_processor(gpu, frame, &desc)?;
         self.active_path = RenderPath::VideoProcessorBlt;
@@ -500,7 +475,6 @@ impl DirectCompPresenter {
         if needs_rebuild {
             self.decode_sc = None;
             self.nv12_direct = None;
-            self.bgra_direct = None;
             self.vp_state = None;
 
             unsafe {
@@ -606,7 +580,6 @@ impl DirectCompPresenter {
         if needs_rebuild {
             self.decode_sc = None;
             self.nv12_direct = None;
-            self.bgra_direct = None;
             self.vp_state = None;
 
             unsafe {
@@ -725,134 +698,6 @@ impl DirectCompPresenter {
         Ok(())
     }
 
-    fn present_bgra_direct(
-        &mut self,
-        gpu: &GpuContext,
-        frame: &DecodedFrame,
-        desc: &D3D11_TEXTURE2D_DESC,
-    ) -> Result<()> {
-        let (src_rect, dst_rect) = compute_frame_layout(
-            frame,
-            desc,
-            self.dst_w,
-            self.dst_h,
-            self.scale_mode,
-            false,
-        );
-        let crop_w = ((src_rect.right - src_rect.left) as u32).max(2);
-        let crop_h = ((src_rect.bottom - src_rect.top) as u32).max(2);
-
-        let needs_rebuild = match &self.bgra_direct {
-            None => true,
-            Some(st) => {
-                st.crop_w != crop_w
-                    || st.crop_h != crop_h
-                    || st.dst_w != self.dst_w
-                    || st.dst_h != self.dst_h
-                    || st.scale_mode != self.scale_mode
-            }
-        };
-
-        if needs_rebuild {
-            self.decode_sc = None;
-            self.nv12_direct = None;
-            self.bgra_direct = None;
-            self.vp_state = None;
-
-            unsafe {
-                let factory2: IDXGIFactory2 = gpu.factory.cast()?;
-                let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
-                    Width: crop_w,
-                    Height: crop_h,
-                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    Stereo: false.into(),
-                    SampleDesc: DXGI_SAMPLE_DESC {
-                        Count: 1,
-                        Quality: 0,
-                    },
-                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                    BufferCount: 2,
-                    Scaling: DXGI_SCALING_STRETCH,
-                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                    AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-                    Flags: 0,
-                };
-                let swapchain =
-                    factory2.CreateSwapChainForComposition(&gpu.device, &sc_desc, None)?;
-
-                let backbuffer: ID3D11Texture2D = swapchain.GetBuffer(0)?;
-                let src_box = D3D11_BOX {
-                    left: src_rect.left as u32,
-                    top: src_rect.top as u32,
-                    front: 0,
-                    right: src_rect.right as u32,
-                    bottom: src_rect.bottom as u32,
-                    back: 1,
-                };
-                gpu.context.CopySubresourceRegion(
-                    &backbuffer,
-                    0,
-                    0,
-                    0,
-                    0,
-                    &frame.texture,
-                    frame.subresource_index,
-                    Some(&src_box),
-                );
-                swapchain.Present(0, DXGI_PRESENT(0)).ok()?;
-
-                let scale = gpu.dcomp.CreateScaleTransform()?;
-                let sx = (dst_rect.right - dst_rect.left) as f32 / crop_w as f32;
-                let sy = (dst_rect.bottom - dst_rect.top) as f32 / crop_h as f32;
-                scale.SetScaleX2(sx)?;
-                scale.SetScaleY2(sy)?;
-
-                self.visual.SetOffsetX2(dst_rect.left as f32)?;
-                self.visual.SetOffsetY2(dst_rect.top as f32)?;
-                self.visual.SetTransform(&scale)?;
-                self.visual.SetContent(&swapchain)?;
-                self.sync_fade_animation(gpu, false);
-                gpu.dcomp.Commit()?;
-
-                self.bgra_direct = Some(BgraDirectState {
-                    swapchain,
-                    _scale: scale,
-                    crop_w,
-                    crop_h,
-                    dst_w: self.dst_w,
-                    dst_h: self.dst_h,
-                    scale_mode: self.scale_mode,
-                });
-                return Ok(());
-            }
-        }
-
-        let st = self.bgra_direct.as_ref().unwrap();
-        unsafe {
-            let backbuffer: ID3D11Texture2D = st.swapchain.GetBuffer(0)?;
-            let src_box = D3D11_BOX {
-                left: src_rect.left as u32,
-                top: src_rect.top as u32,
-                front: 0,
-                right: src_rect.right as u32,
-                bottom: src_rect.bottom as u32,
-                back: 1,
-            };
-            gpu.context.CopySubresourceRegion(
-                &backbuffer,
-                0,
-                0,
-                0,
-                0,
-                &frame.texture,
-                frame.subresource_index,
-                Some(&src_box),
-            );
-            st.swapchain.Present(0, DXGI_PRESENT(0)).ok()?;
-        }
-        Ok(())
-    }
-
     fn present_video_processor(
         &mut self,
         gpu: &GpuContext,
@@ -872,7 +717,6 @@ impl DirectCompPresenter {
         if needs_rebuild {
             self.decode_sc = None;
             self.nv12_direct = None;
-            self.bgra_direct = None;
             self.vp_state = None;
 
             unsafe {
@@ -933,7 +777,7 @@ impl DirectCompPresenter {
                     enumerator,
                     processor,
                     out_views: Vec::with_capacity(2),
-                    last_in_cs: None,
+                    last_cs: None,
                     last_src: None,
                     last_dst: None,
                     in_w: desc.Width,
@@ -961,24 +805,20 @@ impl DirectCompPresenter {
         };
 
         unsafe {
-            // Configure exact input/output color space only when changed:
-            // - NV12 / P010 streams use their exact YCbCr matrix (including HDR10/HLG BT.2020 tone mapping)
-            // - RGB32 / BGRA streams (e.g. QuickTime RGB/PNG/ProRes MOV fallback) MUST declare RGB input!
-            let input_dxgi_cs = if desc.Format == DXGI_FORMAT_NV12 || desc.Format == DXGI_FORMAT_P010
-            {
-                frame.color_space.to_dxgi_ycbcr()
-            } else {
-                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
-            };
-            if st.last_in_cs != Some(input_dxgi_cs) {
+            // Configure exact input/output color space only when changed (HDR-to-SDR tone mapping).
+            if st.last_cs != Some(frame.color_space) {
                 if let Ok(vc1) = st.video_context.cast::<ID3D11VideoContext1>() {
-                    vc1.VideoProcessorSetStreamColorSpace1(&st.processor, 0, input_dxgi_cs);
+                    vc1.VideoProcessorSetStreamColorSpace1(
+                        &st.processor,
+                        0,
+                        frame.color_space.to_dxgi_ycbcr(),
+                    );
                     vc1.VideoProcessorSetOutputColorSpace1(
                         &st.processor,
                         DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
                     );
                 }
-                st.last_in_cs = Some(input_dxgi_cs);
+                st.last_cs = Some(frame.color_space);
             }
 
             let backbuffer: ID3D11Texture2D = st.swapchain.GetBuffer(0)?;

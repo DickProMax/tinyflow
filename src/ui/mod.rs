@@ -36,9 +36,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::{
-    is_supported_video_file, set_autostart_enabled, AppConfig, BatteryPolicy, MultiMonitorMode,
-    OcclusionMode, PlaylistOrder, PlaylistScheduler, ScaleMode, UiThemeStyle, PLAYLIST_ON_BOOT,
-    PLAYLIST_ON_VIDEO_END,
+    is_mp4_file, is_supported_video_file, set_autostart_enabled, AppConfig, BatteryPolicy,
+    ImportResolution, MultiMonitorMode, OcclusionMode, PlaylistOrder, PlaylistScheduler, ScaleMode,
+    UiThemeStyle, PLAYLIST_ON_BOOT, PLAYLIST_ON_VIDEO_END,
 };
 use crate::i18n::{tr, Lang, LanguageSetting};
 use crate::icon::{create_window_icons, render_app_icon_bgra};
@@ -93,6 +93,9 @@ enum Action {
     RemoveLibraryVideo(String),
     CleanMissingVideos,
     OptimizeActiveVideo(String),
+    SetImportResolution(ImportResolution),
+    ConfirmCompressPrompt,
+    DismissCompressPrompt,
     SetScaleMode(ScaleMode),
     SetFpsCap(u32),
     SetSpeedPercent(u32),
@@ -132,6 +135,19 @@ struct HitRegion {
     action: Action,
 }
 
+#[derive(Clone)]
+struct OversizePrompt {
+    path: String,
+    info: crate::player::transcode::OversizeInfo,
+}
+
+struct TranscodeJobResult {
+    converted: Vec<PathBuf>,
+    errors: Vec<String>,
+    apply_first: bool,
+    was_import: bool,
+}
+
 struct SettingsApp {
     hwnd: HWND,
     renderer: D2DRenderer,
@@ -153,7 +169,8 @@ struct SettingsApp {
     toast: Option<String>,
     confirm_uninstall: bool,
     optimizing: bool,
-    optimize_rx: Option<Receiver<Result<PathBuf, String>>>,
+    optimize_rx: Option<Receiver<TranscodeJobResult>>,
+    oversize_prompt: Option<OversizePrompt>,
     missing_paths: HashSet<String>,
     running_apps: Vec<String>,
     editing_group: bool,
@@ -338,6 +355,7 @@ pub fn run_settings_window(auto_start_daemon: bool) {
             confirm_uninstall: false,
             optimizing: false,
             optimize_rx: None,
+            oversize_prompt: None,
             missing_paths,
             running_apps,
             editing_group: false,
@@ -503,29 +521,59 @@ impl SettingsApp {
     }
 
     fn import_paths(&mut self, paths: Vec<String>) {
-        let mut valid = Vec::new();
+        let mut ready_mp4s = Vec::new();
+        let mut to_convert = Vec::new();
         for p in paths {
-            if is_supported_video_file(Path::new(&p)) {
+            if !is_supported_video_file(Path::new(&p)) {
+                continue;
+            }
+            if crate::player::transcode::needs_mp4_conversion(&p) {
+                to_convert.push(p);
+            } else {
                 self.missing_paths.retain(|m| !m.eq_ignore_ascii_case(&p));
                 self.config.add_to_library(&p);
                 self.thumbs.request(&p);
-                valid.push(p);
+                ready_mp4s.push(p);
             }
         }
         self.renderer
             .prune_thumbnails(&self.config.library, BRAND_ICON_KEY);
         self.thumbs.prune(&self.config.library);
-        if valid.is_empty() {
+        if ready_mp4s.is_empty() && to_convert.is_empty() {
             self.toast = Some(tr(self.lang).toast_unsupported.to_string());
             self.request_repaint();
             return;
         }
-        if self.editing_group && !self.config.active_group.is_empty() {
-            // While editing a group, newly imported videos are added to the library ready to check in order.
-            let msg = tr(self.lang).toast_saved;
-            self.save_and_reload(msg);
-        } else if let Some(first) = valid.into_iter().next() {
-            self.apply_video_to_target(first);
+
+        let in_group_edit = self.editing_group && !self.config.active_group.is_empty();
+        if !ready_mp4s.is_empty() {
+            // Only prompt to create a compressed copy when the loaded MP4 is oversized enough to
+            // risk high GPU/RAM usage and compressing at the current preset gives a real benefit.
+            let prompt_candidate = ready_mp4s.iter().find_map(|p| {
+                crate::player::transcode::inspect_mp4_oversize(p, self.config.import_resolution)
+                    .map(|info| OversizePrompt {
+                        path: p.clone(),
+                        info,
+                    })
+            });
+            if in_group_edit {
+                let msg = tr(self.lang).toast_saved;
+                self.save_and_reload(msg);
+            } else if let Some(first) = ready_mp4s.first().cloned() {
+                self.apply_video_to_target(first);
+            }
+            self.oversize_prompt = prompt_candidate;
+            self.request_repaint();
+        }
+
+        if !to_convert.is_empty() {
+            let apply_first = ready_mp4s.is_empty() && !in_group_edit;
+            self.start_mp4_convert_batch(
+                to_convert,
+                self.config.import_resolution,
+                apply_first,
+                true,
+            );
         }
     }
 
@@ -545,55 +593,19 @@ impl SettingsApp {
             self.request_repaint();
             return;
         }
-        // Broad-format compatibility check: if Windows Media Foundation / WIC cannot directly
-        // decode this video (e.g. FLV, Apple ProRes, H.264 10-bit Hi10P, or missing HEVC/AV1
-        // system extension), automatically convert ONCE via local `ffmpeg.exe` when available,
-        // or display an exact codec diagnostic message instead of silently showing a black screen.
-        if !crate::player::decoder::can_decode_natively(&path) {
-            let report = crate::player::probe::probe_media_file(Path::new(&path));
-            if let Some(ffmpeg) = crate::player::probe::find_external_ffmpeg() {
-                if !self.optimizing {
-                    self.start_compat_convert(path, ffmpeg, report.codec.label());
-                }
-                return;
-            }
-            let msg = if report.store_extension_url.is_some() {
-                match self.lang {
-                    Lang::Zh => format!(
-                        "需安装系统 {} 扩展，或将 ffmpeg.exe 放入数据目录\\tools\\",
-                        report.codec.label()
-                    ),
-                    Lang::Ja => format!(
-                        "{} 拡張機能を導入するか、tools\\ffmpeg.exe を配置してください",
-                        report.codec.label()
-                    ),
-                    _ => format!(
-                        "Install Windows {} extension or place ffmpeg.exe in data\\tools\\",
-                        report.codec.label()
-                    ),
-                }
-            } else {
-                match self.lang {
-                    Lang::Zh => format!(
-                        "{} 无法直接硬解，将 ffmpeg.exe 放入数据目录\\tools\\ 即可自动转换",
-                        report.codec.label()
-                    ),
-                    Lang::Ja => format!(
-                        "{} は直接再生不可。tools\\ffmpeg.exe 配置で自動変換できます",
-                        report.codec.label()
-                    ),
-                    _ => format!(
-                        "{} needs tools\\ffmpeg.exe in Data Folder for one-time H.264 conversion",
-                        report.codec.label()
-                    ),
-                }
-            };
-            self.toast = Some(msg);
-            self.request_repaint();
+        // Keep the live playback engine strictly MP4-focused: convert any legacy non-MP4 entry first.
+        if !is_mp4_file(Path::new(&path)) {
+            self.start_mp4_convert_batch(vec![path], self.config.import_resolution, true, true);
             return;
         }
-
-        self.missing_paths.retain(|m| !m.eq_ignore_ascii_case(&path));
+        if self
+            .oversize_prompt
+            .as_ref()
+            .is_some_and(|pr| !pr.path.eq_ignore_ascii_case(&path))
+        {
+            self.oversize_prompt = None;
+        }
+        self.missing_paths.remove(&path);
         self.config.add_to_library(&path);
         self.thumbs.request(&path);
         self.config.manual_paused = false;
@@ -620,49 +632,51 @@ impl SettingsApp {
         self.request_repaint();
     }
 
-    fn start_compat_convert(&mut self, path: String, ffmpeg: PathBuf, codec_label: &'static str) {
-        if self.optimizing || path.is_empty() {
+    fn start_eco_optimize(&mut self, path: String) {
+        if path.is_empty() {
             return;
         }
-        let (tx, rx) = mpsc::channel();
-        self.optimize_rx = Some(rx);
-        self.optimizing = true;
-        self.toast = Some(match self.lang {
-            Lang::Zh => format!("正在用本机 FFmpeg 转换 {} 为省电 MP4...", codec_label),
-            Lang::Ja => format!("FFmpeg で {} を省電力 MP4 に変換中...", codec_label),
-            _ => format!("Converting {} to eco H.264 via local FFmpeg...", codec_label),
-        });
-        self.request_repaint();
-
-        let hwnd_raw = self.hwnd.0 as isize;
-        std::thread::spawn(move || {
-            let result = crate::player::probe::transcode_with_external_ffmpeg(&ffmpeg, &path);
-            let _ = tx.send(result);
-            unsafe {
-                let _ = PostMessageW(
-                    HWND(hwnd_raw as *mut _),
-                    WM_OPTIMIZE_DONE,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
-            }
-        });
+        self.oversize_prompt = None;
+        self.start_mp4_convert_batch(vec![path], self.config.import_resolution, true, false);
     }
 
-    fn start_eco_optimize(&mut self, path: String) {
-        if self.optimizing || path.is_empty() {
+    fn start_mp4_convert_batch(
+        &mut self,
+        paths: Vec<String>,
+        preset: ImportResolution,
+        apply_first: bool,
+        was_import: bool,
+    ) {
+        if self.optimizing || paths.is_empty() {
             return;
         }
         let (tx, rx) = mpsc::channel();
         self.optimize_rx = Some(rx);
         self.optimizing = true;
-        self.toast = Some(tr(self.lang).toast_optimizing.to_string());
+        let s = tr(self.lang);
+        self.toast = Some(if was_import {
+            format!("{} ({})", s.toast_converting_mp4, preset.file_tag().to_ascii_uppercase())
+        } else {
+            format!("{} ({})", s.toast_optimizing, preset.file_tag().to_ascii_uppercase())
+        });
         self.request_repaint();
 
         let hwnd_raw = self.hwnd.0 as isize;
         std::thread::spawn(move || {
-            let result = crate::player::probe::optimize_or_convert_video(&path);
-            let _ = tx.send(result);
+            let mut converted = Vec::new();
+            let mut errors = Vec::new();
+            for p in paths {
+                match crate::player::transcode::transcode_to_mp4(&p, preset) {
+                    Ok(out) => converted.push(out),
+                    Err(e) => errors.push(e),
+                }
+            }
+            let _ = tx.send(TranscodeJobResult {
+                converted,
+                errors,
+                apply_first,
+                was_import,
+            });
             unsafe {
                 let _ = PostMessageW(
                     HWND(hwnd_raw as *mut _),
@@ -679,18 +693,36 @@ impl SettingsApp {
         let Some(rx) = self.optimize_rx.take() else {
             return;
         };
-        if let Ok(result) = rx.try_recv() {
-            match result {
-                Ok(out_path) => {
-                    let out_str = out_path.to_string_lossy().to_string();
-                    self.apply_video_to_target(out_str);
-                    self.toast = Some(tr(self.lang).toast_optimized_ok.to_string());
-                    self.request_repaint();
+        if let Ok(job) = rx.try_recv() {
+            let mut first_out: Option<String> = None;
+            for out_path in job.converted {
+                let out_str = out_path.to_string_lossy().to_string();
+                self.missing_paths
+                    .retain(|m| !m.eq_ignore_ascii_case(&out_str));
+                self.config.add_to_library(&out_str);
+                self.thumbs.request(&out_str);
+                if first_out.is_none() {
+                    first_out = Some(out_str);
                 }
-                Err(e) => {
-                    self.toast = Some(e);
+            }
+            if let Some(first) = first_out {
+                self.oversize_prompt = None;
+                let s = tr(self.lang);
+                let ok_msg = if job.was_import {
+                    s.toast_converted_ok
+                } else {
+                    s.toast_optimized_ok
+                };
+                if job.apply_first {
+                    self.apply_video_to_target(first);
+                    self.toast = Some(ok_msg.to_string());
                     self.request_repaint();
+                } else {
+                    self.save_and_reload(ok_msg);
                 }
+            } else if let Some(err) = job.errors.into_iter().next() {
+                self.toast = Some(err);
+                self.request_repaint();
             }
         }
     }
@@ -933,6 +965,26 @@ impl SettingsApp {
                 }
             }
             Action::OptimizeActiveVideo(path) => self.start_eco_optimize(path),
+            Action::SetImportResolution(res) => {
+                self.config.import_resolution = res;
+                let _ = self.config.save();
+                self.toast = Some(s.toast_saved.to_string());
+                self.request_repaint();
+            }
+            Action::ConfirmCompressPrompt => {
+                if let Some(prompt) = self.oversize_prompt.take() {
+                    let target = if self.config.import_resolution == ImportResolution::Original {
+                        ImportResolution::P1440
+                    } else {
+                        self.config.import_resolution
+                    };
+                    self.start_mp4_convert_batch(vec![prompt.path], target, true, false);
+                }
+            }
+            Action::DismissCompressPrompt => {
+                self.oversize_prompt = None;
+                self.request_repaint();
+            }
             Action::SetScaleMode(m) => {
                 self.config.scale_mode = m;
                 self.save_and_reload(s.toast_saved);
@@ -1573,12 +1625,89 @@ impl SettingsApp {
         let active_path = self.active_video_for_selected().to_string();
         let lib = self.config.library.clone();
 
-        // Compact Active Wallpaper Actions Bar (Set Light / Set Dark / Eco Optimize) when a video is active
+        // Proactive oversize MP4 prompt banner (ONLY shown when a newly loaded MP4 is large enough
+        // to risk noticeably higher GPU/RAM overhead and compressing offers a real reduction).
+        if let Some(prompt) = self.oversize_prompt.clone() {
+            let prc = rect(x, y, x + w, y + 34.0);
+            let tint = D2D1_COLOR_F {
+                r: p.accent.r,
+                g: p.accent.g,
+                b: p.accent.b,
+                a: if p.dark { 0.14 } else { 0.10 },
+            };
+            self.renderer.fill_round_rect(prc, 7.0, tint);
+            self.renderer.stroke_round_rect(prc, 7.0, p.accent, 0.9);
+
+            let target_tag = if self.config.import_resolution == ImportResolution::Original {
+                "2K"
+            } else {
+                match self.config.import_resolution {
+                    ImportResolution::P720 => "720p",
+                    ImportResolution::P1080 => "1080p",
+                    ImportResolution::P1440 => "2K",
+                    ImportResolution::Original => "2K",
+                }
+            };
+            let msg = format!(
+                "{} ({}×{} · {:.0}MB) · {} [{}]",
+                s.banner_oversize_prefix,
+                prompt.info.width,
+                prompt.info.height,
+                prompt.info.size_mb,
+                s.banner_oversize_suffix,
+                target_tag,
+            );
+            self.renderer.draw_text(
+                &msg,
+                rect(x + 10.0, y, x + w - 134.0, y + 34.0),
+                &self.renderer.font_small,
+                p.text_primary,
+                false,
+                false,
+                true,
+            );
+            self.draw_button(
+                rect(x + w - 126.0, y + 5.0, x + w - 32.0, y + 29.0),
+                if self.optimizing { "..." } else { s.btn_make_compressed },
+                true,
+                Action::ConfirmCompressPrompt,
+            );
+            let close_rc = rect(x + w - 26.0, y + 6.0, x + w - 6.0, y + 28.0);
+            self.renderer.draw_text(
+                "×",
+                close_rc,
+                &self.renderer.font_body_semi,
+                p.text_secondary,
+                true,
+                false,
+                true,
+            );
+            self.hits.push(HitRegion {
+                rect: close_rc,
+                action: Action::DismissCompressPrompt,
+            });
+            y += 42.0;
+        }
+
+        // Compact Active Wallpaper Bar with user-selectable compression resolution & manual compress button
         if !active_path.is_empty() && !lib.is_empty() {
             let act_rc = rect(x, y, x + w, y + 34.0);
             self.renderer.fill_glass(act_rc, 7.0, p.card_bg, p.glass_rim);
             self.renderer
                 .stroke_round_rect(act_rc, 7.0, p.card_border, 1.0);
+
+            let res_opts = [
+                ("720p", ImportResolution::P720),
+                ("1080p", ImportResolution::P1080),
+                ("2K", ImportResolution::P1440),
+                (s.opt_res_orig, ImportResolution::Original),
+            ];
+            let compress_w = 78.0;
+            let pill_w = 42.0;
+            let pill_gap = 3.0;
+            let pills_total = pill_w * res_opts.len() as f32 + pill_gap * (res_opts.len() - 1) as f32;
+            let compress_l = x + w - 8.0 - compress_w;
+            let pills_l = compress_l - 6.0 - pills_total;
 
             let active_name = Path::new(&active_path)
                 .file_name()
@@ -1588,11 +1717,11 @@ impl SettingsApp {
                 .telemetry
                 .as_ref()
                 .and_then(|t| t.monitors.get(self.selected_monitor).or(t.monitors.first()))
-                .map(|m| format!("{}  ({}×{} · {})", active_name, m.video_w, m.video_h, m.render_path))
+                .map(|m| format!("{} ({}×{})", active_name, m.video_w, m.video_h))
                 .unwrap_or_else(|| active_name.to_string());
             self.renderer.draw_text(
                 &meta,
-                rect(x + 12.0, y, x + w - 108.0, y + 34.0),
+                rect(x + 10.0, y, pills_l - 8.0, y + 34.0),
                 &self.renderer.font_small,
                 p.text_primary,
                 false,
@@ -1600,8 +1729,55 @@ impl SettingsApp {
                 true,
             );
 
+            let mut px = pills_l;
+            for (rlbl, rval) in &res_opts {
+                let rrc = rect(px, y + 6.0, px + pill_w, y + 28.0);
+                let active = self.config.import_resolution == *rval;
+                let hov = pt_in_rect(self.mouse_x, self.mouse_y, rrc);
+                if active {
+                    self.renderer.fill_round_rect_gradient(
+                        rrc,
+                        5.0,
+                        p.accent_start,
+                        p.accent_mid,
+                        p.accent_end,
+                    );
+                    self.renderer.draw_text(
+                        rlbl,
+                        rrc,
+                        &self.renderer.font_caption,
+                        p.accent_text,
+                        true,
+                        false,
+                        true,
+                    );
+                } else {
+                    self.renderer.fill_round_rect(
+                        rrc,
+                        5.0,
+                        if hov { p.card_hover } else { p.control_bg },
+                    );
+                    self.renderer
+                        .stroke_round_rect(rrc, 5.0, p.control_border, 0.8);
+                    self.renderer.draw_text(
+                        rlbl,
+                        rrc,
+                        &self.renderer.font_caption,
+                        p.text_primary,
+                        true,
+                        false,
+                        true,
+                    );
+                }
+                self.hits.push(HitRegion {
+                    rect: rrc,
+                    action: Action::SetImportResolution(*rval),
+                });
+                px += pill_w + pill_gap;
+            }
+
             self.draw_button(
-                rect(x + w - 98.0, y + 5.0, x + w - 8.0, y + 29.0),
+                rect(compress_l, y + 5.0, compress_l + compress_w, y + 29.0),
                 if self.optimizing { "..." } else { s.btn_optimize_eco },
                 false,
                 Action::OptimizeActiveVideo(active_path.clone()),
@@ -2387,9 +2563,9 @@ impl SettingsApp {
         let s = tr(self.lang);
         let row_h = 34.0;
 
-        // Section 1: Display, Color & Pacing (4 rows)
+        // Section 1: Display, Color, Pacing & Compression Resolution (5 rows)
         y = self.draw_section_label(x, y, w, s.sec_playback);
-        let grp1 = rect(x, y, x + w, y + row_h * 4.0);
+        let grp1 = rect(x, y, x + w, y + row_h * 5.0);
         self.renderer.fill_glass(grp1, 8.0, self.palette.card_bg, self.palette.glass_rim);
         self.renderer
             .stroke_round_rect(grp1, 8.0, self.palette.card_border, 1.0);
@@ -2460,7 +2636,24 @@ impl SettingsApp {
             self.config.dim_percent,
             Action::SetDimPercent,
         );
-        y += row_h * 4.0 + 7.0;
+        self.draw_divider(x, y + row_h * 4.0, w);
+
+        self.draw_inline_segmented(
+            x,
+            y + row_h * 4.0,
+            w,
+            s.lbl_import_res,
+            s.sub_import_res,
+            &[
+                ("720p", ImportResolution::P720),
+                ("1080p", ImportResolution::P1080),
+                (s.opt_res_2k_rec, ImportResolution::P1440),
+                (s.opt_res_orig, ImportResolution::Original),
+            ],
+            self.config.import_resolution,
+            Action::SetImportResolution,
+        );
+        y += row_h * 5.0 + 7.0;
 
         // Section 2: Occlusion Hibernate, Anti-Flash & Hotkeys (4 rows)
         y = self.draw_section_label(x, y, w, s.sec_occlusion);

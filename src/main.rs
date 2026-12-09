@@ -170,7 +170,11 @@ fn main() {
 
     if let Some(pos) = args.iter().position(|a| a == "--optimize") {
         if let Some(path) = args.get(pos + 1) {
-            match player::probe::optimize_or_convert_video(path) {
+            let preset = args
+                .get(pos + 2)
+                .map(|s| config::ImportResolution::from_str(s))
+                .unwrap_or_else(|| AppConfig::load().import_resolution);
+            match player::transcode::transcode_to_mp4(path, preset) {
                 Ok(out) => println!("OPTIMIZED: {}", out.display()),
                 Err(e) => eprintln!("OPTIMIZE_ERR: {e}"),
             }
@@ -296,9 +300,7 @@ fn run_self_test(video_path: &str) {
                                     } else {
                                         sw_frames += 1;
                                     }
-                                    if let Err(e) = pres.present(&gpu, &frame) {
-                                        eprintln!("Present error  : {e}");
-                                    }
+                                    let _ = pres.present(&gpu, &frame);
                                 }
                             }
                             println!("Decoded frames : hw={hw_frames}, sw={sw_frames}");
@@ -1260,13 +1262,33 @@ fn run_deferred_daemon_task(task: DeferredDaemonTask) {
             let _guard = PickerResetGuard;
 
             if let Some(path) = pick_video_file(hwnd, lang) {
-                DAEMON.with(|cell| {
-                    if let Ok(mut borrow) = cell.try_borrow_mut() {
-                        if let Some(state) = borrow.as_mut() {
-                            state.switch_global_video(path);
+                if crate::player::transcode::needs_mp4_conversion(&path) {
+                    let preset = DAEMON.with(|cell| {
+                        cell.try_borrow()
+                            .ok()
+                            .and_then(|b| b.as_ref().map(|s| s.config.import_resolution))
+                            .unwrap_or_default()
+                    });
+                    std::thread::spawn(move || {
+                        if let Ok(out) = crate::player::transcode::transcode_to_mp4(&path, preset) {
+                            let out_str = out.to_string_lossy().to_string();
+                            let mut cfg = AppConfig::load();
+                            cfg.video_path = out_str.clone();
+                            cfg.add_to_library(&out_str);
+                            cfg.manual_paused = false;
+                            let _ = cfg.save();
+                            let _ = ipc::send_command("RELOAD");
                         }
-                    }
-                });
+                    });
+                } else {
+                    DAEMON.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(state) = borrow.as_mut() {
+                                state.switch_global_video(path);
+                            }
+                        }
+                    });
+                }
             }
         }
     }

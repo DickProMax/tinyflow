@@ -1,8 +1,6 @@
 pub mod decoder;
-pub mod gif_decoder;
 pub mod gpu;
 pub mod presenter;
-pub mod probe;
 pub mod transcode;
 pub mod worker;
 

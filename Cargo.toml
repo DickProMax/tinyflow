@@ -1,6 +1,6 @@
 [package]
 name = "tinyflow"
-version = "0.10.0"
+version = "0.10.1"
 edition = "2021"
 description = "Ultra-low-power, zero-external-dependency Windows 11 live video wallpaper engine in Rust"
 license = "MIT"
@@ -20,7 +20,6 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
-    "Win32_Graphics_Imaging",
     "Win32_Media_MediaFoundation",
     "Win32_Security",
     "Win32_Storage_FileSystem",

@@ -163,6 +163,60 @@ impl PlaylistOrder {
     }
 }
 
+/// Target resolution compression preset when importing or converting wallpaper resources into H.264 MP4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportResolution {
+    P720,
+    P1080,
+    P1440,
+    Original,
+}
+
+impl Default for ImportResolution {
+    fn default() -> Self {
+        Self::P1440
+    }
+}
+
+impl ImportResolution {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::P720 => "720p",
+            Self::P1080 => "1080p",
+            Self::P1440 => "1440p",
+            Self::Original => "original",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "720" | "720p" | "hd" => Self::P720,
+            "1080" | "1080p" | "fhd" => Self::P1080,
+            "original" | "orig" | "native" | "source" | "4k" => Self::Original,
+            _ => Self::P1440,
+        }
+    }
+
+    pub fn file_tag(self) -> &'static str {
+        match self {
+            Self::P720 => "720p",
+            Self::P1080 => "1080p",
+            Self::P1440 => "2k",
+            Self::Original => "orig",
+        }
+    }
+
+    /// Orientation-agnostic `(long_edge, short_edge)` cap, or `None` to preserve source resolution.
+    pub fn caps(self) -> Option<(u32, u32)> {
+        match self {
+            Self::P720 => Some((1280, 720)),
+            Self::P1080 => Some((1920, 1080)),
+            Self::P1440 => Some((2560, 1440)),
+            Self::Original => None,
+        }
+    }
+}
+
 /// A user-created named wallpaper video group whose playback sequence strictly follows
 /// the order in which the user checked videos from the library (`#1 → #2 → #3...`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,6 +247,8 @@ pub struct AppConfig {
     pub speed_percent: u32,
     /// Zero-shader dim scrim opacity (0..=60 percent) to improve desktop icon text legibility.
     pub dim_percent: u8,
+    /// Built-in MP4 conversion & resolution compression target applied when importing or optimizing videos.
+    pub import_resolution: ImportResolution,
     /// Behavior when running on battery power.
     pub battery_policy: BatteryPolicy,
     /// Window occlusion detection mode.
@@ -248,6 +304,7 @@ impl Default for AppConfig {
             fps_cap: 30,
             speed_percent: 100,
             dim_percent: 0,
+            import_resolution: ImportResolution::P1440,
             battery_policy: BatteryPolicy::Fps20,
             occlusion_mode: OcclusionMode::SmartPerMonitor,
             hibernate_delay_secs: 15,
@@ -323,6 +380,7 @@ impl AppConfig {
                     "fps_cap" => cfg.fps_cap = val.parse().unwrap_or(30),
                     "speed_percent" => cfg.speed_percent = val.parse().unwrap_or(100).clamp(25, 200),
                     "dim_percent" => cfg.dim_percent = val.parse().unwrap_or(0).min(60),
+                    "import_resolution" => cfg.import_resolution = ImportResolution::from_str(val),
                     "battery_policy" => cfg.battery_policy = BatteryPolicy::from_str(val),
                     "occlusion_mode" => cfg.occlusion_mode = OcclusionMode::from_str(val),
                     "hibernate_delay_secs" => cfg.hibernate_delay_secs = val.parse().unwrap_or(15),
@@ -458,6 +516,10 @@ impl AppConfig {
         out.push_str(&format!("fps_cap={}\n", self.fps_cap));
         out.push_str(&format!("speed_percent={}\n", self.speed_percent));
         out.push_str(&format!("dim_percent={}\n", self.dim_percent));
+        out.push_str(&format!(
+            "import_resolution={}\n",
+            self.import_resolution.as_str()
+        ));
         out.push_str(&format!(
             "battery_policy={}\n",
             self.battery_policy.as_str()
@@ -850,47 +912,20 @@ pub fn atomic_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Broad media acceptance:
-/// - Immediately accepts all known video & animated wallpaper extensions (including MOV, MKV, WebM,
-///   TS, FLV, GIF, WebP).
-/// - For unknown/custom extensions (e.g. dragged files or `*.*` picker), inspects the file header
-///   or probes native Media Foundation / WIC decodability instead of blindly rejecting by suffix.
+pub fn is_mp4_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
+}
+
 pub fn is_supported_video_file(path: &Path) -> bool {
-    if !path.is_file() {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
-    }
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        if matches!(
-            ext.to_ascii_lowercase().as_str(),
-            "mp4"
-                | "m4v"
-                | "mov"
-                | "mkv"
-                | "webm"
-                | "wmv"
-                | "avi"
-                | "ts"
-                | "m2ts"
-                | "mpg"
-                | "mpeg"
-                | "3gp"
-                | "asf"
-                | "flv"
-                | "f4v"
-                | "ogv"
-                | "gif"
-                | "webp"
-        ) {
-            return true;
-        }
-    }
-    let rep = crate::player::probe::probe_media_file(path);
-    if rep.container != "Unknown" {
-        return true;
-    }
-    path.to_str()
-        .map(crate::player::decoder::can_decode_natively)
-        .unwrap_or(false)
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp4" | "m4v" | "mov" | "wmv" | "mkv" | "avi" | "webm"
+    )
 }
 
 fn parse_csv(s: &str) -> Vec<String> {
