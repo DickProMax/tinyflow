@@ -76,11 +76,13 @@ impl ThemePalette {
     }
 
     /// Stock Windows 11 Dark Fluent palette (clean neutral Mica + system accent color).
+    #[cfg(test)]
     pub fn win11_dark_palette() -> Self {
         Self::win11_palette_with_accent(true, rgba(96, 205, 255, 1.0))
     }
 
     /// Stock Windows 11 Light Fluent palette (clean neutral Mica + system accent color).
+    #[cfg(test)]
     pub fn win11_light_palette() -> Self {
         Self::win11_palette_with_accent(false, rgba(0, 103, 192, 1.0))
     }
