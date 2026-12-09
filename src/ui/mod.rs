@@ -54,12 +54,12 @@ const SETTINGS_CLASS: PCWSTR = w!("TinyFlowSettingsWindow");
 const BRAND_ICON_KEY: &str = "__tinyflow_brand_icon__";
 const TIMER_TELEMETRY_POLL: usize = 101;
 const WM_OPTIMIZE_DONE: u32 = WM_APP + 41;
-const DEFAULT_W_DIP: i32 = 780;
-const DEFAULT_H_DIP: i32 = 560;
-const MIN_W_DIP: i32 = 680;
-const MIN_H_DIP: i32 = 460;
-const HEADER_H: f32 = 50.0;
-const STATUS_BAR_H: f32 = 30.0;
+const DEFAULT_W_DIP: i32 = 736;
+const DEFAULT_H_DIP: i32 = 516;
+const MIN_W_DIP: i32 = 660;
+const MIN_H_DIP: i32 = 440;
+const HEADER_H: f32 = 44.0;
+const STATUS_BAR_H: f32 = 26.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -120,6 +120,7 @@ enum Action {
     TrimVram,
     UninstallApp,
     QuitDaemon,
+    ToggleInfo(String, f32, f32),
 }
 
 struct HitRegion {
@@ -152,6 +153,7 @@ struct SettingsApp {
     missing_paths: HashSet<String>,
     running_apps: Vec<String>,
     editing_group: bool,
+    active_info: Option<(String, f32, f32)>,
 }
 
 /// Modal dialogs and OS-blocking tasks MUST execute outside `SETTINGS_APP`'s `RefCell` borrow,
@@ -331,6 +333,7 @@ pub fn run_settings_window(auto_start_daemon: bool) {
             missing_paths,
             running_apps,
             editing_group: false,
+            active_info: None,
         };
         app.render();
 
@@ -626,8 +629,16 @@ impl SettingsApp {
             .map(|h| h.action.clone());
 
         let Some(action) = hit else {
+            let mut dirty = false;
             if self.confirm_uninstall {
                 self.confirm_uninstall = false;
+                dirty = true;
+            }
+            if self.active_info.is_some() {
+                self.active_info = None;
+                dirty = true;
+            }
+            if dirty {
                 self.request_repaint();
             }
             return None;
@@ -635,6 +646,9 @@ impl SettingsApp {
 
         if !matches!(action, Action::UninstallApp) {
             self.confirm_uninstall = false;
+        }
+        if !matches!(action, Action::ToggleInfo(_, _, _)) {
+            self.active_info = None;
         }
 
         let s = tr(self.lang);
@@ -997,6 +1011,18 @@ impl SettingsApp {
                     PostQuitMessage(0);
                 }
             }
+            Action::ToggleInfo(text, ax, ay) => {
+                let same = self
+                    .active_info
+                    .as_ref()
+                    .is_some_and(|(cur, _, _)| cur == &text);
+                if same {
+                    self.active_info = None;
+                } else {
+                    self.active_info = Some((text, ax, ay));
+                }
+                self.request_repaint();
+            }
         }
         None
     }
@@ -1033,9 +1059,9 @@ impl SettingsApp {
             );
         }
 
-        let pad_x = 18.0;
+        let pad_x = 14.0;
         let content_w = (w - pad_x * 2.0).max(260.0);
-        let y_start = body_top + 12.0 - self.scroll_y;
+        let y_start = body_top + 9.0 - self.scroll_y;
         let end_y = match self.tab {
             Tab::Wallpapers => self.draw_wallpapers_page(pad_x, y_start, content_w),
             Tab::EcoPlayback => self.draw_eco_playback_page(pad_x, y_start, content_w),
@@ -1064,6 +1090,7 @@ impl SettingsApp {
         }
 
         self.draw_status_bar(w, h);
+        self.draw_info_popover(w, h);
         self.renderer.end_frame();
     }
 
@@ -1074,30 +1101,30 @@ impl SettingsApp {
         // Left: brand icon (+ subtle ambient halo on prism themes) + title + version pill
         if p.ambient_waves {
             self.renderer.fill_circle(
-                28.0,
+                25.0,
                 HEADER_H * 0.5,
-                14.5,
+                13.0,
                 D2D1_COLOR_F {
                     a: if p.dark { 0.14 } else { 0.11 },
                     ..p.accent_end
                 },
             );
         }
-        let logo_rc = rect(16.0, 13.0, 40.0, 37.0);
+        let logo_rc = rect(14.0, 11.0, 36.0, 33.0);
         if !self.renderer.draw_bitmap_fit(BRAND_ICON_KEY, logo_rc) {
             self.renderer
-                .fill_circle(28.0, HEADER_H * 0.5, 7.0, p.accent);
+                .fill_circle(25.0, HEADER_H * 0.5, 6.5, p.accent);
         }
         self.renderer.draw_text(
             "TinyFlow",
-            rect(46.0, 0.0, 122.0, HEADER_H),
+            rect(42.0, 0.0, 118.0, HEADER_H),
             &self.renderer.font_title,
             p.text_primary,
             false,
             false,
             true,
         );
-        let ver_rc = rect(119.0, 16.0, 162.0, 34.0);
+        let ver_rc = rect(116.0, 13.0, 158.0, 31.0);
         self.renderer.fill_round_rect(ver_rc, 6.0, p.mint_soft);
         self.renderer
             .stroke_round_rect(ver_rc, 6.0, p.mint_border, 0.8);
@@ -1111,24 +1138,24 @@ impl SettingsApp {
             true,
         );
 
-        // Center: frosted ocean-glass 3-tab Fluent pill switcher
+        // Center: frosted 3-tab Fluent pill switcher
         let tabs = [
             (Tab::Wallpapers, s.tab_wallpapers),
             (Tab::EcoPlayback, s.tab_eco),
             (Tab::SystemDiag, s.tab_system),
         ];
-        let tab_w = 104.0;
+        let tab_w = 96.0;
         let rail_w = tab_w * 3.0 + 6.0;
-        let rail_x = ((w - rail_w) * 0.5).clamp(170.0, (w - rail_w - 190.0).max(170.0));
-        let rail_rc = rect(rail_x, 8.5, rail_x + rail_w, HEADER_H - 8.5);
+        let rail_x = ((w - rail_w) * 0.5).clamp(166.0, (w - rail_w - 186.0).max(166.0));
+        let rail_rc = rect(rail_x, 6.5, rail_x + rail_w, HEADER_H - 6.5);
         self.renderer
-            .fill_glass(rail_rc, 9.5, p.card_bg, p.glass_rim);
+            .fill_glass(rail_rc, 8.5, p.card_bg, p.glass_rim);
         self.renderer
-            .stroke_round_rect(rail_rc, 9.5, p.card_border, 1.0);
+            .stroke_round_rect(rail_rc, 8.5, p.card_border, 1.0);
 
         for (i, (tab, label)) in tabs.iter().enumerate() {
             let tx = rail_x + 3.0 + i as f32 * tab_w;
-            let trc = rect(tx, 10.5, tx + tab_w, HEADER_H - 10.5);
+            let trc = rect(tx, 8.5, tx + tab_w, HEADER_H - 8.5);
             let active = self.tab == *tab;
             let hov = pt_in_rect(self.mouse_x, self.mouse_y, trc);
 
@@ -1164,9 +1191,9 @@ impl SettingsApp {
         }
 
         // Right: quick Language pill + Pause/Resume + Quit daemon
-        let quit_rc = rect(w - 60.0, 10.0, w - 14.0, HEADER_H - 10.0);
-        let pause_rc = rect(w - 138.0, 10.0, w - 66.0, HEADER_H - 10.0);
-        let lang_rc = rect(w - 186.0, 10.0, w - 144.0, HEADER_H - 10.0);
+        let quit_rc = rect(w - 58.0, 8.0, w - 14.0, HEADER_H - 8.0);
+        let pause_rc = rect(w - 134.0, 8.0, w - 64.0, HEADER_H - 8.0);
+        let lang_rc = rect(w - 180.0, 8.0, w - 140.0, HEADER_H - 8.0);
 
         let lang_code = match self.lang {
             Lang::Zh => "中文",
@@ -2201,17 +2228,17 @@ impl SettingsApp {
         y
     }
 
-    /// Playback, Color, Pacing, Occlusion, Anti-Flash, Battery, Day/Night, Playlist & App Rules.
+    /// Playback, Color, Pacing, Occlusion, Anti-Flash, Battery, Playlist & App Rules.
     fn draw_eco_playback_page(&mut self, x: f32, mut y: f32, w: f32) -> f32 {
         let s = tr(self.lang);
-        let row_h = 40.0;
+        let row_h = 34.0;
 
         // Section 1: Display, Color & Pacing (4 rows)
         y = self.draw_section_label(x, y, w, s.sec_playback);
         let grp1 = rect(x, y, x + w, y + row_h * 4.0);
-        self.renderer.fill_glass(grp1, 9.0, self.palette.card_bg, self.palette.glass_rim);
+        self.renderer.fill_glass(grp1, 8.0, self.palette.card_bg, self.palette.glass_rim);
         self.renderer
-            .stroke_round_rect(grp1, 9.0, self.palette.card_border, 1.0);
+            .stroke_round_rect(grp1, 8.0, self.palette.card_border, 1.0);
 
         self.draw_inline_segmented(
             x,
@@ -2279,14 +2306,14 @@ impl SettingsApp {
             self.config.dim_percent,
             Action::SetDimPercent,
         );
-        y += row_h * 4.0 + 10.0;
+        y += row_h * 4.0 + 7.0;
 
         // Section 2: Occlusion Hibernate, Anti-Flash & Hotkeys (4 rows)
         y = self.draw_section_label(x, y, w, s.sec_occlusion);
         let grp2 = rect(x, y, x + w, y + row_h * 4.0);
-        self.renderer.fill_glass(grp2, 9.0, self.palette.card_bg, self.palette.glass_rim);
+        self.renderer.fill_glass(grp2, 8.0, self.palette.card_bg, self.palette.glass_rim);
         self.renderer
-            .stroke_round_rect(grp2, 9.0, self.palette.card_border, 1.0);
+            .stroke_round_rect(grp2, 8.0, self.palette.card_border, 1.0);
 
         self.draw_inline_segmented(
             x,
@@ -2354,14 +2381,14 @@ impl SettingsApp {
                 Action::ToggleHotkeys,
             ),
         );
-        y += row_h * 4.0 + 10.0;
+        y += row_h * 4.0 + 7.0;
 
         // Section 3: Battery & Playlist Group (4 rows)
         y = self.draw_section_label(x, y, w, s.sec_laptop_auto);
         let grp3 = rect(x, y, x + w, y + row_h * 4.0);
-        self.renderer.fill_glass(grp3, 9.0, self.palette.card_bg, self.palette.glass_rim);
+        self.renderer.fill_glass(grp3, 8.0, self.palette.card_bg, self.palette.glass_rim);
         self.renderer
-            .stroke_round_rect(grp3, 9.0, self.palette.card_border, 1.0);
+            .stroke_round_rect(grp3, 8.0, self.palette.card_border, 1.0);
 
         self.draw_inline_segmented(
             x,
@@ -2427,45 +2454,40 @@ impl SettingsApp {
             (s.tog_eco_qos, self.config.eco_qos, Action::ToggleEcoQos),
         );
         let p = self.palette;
-        y += row_h * 4.0 + 10.0;
+        y += row_h * 4.0 + 7.0;
 
         // Section 4: Zero-INI Graphical Per-App Rules (Blacklist & Whitelist + Running Apps + .exe Picker)
         y = self.draw_section_label(x, y, w, s.sec_app_rules);
 
         let bl_chips = self.build_app_rule_chips(true);
         let wl_chips = self.build_app_rule_chips(false);
-        let bl_h = measure_chip_flow_height(w - 28.0, &bl_chips);
-        let wl_h = measure_chip_flow_height(w - 28.0, &wl_chips);
-        let block1_h = 38.0 + bl_h + 10.0;
-        let block2_h = 38.0 + wl_h + 10.0;
+        let bl_h = measure_chip_flow_height(w - 24.0, &bl_chips);
+        let wl_h = measure_chip_flow_height(w - 24.0, &wl_chips);
+        let block1_h = 30.0 + bl_h + 8.0;
+        let block2_h = 30.0 + wl_h + 8.0;
         let grp4_h = block1_h + block2_h;
 
         let grp4 = rect(x, y, x + w, y + grp4_h);
-        self.renderer.fill_glass(grp4, 9.0, p.card_bg, p.glass_rim);
+        self.renderer.fill_glass(grp4, 8.0, p.card_bg, p.glass_rim);
         self.renderer
-            .stroke_round_rect(grp4, 9.0, p.card_border, 1.0);
+            .stroke_round_rect(grp4, 8.0, p.card_border, 1.0);
 
-        // Sub-block 1: Force-Hibernate Blacklist
+        // Sub-block 1: Force-Hibernate Blacklist (compact header + click-to-open info icon)
+        let bl_max_x = x + w - 216.0;
         self.renderer.draw_text(
             s.lbl_blacklist,
-            rect(x + 14.0, y + 6.0, x + w - 208.0, y + 22.0),
+            rect(x + 12.0, y + 4.0, bl_max_x - 20.0, y + 28.0),
             &self.renderer.font_body_semi,
             p.text_primary,
             false,
             false,
             true,
         );
-        self.renderer.draw_text(
-            s.sub_blacklist,
-            rect(x + 14.0, y + 21.0, x + w - 208.0, y + 36.0),
-            &self.renderer.font_caption,
-            p.text_secondary,
-            false,
-            false,
-            true,
-        );
+        let bl_info_cx = (x + 12.0 + estimate_text_width_dip(s.lbl_blacklist) + 12.0)
+            .min(bl_max_x - 8.0);
+        self.draw_info_button(bl_info_cx, y + 16.0, s.sub_blacklist);
         self.draw_button(
-            rect(x + w - 200.0, y + 8.0, x + w - 110.0, y + 32.0),
+            rect(x + w - 198.0, y + 5.0, x + w - 110.0, y + 27.0),
             s.btn_pick_exe,
             false,
             Action::PickBlacklistExe,
@@ -2478,45 +2500,40 @@ impl SettingsApp {
                 .trim()
         );
         self.draw_button(
-            rect(x + w - 104.0, y + 8.0, x + w - 12.0, y + 32.0),
+            rect(x + w - 104.0, y + 5.0, x + w - 12.0, y + 27.0),
             &refresh_lbl,
             false,
             Action::RefreshRunningApps,
         );
-        self.draw_chip_flow(x + 14.0, y + 40.0, w - 28.0, &bl_chips);
+        self.draw_chip_flow(x + 12.0, y + 32.0, w - 24.0, &bl_chips);
 
         // Divider between Blacklist & Whitelist
         let mid_y = y + block1_h;
         self.draw_divider(x, mid_y, w);
 
-        // Sub-block 2: Ignore-Occlusion Whitelist
+        // Sub-block 2: Ignore-Occlusion Whitelist (compact header + click-to-open info icon)
+        let wl_max_x = x + w - 116.0;
         self.renderer.draw_text(
             s.lbl_whitelist,
-            rect(x + 14.0, mid_y + 6.0, x + w - 110.0, mid_y + 22.0),
+            rect(x + 12.0, mid_y + 4.0, wl_max_x - 20.0, mid_y + 28.0),
             &self.renderer.font_body_semi,
             p.text_primary,
             false,
             false,
             true,
         );
-        self.renderer.draw_text(
-            s.sub_whitelist,
-            rect(x + 14.0, mid_y + 21.0, x + w - 110.0, mid_y + 36.0),
-            &self.renderer.font_caption,
-            p.text_secondary,
-            false,
-            false,
-            true,
-        );
+        let wl_info_cx = (x + 12.0 + estimate_text_width_dip(s.lbl_whitelist) + 12.0)
+            .min(wl_max_x - 8.0);
+        self.draw_info_button(wl_info_cx, mid_y + 16.0, s.sub_whitelist);
         self.draw_button(
-            rect(x + w - 100.0, mid_y + 8.0, x + w - 12.0, mid_y + 32.0),
+            rect(x + w - 100.0, mid_y + 5.0, x + w - 12.0, mid_y + 27.0),
             s.btn_pick_exe,
             false,
             Action::PickWhitelistExe,
         );
-        self.draw_chip_flow(x + 14.0, mid_y + 40.0, w - 28.0, &wl_chips);
+        self.draw_chip_flow(x + 12.0, mid_y + 32.0, w - 24.0, &wl_chips);
 
-        y += grp4_h + 10.0;
+        y += grp4_h + 7.0;
         y
     }
 
@@ -2593,31 +2610,15 @@ impl SettingsApp {
         let p = self.palette;
         let s = tr(self.lang);
 
-        // 4-column single-row live telemetry KPI strip
+        // 4-column single-row live telemetry KPI strip (clean 2-line metrics, zero marketing copy)
         y = self.draw_section_label(x, y, w, s.sec_telemetry);
         if let Some(tele) = self.telemetry.clone() {
-            let gap = 8.0;
+            let gap = 7.0;
             let kw = (w - gap * 3.0) / 4.0;
-            let kh = 54.0;
+            let kh = 40.0;
             let kpis = [
-                (
-                    s.kpi_mem,
-                    format!("{:.1} MB", tele.working_set_mb),
-                    if tele.eco_qos_active {
-                        s.sub_eco_on
-                    } else {
-                        s.sub_eco_off
-                    },
-                ),
-                (
-                    s.kpi_gpu,
-                    short_gpu_name(&tele.adapter_name),
-                    if tele.is_low_power_gpu {
-                        s.sub_igpu
-                    } else {
-                        s.sub_dgpu
-                    },
-                ),
+                (s.kpi_mem, format!("{:.1} MB", tele.working_set_mb)),
+                (s.kpi_gpu, short_gpu_name(&tele.adapter_name)),
                 (
                     s.kpi_topo,
                     if tele.topology.contains("24H2") {
@@ -2625,7 +2626,6 @@ impl SettingsApp {
                     } else {
                         tele.topology.clone()
                     },
-                    s.sub_auto_heal,
                 ),
                 (
                     s.kpi_power,
@@ -2639,11 +2639,10 @@ impl SettingsApp {
                         s.pwr_ac
                     }
                     .to_string(),
-                    s.sub_no_1ms,
                 ),
             ];
 
-            for (i, (lbl, val, sub)) in kpis.iter().enumerate() {
+            for (i, (lbl, val)) in kpis.iter().enumerate() {
                 let kx = x + i as f32 * (kw + gap);
                 let krc = rect(kx, y, kx + kw, y + kh);
                 self.renderer.fill_glass(krc, 8.0, p.card_bg, p.glass_rim);
@@ -2651,7 +2650,7 @@ impl SettingsApp {
                     .stroke_round_rect(krc, 8.0, p.card_border, 1.0);
                 self.renderer.draw_text(
                     lbl,
-                    rect(kx + 10.0, y + 4.0, kx + kw - 8.0, y + 18.0),
+                    rect(kx + 10.0, y + 4.0, kx + kw - 8.0, y + 17.0),
                     &self.renderer.font_caption,
                     p.text_secondary,
                     false,
@@ -2660,32 +2659,23 @@ impl SettingsApp {
                 );
                 self.renderer.draw_text(
                     val,
-                    rect(kx + 10.0, y + 18.0, kx + kw - 8.0, y + 36.0),
+                    rect(kx + 10.0, y + 17.0, kx + kw - 8.0, y + 36.0),
                     &self.renderer.font_body_semi,
                     p.text_primary,
                     false,
                     false,
                     true,
                 );
-                self.renderer.draw_text(
-                    sub,
-                    rect(kx + 10.0, y + 36.0, kx + kw - 8.0, y + 50.0),
-                    &self.renderer.font_caption,
-                    p.text_secondary,
-                    false,
-                    false,
-                    true,
-                );
             }
-            y += kh + 10.0;
+            y += kh + 7.0;
 
             for (i, m) in tele.monitors.iter().enumerate() {
-                let mrc = rect(x, y, x + w, y + 48.0);
+                let mrc = rect(x, y, x + w, y + 40.0);
                 self.renderer.fill_glass(mrc, 8.0, p.card_bg, p.glass_rim);
                 self.renderer
                     .stroke_round_rect(mrc, 8.0, p.card_border, 1.0);
                 self.renderer
-                    .fill_circle(x + 14.0, y + 16.0, 4.0, state_color(&p, &m.state));
+                    .fill_circle(x + 13.0, y + 13.0, 3.6, state_color(&p, &m.state));
 
                 let hw = if m.state == "Hibernated" || m.state == "NoVideo" {
                     s.state_sleeping
@@ -2706,7 +2696,7 @@ impl SettingsApp {
                 );
                 self.renderer.draw_text(
                     &l1,
-                    rect(x + 24.0, y + 6.0, x + w - 12.0, y + 25.0),
+                    rect(x + 23.0, y + 3.0, x + w - 12.0, y + 21.0),
                     &self.renderer.font_body_semi,
                     p.text_primary,
                     false,
@@ -2720,23 +2710,23 @@ impl SettingsApp {
                 };
                 self.renderer.draw_text(
                     &src_line,
-                    rect(x + 24.0, y + 25.0, x + w - 12.0, y + 43.0),
-                    &self.renderer.font_small,
+                    rect(x + 23.0, y + 20.0, x + w - 12.0, y + 37.0),
+                    &self.renderer.font_caption,
                     p.text_secondary,
                     false,
                     false,
                     true,
                 );
-                y += 54.0;
+                y += 46.0;
             }
         } else {
-            let empty = rect(x, y, x + w, y + 44.0);
+            let empty = rect(x, y, x + w, y + 38.0);
             self.renderer.fill_glass(empty, 8.0, p.card_bg, p.glass_rim);
             self.renderer
                 .stroke_round_rect(empty, 8.0, p.card_border, 1.0);
             self.renderer.draw_text(
                 s.daemon_offline_diag,
-                rect(x + 14.0, y, x + w - 118.0, y + 44.0),
+                rect(x + 12.0, y, x + w - 114.0, y + 38.0),
                 &self.renderer.font_small,
                 p.text_secondary,
                 false,
@@ -2744,29 +2734,31 @@ impl SettingsApp {
                 true,
             );
             self.draw_button(
-                rect(x + w - 108.0, y + 8.0, x + w - 10.0, y + 36.0),
+                rect(x + w - 104.0, y + 6.0, x + w - 10.0, y + 32.0),
                 s.btn_start_engine,
                 true,
                 Action::StartDaemon,
             );
-            y += 52.0;
+            y += 45.0;
         }
 
         // Language, Theme, Installation, Autostart & Maintenance card
-        y += 4.0;
+        y += 2.0;
         y = self.draw_section_label(x, y, w, s.sec_install);
-        let card = rect(x, y, x + w, y + 220.0);
-        self.renderer.fill_glass(card, 9.0, p.card_bg, p.glass_rim);
+        let row_h = 34.0;
+        let card_h = row_h * 2.0 + 30.0 + 34.0 + 38.0; // 170.0
+        let card = rect(x, y, x + w, y + card_h);
+        self.renderer.fill_glass(card, 8.0, p.card_bg, p.glass_rim);
         self.renderer
-            .stroke_round_rect(card, 9.0, p.card_border, 1.0);
+            .stroke_round_rect(card, 8.0, p.card_border, 1.0);
 
         // Row 1: 5-Language Selector (Auto | 中文 | 日本語 | EN | ES | FR)
         self.draw_inline_segmented(
             x,
-            y + 2.0,
+            y,
             w,
             s.lbl_language,
-            s.sub_language,
+            "",
             &[
                 (s.opt_lang_auto, LanguageSetting::Auto),
                 ("中文", LanguageSetting::Zh),
@@ -2778,27 +2770,27 @@ impl SettingsApp {
             self.config.language,
             Action::SetLanguage,
         );
-        self.draw_divider(x, y + 44.0, w);
+        self.draw_divider(x, y + row_h, w);
 
-        // Row 2: Visual Theme Style (Warm Gemini Prism | Ocean Flow | Native Win11)
+        // Row 2: Visual Theme Style (默认 | 暖色调 | 冷色调)
         self.draw_inline_segmented(
             x,
-            y + 44.0,
+            y + row_h,
             w,
             s.lbl_ui_theme,
-            s.sub_ui_theme,
+            "",
             &[
+                (s.opt_theme_win11, UiThemeStyle::Win11),
                 (s.opt_theme_warm, UiThemeStyle::Warm),
                 (s.opt_theme_ocean, UiThemeStyle::Ocean),
-                (s.opt_theme_win11, UiThemeStyle::Win11),
             ],
             self.config.ui_theme,
             Action::SetUiTheme,
         );
-        self.draw_divider(x, y + 86.0, w);
+        self.draw_divider(x, y + row_h * 2.0, w);
 
         // Row 3: Install Status
-        let r2y = y + 88.0;
+        let r2y = y + row_h * 2.0;
         let (status_dot, status_text, is_installed) = match &self.install_status {
             InstallStatus::InstalledAndRunningFromInstallDir => (
                 p.status_active,
@@ -2819,55 +2811,55 @@ impl SettingsApp {
         };
 
         self.renderer
-            .fill_circle(x + 15.0, r2y + 18.0, 4.0, status_dot);
+            .fill_circle(x + 14.0, r2y + 15.0, 3.6, status_dot);
         self.renderer.draw_text(
             &status_text,
-            rect(x + 26.0, r2y + 4.0, x + w - 12.0, r2y + 32.0),
-            &self.renderer.font_body_semi,
+            rect(x + 24.0, r2y, x + w - 12.0, r2y + 30.0),
+            &self.renderer.font_small,
             p.text_primary,
             false,
             false,
             true,
         );
-        self.draw_divider(x, r2y + 36.0, w);
+        self.draw_divider(x, r2y + 30.0, w);
 
-        // Row 3: Autostart toggle + Open folder + GitHub Releases
-        let r3y = r2y + 38.0;
-        let auto_rc = rect(x + 12.0, r3y + 2.0, x + w - 232.0, r3y + 36.0);
+        // Row 4: Autostart toggle + Open folder + GitHub Releases
+        let r3y = r2y + 30.0;
+        let auto_rc = rect(x + 10.0, r3y + 2.0, x + w - 224.0, r3y + 32.0);
         self.renderer.draw_text(
             s.tog_autostart,
-            rect(x + 14.0, r3y + 2.0, x + w - 290.0, r3y + 36.0),
-            &self.renderer.font_body,
+            rect(x + 12.0, r3y, x + w - 282.0, r3y + 34.0),
+            &self.renderer.font_small,
             p.text_primary,
             false,
             false,
             true,
         );
-        self.draw_toggle_pill(x + w - 282.0, r3y + 9.0, self.config.autostart);
+        self.draw_toggle_pill(x + w - 274.0, r3y + 7.0, self.config.autostart);
         self.hits.push(HitRegion {
             rect: auto_rc,
             action: Action::ToggleAutostart,
         });
 
         self.draw_button(
-            rect(x + w - 222.0, r3y + 6.0, x + w - 120.0, r3y + 32.0),
+            rect(x + w - 216.0, r3y + 5.0, x + w - 116.0, r3y + 29.0),
             s.btn_open_folder,
             false,
             Action::OpenInstallFolder,
         );
         self.draw_button(
-            rect(x + w - 112.0, r3y + 6.0, x + w - 12.0, r3y + 32.0),
+            rect(x + w - 110.0, r3y + 5.0, x + w - 12.0, r3y + 29.0),
             s.btn_check_update,
             false,
             Action::OpenReleases,
         );
-        self.draw_divider(x, r3y + 40.0, w);
+        self.draw_divider(x, r3y + 34.0, w);
 
-        // Row 4: 4 compact maintenance action buttons
-        let bg = 8.0;
+        // Row 5: 4 compact maintenance action buttons
+        let bg = 7.0;
         let bw = (w - 24.0 - bg * 3.0) / 4.0;
-        let by1 = r3y + 48.0;
-        let by2 = r3y + 80.0;
+        let by1 = r3y + 40.0;
+        let by2 = r3y + 66.0;
 
         self.draw_button(
             rect(x + 12.0, by1, x + 12.0 + bw, by2),
@@ -2947,7 +2939,7 @@ impl SettingsApp {
             action: Action::UninstallApp,
         });
 
-        y + 228.0
+        y + card_h + 6.0
     }
 
     fn draw_divider(&self, x: f32, y: f32, w: f32) {
@@ -2958,7 +2950,7 @@ impl SettingsApp {
     fn draw_section_label(&self, x: f32, y: f32, w: f32, title: &str) -> f32 {
         let p = self.palette;
         self.renderer.fill_round_rect_gradient(
-            rect(x + 2.0, y + 4.0, x + 5.0, y + 16.0),
+            rect(x + 2.0, y + 3.0, x + 5.0, y + 14.0),
             1.5,
             p.accent_start,
             p.accent_mid,
@@ -2966,14 +2958,14 @@ impl SettingsApp {
         );
         self.renderer.draw_text(
             title,
-            rect(x + 11.0, y, x + w, y + 20.0),
+            rect(x + 10.0, y, x + w, y + 17.0),
             &self.renderer.font_heading,
             p.text_primary,
             false,
             false,
             true,
         );
-        y + 23.0
+        y + 20.0
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2990,30 +2982,27 @@ impl SettingsApp {
     ) {
         let p = self.palette;
         let seg_area_w = if options.len() >= 6 {
-            (w * 0.62).clamp(290.0, 460.0)
+            (w * 0.62).clamp(290.0, 440.0)
         } else {
-            (w * 0.56).clamp(260.0, 410.0)
+            (w * 0.56).clamp(250.0, 390.0)
         };
         let left_max = x + w - seg_area_w - 16.0;
+        let has_info = !sub.is_empty();
+        let title_right = if has_info { left_max - 20.0 } else { left_max };
 
         self.renderer.draw_text(
             title,
-            rect(x + 14.0, y + 4.0, left_max, y + 22.0),
+            rect(x + 12.0, y, title_right, y + 34.0),
             &self.renderer.font_body_semi,
             p.text_primary,
             false,
             false,
             true,
         );
-        self.renderer.draw_text(
-            sub,
-            rect(x + 14.0, y + 21.0, left_max, y + 37.0),
-            &self.renderer.font_caption,
-            p.text_secondary,
-            false,
-            false,
-            true,
-        );
+        if has_info {
+            let info_cx = (x + 12.0 + estimate_text_width_dip(title) + 12.0).min(left_max - 8.0);
+            self.draw_info_button(info_cx, y + 17.0, sub);
+        }
 
         let gap = 4.0;
         let n = options.len().max(1);
@@ -3022,7 +3011,7 @@ impl SettingsApp {
 
         for (i, (lbl, val)) in options.iter().enumerate() {
             let bx = start_x + i as f32 * (bw + gap);
-            let brc = rect(bx, y + 7.0, bx + bw, y + 33.0);
+            let brc = rect(bx, y + 5.0, bx + bw, y + 29.0);
             let active = *val == current;
             let hov = pt_in_rect(self.mouse_x, self.mouse_y, brc);
 
@@ -3062,6 +3051,92 @@ impl SettingsApp {
         }
     }
 
+    /// Circular `i` info badge right next to a setting title; clicking toggles the floating info popover.
+    fn draw_info_button(&mut self, cx: f32, cy: f32, info_text: &str) {
+        if info_text.is_empty() {
+            return;
+        }
+        let p = self.palette;
+        let r = 6.5;
+        let hit_rc = rect(cx - 10.0, cy - 10.0, cx + 10.0, cy + 10.0);
+        let active = self
+            .active_info
+            .as_ref()
+            .is_some_and(|(txt, _, _)| txt == info_text);
+        let hov = pt_in_rect(self.mouse_x, self.mouse_y, hit_rc);
+
+        if active {
+            self.renderer.fill_circle(cx, cy, r, p.accent);
+        } else if hov {
+            self.renderer.fill_circle(cx, cy, r, p.mint_soft);
+            self.renderer.stroke_circle(cx, cy, r, p.accent, 1.0);
+        } else {
+            self.renderer
+                .stroke_circle(cx, cy, r, p.text_secondary, 0.95);
+        }
+
+        self.renderer.draw_text(
+            "i",
+            rect(cx - r, cy - r - 0.5, cx + r, cy + r),
+            &self.renderer.font_caption,
+            if active {
+                p.accent_text
+            } else if hov {
+                p.accent
+            } else {
+                p.text_secondary
+            },
+            true,
+            false,
+            true,
+        );
+        self.hits.push(HitRegion {
+            rect: hit_rc,
+            action: Action::ToggleInfo(info_text.to_string(), cx, cy),
+        });
+    }
+
+    /// Floating frosted popover anchored to the clicked `i` icon, rendered above all scrolled content.
+    fn draw_info_popover(&self, w: f32, h: f32) {
+        let Some((ref text, ax, ay)) = self.active_info else {
+            return;
+        };
+        let p = self.palette;
+        let pop_w = (estimate_text_width_dip(text) + 28.0).clamp(180.0, (w - 28.0).min(360.0));
+        let est_lines = ((estimate_text_width_dip(text) / (pop_w - 24.0)).ceil() as usize).clamp(1, 4);
+        let pop_h = 18.0 + est_lines as f32 * 17.5;
+
+        let left = (ax - 18.0).clamp(12.0, (w - pop_w - 12.0).max(12.0));
+        let mut top = ay + 13.0;
+        if top + pop_h > h - STATUS_BAR_H - 8.0 {
+            top = (ay - pop_h - 13.0).max(HEADER_H + 6.0);
+        }
+        let pop_rc = rect(left, top, left + pop_w, top + pop_h);
+
+        let shadow_rc = rect(left, top + 2.0, left + pop_w, top + pop_h + 4.0);
+        self.renderer.fill_round_rect(
+            shadow_rc,
+            8.0,
+            rgba(0, 0, 0, if p.dark { 0.36 } else { 0.14 }),
+        );
+        let bg = D2D1_COLOR_F {
+            a: if p.dark { 0.96 } else { 0.98 },
+            ..p.card_bg
+        };
+        self.renderer.fill_round_rect(pop_rc, 8.0, bg);
+        self.renderer
+            .stroke_round_rect(pop_rc, 8.0, p.accent, 1.1);
+        self.renderer.draw_text(
+            text,
+            rect(left + 11.0, top + 7.0, left + pop_w - 11.0, top + pop_h - 7.0),
+            &self.renderer.font_tooltip,
+            p.text_primary,
+            false,
+            false,
+            true,
+        );
+    }
+
     fn draw_paired_toggles(
         &mut self,
         x: f32,
@@ -3073,41 +3148,41 @@ impl SettingsApp {
         let p = self.palette;
         let mid = x + w * 0.5;
         self.renderer
-            .draw_line(mid, y + 7.0, mid, y + 33.0, p.divider, 1.0);
+            .draw_line(mid, y + 6.0, mid, y + 28.0, p.divider, 1.0);
 
-        let lrc = rect(x + 4.0, y + 2.0, mid - 4.0, y + 38.0);
+        let lrc = rect(x + 4.0, y + 2.0, mid - 4.0, y + 32.0);
         if pt_in_rect(self.mouse_x, self.mouse_y, lrc) {
             self.renderer.fill_round_rect(lrc, 6.0, p.nav_hover);
         }
         self.renderer.draw_text(
             left.0,
-            rect(x + 14.0, y + 2.0, mid - 58.0, y + 38.0),
+            rect(x + 12.0, y, mid - 56.0, y + 34.0),
             &self.renderer.font_small,
             p.text_primary,
             false,
             false,
             true,
         );
-        self.draw_toggle_pill(mid - 52.0, y + 10.0, left.1);
+        self.draw_toggle_pill(mid - 50.0, y + 7.0, left.1);
         self.hits.push(HitRegion {
             rect: lrc,
             action: left.2,
         });
 
-        let rrc = rect(mid + 4.0, y + 2.0, x + w - 4.0, y + 38.0);
+        let rrc = rect(mid + 4.0, y + 2.0, x + w - 4.0, y + 32.0);
         if pt_in_rect(self.mouse_x, self.mouse_y, rrc) {
             self.renderer.fill_round_rect(rrc, 6.0, p.nav_hover);
         }
         self.renderer.draw_text(
             right.0,
-            rect(mid + 14.0, y + 2.0, x + w - 58.0, y + 38.0),
+            rect(mid + 12.0, y, x + w - 56.0, y + 34.0),
             &self.renderer.font_small,
             p.text_primary,
             false,
             false,
             true,
         );
-        self.draw_toggle_pill(x + w - 52.0, y + 10.0, right.1);
+        self.draw_toggle_pill(x + w - 50.0, y + 7.0, right.1);
         self.hits.push(HitRegion {
             rect: rrc,
             action: right.2,
@@ -3278,6 +3353,18 @@ fn measure_chip_flow_height(max_w: f32, chips: &[(String, bool, Action)]) -> f32
         cx += cw + 6.0;
     }
     rows as f32 * 28.0 - 4.0
+}
+
+fn estimate_text_width_dip(s: &str) -> f32 {
+    let mut w = 0.0f32;
+    for ch in s.chars() {
+        if ch.is_ascii() {
+            w += 6.6;
+        } else {
+            w += 12.6;
+        }
+    }
+    w
 }
 
 fn short_gpu_name(name: &str) -> String {
@@ -3550,6 +3637,7 @@ unsafe extern "system" fn settings_wnd_proc(
             WM_MOUSEWHEEL => {
                 let delta = ((wparam.0 >> 16) as u16) as i16 as f32;
                 app.scroll_y = (app.scroll_y - delta * 0.42).clamp(0.0, app.max_scroll);
+                app.active_info = None;
                 app.request_repaint();
                 true
             }

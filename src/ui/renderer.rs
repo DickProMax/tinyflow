@@ -67,6 +67,7 @@ pub struct D2DRenderer {
     pub font_body: IDWriteTextFormat,
     pub font_body_semi: IDWriteTextFormat,
     pub font_small: IDWriteTextFormat,
+    pub font_tooltip: IDWriteTextFormat,
     pub font_caption: IDWriteTextFormat,
     bitmaps: HashMap<String, ID2D1Bitmap1>,
     pub width_px: u32,
@@ -189,6 +190,7 @@ impl D2DRenderer {
             let font_body_semi =
                 make_font(&dwrite, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang)?;
             let font_small = make_font(&dwrite, 11.0, DWRITE_FONT_WEIGHT_NORMAL, false, lang)?;
+            let font_tooltip = make_font(&dwrite, 11.5, DWRITE_FONT_WEIGHT_NORMAL, true, lang)?;
             let font_caption =
                 make_font(&dwrite, 10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang)?;
 
@@ -209,6 +211,7 @@ impl D2DRenderer {
                 font_body,
                 font_body_semi,
                 font_small,
+                font_tooltip,
                 font_caption,
                 bitmaps: HashMap::new(),
                 width_px: w,
@@ -237,6 +240,9 @@ impl D2DRenderer {
             }
             if let Ok(f) = make_font(&self.dwrite, 11.0, DWRITE_FONT_WEIGHT_NORMAL, false, lang) {
                 self.font_small = f;
+            }
+            if let Ok(f) = make_font(&self.dwrite, 11.5, DWRITE_FONT_WEIGHT_NORMAL, true, lang) {
+                self.font_tooltip = f;
             }
             if let Ok(f) = make_font(&self.dwrite, 10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang) {
                 self.font_caption = f;
@@ -725,6 +731,18 @@ impl D2DRenderer {
                 radiusY: r,
             };
             self.dc.FillEllipse(&ell, &self.brush);
+        }
+    }
+
+    pub fn stroke_circle(&self, cx: f32, cy: f32, r: f32, color: D2D1_COLOR_F, width: f32) {
+        unsafe {
+            self.brush.SetColor(&color);
+            let ell = windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: r,
+                radiusY: r,
+            };
+            self.dc.DrawEllipse(&ell, &self.brush, width, None);
         }
     }
 
