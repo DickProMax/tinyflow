@@ -1097,16 +1097,18 @@ impl SettingsApp {
         let p = self.palette;
         let s = tr(self.lang);
 
-        // Left: Edge-inspired flowing-water brand icon with subtle aqua halo + title + hydro version pill
-        self.renderer.fill_circle(
-            28.0,
-            HEADER_H * 0.5,
-            14.5,
-            D2D1_COLOR_F {
-                a: if p.dark { 0.14 } else { 0.11 },
-                ..p.accent_end
-            },
-        );
+        // Left: brand icon (+ subtle ambient halo on prism themes) + title + version pill
+        if p.ambient_waves {
+            self.renderer.fill_circle(
+                28.0,
+                HEADER_H * 0.5,
+                14.5,
+                D2D1_COLOR_F {
+                    a: if p.dark { 0.14 } else { 0.11 },
+                    ..p.accent_end
+                },
+            );
+        }
         let logo_rc = rect(16.0, 13.0, 40.0, 37.0);
         if !self.renderer.draw_bitmap_fit(BRAND_ICON_KEY, logo_rc) {
             self.renderer
@@ -2901,7 +2903,7 @@ impl SettingsApp {
         );
         self.draw_divider(x, y + 44.0, w);
 
-        // Row 2: Visual Gradient Theme Style (Warm Gemini Prism | Ocean Flow)
+        // Row 2: Visual Theme Style (Warm Gemini Prism | Ocean Flow | Native Win11)
         self.draw_inline_segmented(
             x,
             y + 44.0,
@@ -2911,6 +2913,7 @@ impl SettingsApp {
             &[
                 (s.opt_theme_warm, UiThemeStyle::Warm),
                 (s.opt_theme_ocean, UiThemeStyle::Ocean),
+                (s.opt_theme_win11, UiThemeStyle::Win11),
             ],
             self.config.ui_theme,
             Action::SetUiTheme,

@@ -12,13 +12,16 @@ use windows::Win32::UI::Controls::MARGINS;
 
 use crate::config::UiThemeStyle;
 
-/// TinyFlow multi-stop chromatic theme palette supporting:
-/// - `UiThemeStyle::Warm`: Gemini-inspired warm sunset prism (Rose-Coral -> Sunset Peach -> Honey Gold
-///   with Orchid-Rose accents over warm obsidian / warm porcelain Mica glass).
-/// - `UiThemeStyle::Ocean`: Cool Edge-inspired flowing-water glass (Sapphire -> Azure -> Aqua-Mint).
+/// TinyFlow multi-theme palette supporting 3 user-selectable visual styles:
+/// - `UiThemeStyle::Warm`: Gemini-inspired warm sunset 3-stop prism (Rose -> Peach -> Gold).
+/// - `UiThemeStyle::Ocean`: Edge-inspired cool flowing-water glass (Sapphire -> Azure -> Aqua-Mint).
+/// - `UiThemeStyle::Win11`: Clean stock Windows 11 Fluent Design (neutral Mica + system accent color).
 #[derive(Debug, Clone, Copy)]
 pub struct ThemePalette {
     pub dark: bool,
+    /// When true, renders subtle atmospheric mist + flowing S-wave ribbons behind the header.
+    /// Disabled on `Win11` native theme for pure stock Windows 11 Settings cleanliness.
+    pub ambient_waves: bool,
     pub bg_wash_top: D2D1_COLOR_F,
     pub bg_wash_mid: D2D1_COLOR_F,
     pub header_bg: D2D1_COLOR_F,
@@ -63,6 +66,129 @@ impl ThemePalette {
             (UiThemeStyle::Warm, false) => Self::warm_light_palette(),
             (UiThemeStyle::Ocean, true) => Self::ocean_dark_palette(),
             (UiThemeStyle::Ocean, false) => Self::ocean_light_palette(),
+            (UiThemeStyle::Win11, true) => {
+                Self::win11_palette_with_accent(true, read_system_accent_color(true))
+            }
+            (UiThemeStyle::Win11, false) => {
+                Self::win11_palette_with_accent(false, read_system_accent_color(false))
+            }
+        }
+    }
+
+    /// Stock Windows 11 Dark Fluent palette (clean neutral Mica + system accent color).
+    pub fn win11_dark_palette() -> Self {
+        Self::win11_palette_with_accent(true, rgba(96, 205, 255, 1.0))
+    }
+
+    /// Stock Windows 11 Light Fluent palette (clean neutral Mica + system accent color).
+    pub fn win11_light_palette() -> Self {
+        Self::win11_palette_with_accent(false, rgba(0, 103, 192, 1.0))
+    }
+
+    fn win11_palette_with_accent(dark: bool, accent: D2D1_COLOR_F) -> Self {
+        let hover = if dark {
+            D2D1_COLOR_F {
+                r: (accent.r * 0.90 + 0.10).min(1.0),
+                g: (accent.g * 0.90 + 0.10).min(1.0),
+                b: (accent.b * 0.90 + 0.10).min(1.0),
+                a: 1.0,
+            }
+        } else {
+            D2D1_COLOR_F {
+                r: (accent.r * 0.88).clamp(0.0, 1.0),
+                g: (accent.g * 0.88).clamp(0.0, 1.0),
+                b: (accent.b * 0.88).clamp(0.0, 1.0),
+                a: 1.0,
+            }
+        };
+        let on_accent = best_contrast_text(accent);
+        let soft = D2D1_COLOR_F {
+            a: if dark { 0.16 } else { 0.10 },
+            ..accent
+        };
+        let border = D2D1_COLOR_F {
+            a: if dark { 0.60 } else { 0.48 },
+            ..accent
+        };
+
+        if dark {
+            Self {
+                dark: true,
+                ambient_waves: false,
+                bg_wash_top: rgba(0, 0, 0, 0.0),
+                bg_wash_mid: rgba(0, 0, 0, 0.0),
+                header_bg: rgba(32, 32, 32, 0.34),
+                status_bg: rgba(28, 28, 28, 0.48),
+                card_bg: rgba(255, 255, 255, 0.055),
+                card_hover: rgba(255, 255, 255, 0.09),
+                card_border: rgba(255, 255, 255, 0.095),
+                glass_rim: rgba(255, 255, 255, 0.08),
+                nav_hover: rgba(255, 255, 255, 0.06),
+                text_primary: rgba(255, 255, 255, 0.96),
+                text_secondary: rgba(210, 210, 210, 0.76),
+                accent,
+                accent_start: accent,
+                accent_mid: accent,
+                accent_end: accent,
+                accent_hover_start: hover,
+                accent_hover_mid: hover,
+                accent_hover_end: hover,
+                accent_text: on_accent,
+                mint_start: accent,
+                mint_mid: accent,
+                mint_end: accent,
+                mint_soft: soft,
+                mint_border: border,
+                mint_text: accent,
+                mint_on_fill: on_accent,
+                control_bg: rgba(255, 255, 255, 0.065),
+                control_border: rgba(255, 255, 255, 0.14),
+                divider: rgba(255, 255, 255, 0.085),
+                status_active: rgba(108, 203, 95, 1.0),
+                status_eco: rgba(252, 225, 0, 1.0),
+                status_paused: rgba(96, 205, 255, 1.0),
+                status_hibernated: rgba(192, 132, 252, 1.0),
+                danger: rgba(255, 153, 164, 1.0),
+            }
+        } else {
+            Self {
+                dark: false,
+                ambient_waves: false,
+                bg_wash_top: rgba(0, 0, 0, 0.0),
+                bg_wash_mid: rgba(0, 0, 0, 0.0),
+                header_bg: rgba(243, 243, 243, 0.60),
+                status_bg: rgba(243, 243, 243, 0.72),
+                card_bg: rgba(255, 255, 255, 0.72),
+                card_hover: rgba(255, 255, 255, 0.90),
+                card_border: rgba(0, 0, 0, 0.08),
+                glass_rim: rgba(255, 255, 255, 0.85),
+                nav_hover: rgba(0, 0, 0, 0.045),
+                text_primary: rgba(26, 26, 26, 0.96),
+                text_secondary: rgba(96, 96, 96, 0.86),
+                accent,
+                accent_start: accent,
+                accent_mid: accent,
+                accent_end: accent,
+                accent_hover_start: hover,
+                accent_hover_mid: hover,
+                accent_hover_end: hover,
+                accent_text: on_accent,
+                mint_start: accent,
+                mint_mid: accent,
+                mint_end: accent,
+                mint_soft: soft,
+                mint_border: border,
+                mint_text: accent,
+                mint_on_fill: on_accent,
+                control_bg: rgba(0, 0, 0, 0.042),
+                control_border: rgba(0, 0, 0, 0.13),
+                divider: rgba(0, 0, 0, 0.08),
+                status_active: rgba(15, 123, 15, 1.0),
+                status_eco: rgba(157, 93, 0, 1.0),
+                status_paused: rgba(0, 103, 192, 1.0),
+                status_hibernated: rgba(136, 23, 152, 1.0),
+                danger: rgba(196, 43, 28, 1.0),
+            }
         }
     }
 
@@ -72,6 +198,7 @@ impl ThemePalette {
     pub fn warm_dark_palette() -> Self {
         Self {
             dark: true,
+            ambient_waves: true,
             bg_wash_top: rgba(232, 82, 138, 0.13),
             bg_wash_mid: rgba(251, 146, 60, 0.055),
             header_bg: rgba(30, 19, 28, 0.48),
@@ -110,11 +237,12 @@ impl ThemePalette {
     }
 
     /// Gemini-inspired warm porcelain silk over Light Mica (Light Mode).
-    /// Primary 3-stop jewel gradient: Berry Rose (#B82964) -> Sunset Coral (#C84628) -> Burnished Amber (#B45D08).
-    /// Secondary 3-stop prism: Gemini Orchid (#7C3AED) -> Berry Rose (#B82E6C) -> Warm Terracotta (#C24926).
+    /// Primary 3-stop jewel gradient: Berry Rose (#B62866) -> Sunset Coral (#C6442A) -> Burnished Amber (#B05A0A).
+    /// Secondary 3-stop prism: Gemini Orchid (#7A38E0) -> Berry Rose (#B62A6A) -> Warm Terracotta (#C04826).
     pub fn warm_light_palette() -> Self {
         Self {
             dark: false,
+            ambient_waves: true,
             bg_wash_top: rgba(236, 72, 153, 0.085),
             bg_wash_mid: rgba(249, 115, 22, 0.055),
             header_bg: rgba(255, 249, 245, 0.76),
@@ -155,6 +283,7 @@ impl ThemePalette {
     pub fn ocean_dark_palette() -> Self {
         Self {
             dark: true,
+            ambient_waves: true,
             bg_wash_top: rgba(12, 126, 218, 0.11),
             bg_wash_mid: rgba(32, 212, 184, 0.035),
             header_bg: rgba(8, 22, 38, 0.44),
@@ -195,6 +324,7 @@ impl ThemePalette {
     pub fn ocean_light_palette() -> Self {
         Self {
             dark: false,
+            ambient_waves: true,
             bg_wash_top: rgba(14, 165, 233, 0.09),
             bg_wash_mid: rgba(32, 212, 184, 0.04),
             header_bg: rgba(244, 251, 255, 0.72),
@@ -239,6 +369,28 @@ pub fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
         g: g as f32 / 255.0,
         b: b as f32 / 255.0,
         a,
+    }
+}
+
+fn rel_luminance(c: D2D1_COLOR_F) -> f32 {
+    fn lin(v: f32) -> f32 {
+        if v <= 0.03928 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+}
+
+fn best_contrast_text(bg: D2D1_COLOR_F) -> D2D1_COLOR_F {
+    let l_bg = rel_luminance(bg);
+    let c_white = (1.0 + 0.05) / (l_bg + 0.05);
+    let c_dark = (l_bg + 0.05) / (0.005 + 0.05);
+    if c_dark >= c_white {
+        rgba(12, 14, 18, 1.0)
+    } else {
+        rgba(255, 255, 255, 1.0)
     }
 }
 
@@ -309,20 +461,56 @@ pub fn is_system_dark_mode() -> bool {
     }
 }
 
+fn read_system_accent_color(dark: bool) -> D2D1_COLOR_F {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\DWM"),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_ok()
+        {
+            let mut abgr = 0u32;
+            let mut size = std::mem::size_of::<u32>() as u32;
+            let ok = RegQueryValueExW(
+                hkey,
+                w!("AccentColor"),
+                None,
+                None,
+                Some(&mut abgr as *mut _ as *mut u8),
+                Some(&mut size),
+            )
+            .is_ok();
+            let _ = RegCloseKey(hkey);
+            if ok && abgr != 0 {
+                let r = (abgr & 0xFF) as f32 / 255.0;
+                let g = ((abgr >> 8) & 0xFF) as f32 / 255.0;
+                let b = ((abgr >> 16) & 0xFF) as f32 / 255.0;
+                if dark {
+                    return D2D1_COLOR_F {
+                        r: (r * 0.72 + 0.28).min(1.0),
+                        g: (g * 0.72 + 0.28).min(1.0),
+                        b: (b * 0.72 + 0.28).min(1.0),
+                        a: 1.0,
+                    };
+                }
+                return D2D1_COLOR_F { r, g, b, a: 1.0 };
+            }
+        }
+    }
+    if dark {
+        rgba(96, 205, 255, 1.0)
+    } else {
+        rgba(0, 103, 192, 1.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn rel_luminance(c: D2D1_COLOR_F) -> f32 {
-        fn lin(v: f32) -> f32 {
-            if v <= 0.03928 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        }
-        0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
-    }
 
     fn contrast_ratio(a: D2D1_COLOR_F, b: D2D1_COLOR_F) -> f32 {
         let l1 = rel_luminance(a);
@@ -338,6 +526,8 @@ mod tests {
             ("warm_light", ThemePalette::warm_light_palette()),
             ("ocean_dark", ThemePalette::ocean_dark_palette()),
             ("ocean_light", ThemePalette::ocean_light_palette()),
+            ("win11_dark", ThemePalette::win11_dark_palette()),
+            ("win11_light", ThemePalette::win11_light_palette()),
         ];
         for (name, p) in cases {
             for (stop_lbl, col) in [

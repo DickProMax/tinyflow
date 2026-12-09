@@ -481,10 +481,27 @@ impl D2DRenderer {
         }
     }
 
-    /// Renders a subtle atmospheric Hydro-Fluent backdrop (ocean mist wash + two delicate sweeping
-    /// flowing-water ribbons echoing the TinyFlow icon) cleanly over Windows 11 Mica.
+    /// Renders a subtle atmospheric backdrop cleanly over Windows 11 Mica.
+    /// For `Win11` native theme (`!p.ambient_waves`), draws pure stock Win11 frosted header + neutral hairline.
     pub fn draw_ambient_flow_backdrop(&self, w: f32, h: f32, header_h: f32, p: &ThemePalette) {
-        // 1. Ultra-soft top-to-bottom ocean atmospheric wash (keeps Win11 Mica alive underneath)
+        if !p.ambient_waves {
+            unsafe {
+                self.brush.SetColor(&p.header_bg);
+                self.dc.FillRectangle(
+                    &D2D_RECT_F {
+                        left: 0.0,
+                        top: 0.0,
+                        right: w,
+                        bottom: header_h,
+                    },
+                    &self.brush,
+                );
+            }
+            self.draw_line(0.0, header_h, w, header_h, p.divider, 1.0);
+            return;
+        }
+
+        // 1. Ultra-soft top-to-bottom atmospheric wash (keeps Win11 Mica alive underneath)
         let wash_h = (h * 0.48).clamp(160.0, 280.0);
         let wash_stops = [
             D2D1_GRADIENT_STOP {

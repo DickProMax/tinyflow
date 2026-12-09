@@ -117,6 +117,7 @@ pub const PLAYLIST_ON_BOOT: u32 = 1440;
 pub enum UiThemeStyle {
     Warm,
     Ocean,
+    Win11,
 }
 
 impl UiThemeStyle {
@@ -124,12 +125,14 @@ impl UiThemeStyle {
         match self {
             Self::Warm => "warm",
             Self::Ocean => "ocean",
+            Self::Win11 => "win11",
         }
     }
 
     pub fn from_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "ocean" | "cool" | "blue" => Self::Ocean,
+            "win11" | "native" | "system" | "classic" => Self::Win11,
             _ => Self::Warm,
         }
     }
