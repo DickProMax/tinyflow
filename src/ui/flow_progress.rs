@@ -4,13 +4,44 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1DeviceContext, ID2D1Factory1, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
-    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_ROUNDED_RECT,
+    ID2D1DeviceContext, ID2D1Factory1, ID2D1LinearGradientBrush, ID2D1PathGeometry,
+    ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
 };
 
 use super::theme::{rgba, ThemePalette};
+
+/// Derives a rich 3-stop gradient `(start, mid, end)` from the active `ThemePalette`:
+/// - For Warm / Ocean themes, uses their native 3-stop prism (`accent_start → accent_mid → accent_end`).
+/// - For Win11 Default theme (whose accent stops are flat), automatically synthesizes a smooth
+///   tonal gradient (deep shade → system accent → luminous tint) from the live Windows accent color.
+pub fn theme_wave_gradient(p: &ThemePalette) -> (D2D1_COLOR_F, D2D1_COLOR_F, D2D1_COLOR_F) {
+    let diff = (p.accent_start.r - p.accent_end.r).abs()
+        + (p.accent_start.g - p.accent_end.g).abs()
+        + (p.accent_start.b - p.accent_end.b).abs();
+    if diff > 0.04 {
+        return (p.accent_start, p.accent_mid, p.accent_end);
+    }
+    let a = p.accent;
+    let deep = D2D1_COLOR_F {
+        r: (a.r * 0.62).clamp(0.0, 1.0),
+        g: (a.g * 0.68).clamp(0.0, 1.0),
+        b: (a.b * 0.88).clamp(0.0, 1.0),
+        a: 1.0,
+    };
+    let bright = D2D1_COLOR_F {
+        r: (a.r + (1.0 - a.r) * 0.34).clamp(0.0, 1.0),
+        g: (a.g + (1.0 - a.g) * 0.44).clamp(0.0, 1.0),
+        b: (a.b + (1.0 - a.b) * 0.38).clamp(0.0, 1.0),
+        a: 1.0,
+    };
+    (deep, a, bright)
+}
+
+fn with_alpha(c: D2D1_COLOR_F, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { a, ..c }
+}
 
 /// Evaluates the vertical offset of a simplified smooth flowing water wave at `x`.
 pub fn eval_water_wave_y(
@@ -31,6 +62,35 @@ pub fn compute_fill_width(track_w: f32, progress: f32) -> f32 {
     let w = track_w.max(8.0);
     let frac = progress.clamp(0.0, 1.0);
     (w * frac.max(0.03)).min(w)
+}
+
+unsafe fn make_three_stop_brush(
+    dc: &ID2D1DeviceContext,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    c0: D2D1_COLOR_F,
+    c1: D2D1_COLOR_F,
+    c2: D2D1_COLOR_F,
+) -> Option<ID2D1LinearGradientBrush> {
+    let stops = [
+        D2D1_GRADIENT_STOP { position: 0.0, color: c0 },
+        D2D1_GRADIENT_STOP { position: 0.5, color: c1 },
+        D2D1_GRADIENT_STOP { position: 1.0, color: c2 },
+    ];
+    let coll = ID2D1RenderTarget::CreateGradientStopCollection(
+        dc,
+        &stops,
+        D2D1_GAMMA_2_2,
+        D2D1_EXTEND_MODE_CLAMP,
+    )
+    .ok()?;
+    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+        startPoint: D2D_POINT_2F { x: x0, y: y0 },
+        endPoint: D2D_POINT_2F { x: x1.max(x0 + 1.0), y: y1 },
+    };
+    dc.CreateLinearGradientBrush(&props, None, &coll).ok()
 }
 
 unsafe fn build_smooth_wave_path(
@@ -97,10 +157,8 @@ unsafe fn build_smooth_wave_path(
     Some(geo.into())
 }
 
-/// Renders a clean, simplified multi-wave flowing water progress bar:
-/// - Translucent rounded water channel
-/// - 3 parallax-layered smooth cubic-Bézier water waves gliding forward at distinct speeds
-/// - Crisp translucent surface-crest highlight + 2 minimal drifting water-stream shimmer curves
+/// Renders a simplified multi-wave flowing water progress bar whose full 3-stop gradient
+/// automatically adapts to the active theme (Default / Warm / Cool, Light & Dark).
 pub unsafe fn draw_flow_progress(
     factory: &ID2D1Factory1,
     dc: &ID2D1DeviceContext,
@@ -114,6 +172,7 @@ pub unsafe fn draw_flow_progress(
     let h = (track.bottom - track.top).max(8.0);
     let r = (h * 0.5).min(9.0);
     let fill_w = compute_fill_width(w, progress);
+    let (g0, g1, g2) = theme_wave_gradient(p);
 
     let rr = D2D1_ROUNDED_RECT {
         rect: track,
@@ -121,16 +180,28 @@ pub unsafe fn draw_flow_progress(
         radiusY: r,
     };
 
-    // 1. Calm water channel trough
-    let trough_bg = if p.dark {
-        rgba(255, 255, 255, 0.08)
+    // 1. Soft theme-tinted water channel trough
+    if let Some(trough_brush) = make_three_stop_brush(
+        dc,
+        track.left,
+        track.top,
+        track.right,
+        track.bottom,
+        with_alpha(g0, if p.dark { 0.14 } else { 0.10 }),
+        with_alpha(g1, if p.dark { 0.10 } else { 0.08 }),
+        with_alpha(g2, if p.dark { 0.14 } else { 0.10 }),
+    ) {
+        dc.FillRoundedRectangle(&rr, &trough_brush);
     } else {
-        rgba(15, 23, 42, 0.07)
-    };
-    brush.SetColor(&trough_bg);
-    dc.FillRoundedRectangle(&rr, brush);
+        brush.SetColor(&if p.dark {
+            rgba(255, 255, 255, 0.08)
+        } else {
+            rgba(15, 23, 42, 0.07)
+        });
+        dc.FillRoundedRectangle(&rr, brush);
+    }
 
-    // 2. Clip the multi-wave water body cleanly to the filled progress pill
+    // 2. Clip the multi-wave gradient body cleanly to the filled progress capsule
     let fill_rect = D2D_RECT_F {
         left: track.left,
         top: track.top,
@@ -165,36 +236,51 @@ pub unsafe fn draw_flow_progress(
     let x0 = track.left - 2.0;
     let x1 = fill_rect.right + 2.0;
     let bot = track.bottom + 2.0;
+    // Anchor gradient along the active fill span (with a gentle minimum width) so the full
+    // 3-stop theme gradient stays vibrant at every percentage from 5% to 100%!
+    let grad_end_x = fill_rect.right.max(track.left + w * 0.35);
 
-    // Soft ambient base fill inside the active progress zone so wave troughs stay luminous
-    let base_tint = D2D1_COLOR_F {
-        a: if p.dark { 0.24 } else { 0.18 },
-        ..p.accent_start
-    };
-    brush.SetColor(&base_tint);
-    dc.FillRectangle(&fill_rect, brush);
+    // Luminous soft gradient base inside the filled zone
+    if let Some(base_brush) = make_three_stop_brush(
+        dc,
+        track.left,
+        track.top,
+        grad_end_x,
+        track.bottom,
+        with_alpha(g0, if p.dark { 0.28 } else { 0.22 }),
+        with_alpha(g1, if p.dark { 0.24 } else { 0.20 }),
+        with_alpha(g2, if p.dark { 0.28 } else { 0.22 }),
+    ) {
+        dc.FillRectangle(&fill_rect, &base_brush);
+    }
 
-    // Layer A: Back swell (broad, gentle, slow parallax 0.65x)
+    // Layer A: Back water wave (broad, slow 0.65x parallax, translucent 3-stop theme gradient)
     if let Some(geo) = build_smooth_wave_path(
         factory,
         x0,
         x1,
-        track.top + h * 0.28,
+        track.top + h * 0.26,
         bot,
         h * 0.16,
         74.0,
         phase * 0.65 + 0.4,
         true,
     ) {
-        let col = D2D1_COLOR_F {
-            a: if p.dark { 0.45 } else { 0.36 },
-            ..p.accent_start
-        };
-        brush.SetColor(&col);
-        dc.FillGeometry(&geo, brush, None);
+        if let Some(gbrush) = make_three_stop_brush(
+            dc,
+            track.left,
+            track.top,
+            grad_end_x,
+            track.bottom,
+            with_alpha(g0, if p.dark { 0.50 } else { 0.42 }),
+            with_alpha(g1, if p.dark { 0.48 } else { 0.40 }),
+            with_alpha(g2, if p.dark { 0.52 } else { 0.44 }),
+        ) {
+            dc.FillGeometry(&geo, &gbrush, None);
+        }
     }
 
-    // Layer B: Mid water wave (medium wavelength, 1.0x speed, gradient fill)
+    // Layer B: Mid water wave (medium wavelength, 1.0x speed, rich 3-stop theme gradient)
     if let Some(geo) = build_smooth_wave_path(
         factory,
         x0,
@@ -206,33 +292,21 @@ pub unsafe fn draw_flow_progress(
         phase + 2.1,
         true,
     ) {
-        let stops = [
-            D2D1_GRADIENT_STOP {
-                position: 0.0,
-                color: D2D1_COLOR_F { a: 0.78, ..p.accent_start },
-            },
-            D2D1_GRADIENT_STOP {
-                position: 1.0,
-                color: D2D1_COLOR_F { a: 0.82, ..p.accent_mid },
-            },
-        ];
-        if let Ok(coll) = ID2D1RenderTarget::CreateGradientStopCollection(
+        if let Some(gbrush) = make_three_stop_brush(
             dc,
-            &stops,
-            D2D1_GAMMA_2_2,
-            D2D1_EXTEND_MODE_CLAMP,
+            track.left,
+            track.top,
+            grad_end_x,
+            track.bottom,
+            with_alpha(g0, 0.78),
+            with_alpha(g1, 0.82),
+            with_alpha(g2, 0.80),
         ) {
-            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                startPoint: D2D_POINT_2F { x: track.left, y: track.top },
-                endPoint: D2D_POINT_2F { x: fill_rect.right.max(track.left + 1.0), y: track.bottom },
-            };
-            if let Ok(gbrush) = dc.CreateLinearGradientBrush(&props, None, &coll) {
-                dc.FillGeometry(&geo, &gbrush, None);
-            }
+            dc.FillGeometry(&geo, &gbrush, None);
         }
     }
 
-    // Layer C: Front main water wave (crisp rhythm, 1.38x speed, vivid theme gradient)
+    // Layer C: Front main water wave (crisp rhythm, 1.38x speed, full vivid 3-stop theme gradient)
     if let Some(geo) = build_smooth_wave_path(
         factory,
         x0,
@@ -244,29 +318,17 @@ pub unsafe fn draw_flow_progress(
         phase * 1.38 + 3.9,
         true,
     ) {
-        let stops = [
-            D2D1_GRADIENT_STOP {
-                position: 0.0,
-                color: p.accent_mid,
-            },
-            D2D1_GRADIENT_STOP {
-                position: 1.0,
-                color: p.accent_end,
-            },
-        ];
-        if let Ok(coll) = ID2D1RenderTarget::CreateGradientStopCollection(
+        if let Some(gbrush) = make_three_stop_brush(
             dc,
-            &stops,
-            D2D1_GAMMA_2_2,
-            D2D1_EXTEND_MODE_CLAMP,
+            track.left,
+            track.top,
+            grad_end_x,
+            track.bottom,
+            g0,
+            g1,
+            g2,
         ) {
-            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                startPoint: D2D_POINT_2F { x: track.left, y: track.top },
-                endPoint: D2D_POINT_2F { x: fill_rect.right.max(track.left + 1.0), y: track.bottom },
-            };
-            if let Ok(gbrush) = dc.CreateLinearGradientBrush(&props, None, &coll) {
-                dc.FillGeometry(&geo, &gbrush, None);
-            }
+            dc.FillGeometry(&geo, &gbrush, None);
         }
     }
 
@@ -282,7 +344,7 @@ pub unsafe fn draw_flow_progress(
         phase * 1.38 + 3.9,
         false,
     ) {
-        brush.SetColor(&rgba(255, 255, 255, if p.dark { 0.44 } else { 0.58 }));
+        brush.SetColor(&rgba(255, 255, 255, if p.dark { 0.48 } else { 0.62 }));
         dc.DrawGeometry(&crest, brush, 1.05, None);
     }
 
@@ -306,9 +368,22 @@ pub unsafe fn draw_flow_progress(
         dc.PopLayer();
     }
 
-    // 3. Clean hairline outer capsule border
-    brush.SetColor(&p.control_border);
-    dc.DrawRoundedRectangle(&rr, brush, 0.9, None);
+    // 3. Subtle theme-gradient outer capsule border
+    if let Some(border_brush) = make_three_stop_brush(
+        dc,
+        track.left,
+        track.top,
+        track.right,
+        track.bottom,
+        with_alpha(g0, if p.dark { 0.45 } else { 0.38 }),
+        with_alpha(g1, if p.dark { 0.42 } else { 0.36 }),
+        with_alpha(g2, if p.dark { 0.45 } else { 0.38 }),
+    ) {
+        dc.DrawRoundedRectangle(&rr, &border_brush, 0.95, None);
+    } else {
+        brush.SetColor(&p.control_border);
+        dc.DrawRoundedRectangle(&rr, brush, 0.9, None);
+    }
 }
 
 #[cfg(test)]
@@ -325,5 +400,25 @@ mod tests {
         let y_q = eval_water_wave_y(10.0, 0.0, 10.0, 2.5, 40.0, 0.0);
         assert!((y0 - 10.0).abs() < 0.001);
         assert!((y_q - 7.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn derives_distinct_three_stop_gradient_for_all_themes_including_flat_win11_accent() {
+        for pal in [
+            ThemePalette::warm_dark_palette(),
+            ThemePalette::warm_light_palette(),
+            ThemePalette::ocean_dark_palette(),
+            ThemePalette::ocean_light_palette(),
+            ThemePalette::win11_dark_palette(),
+            ThemePalette::win11_light_palette(),
+        ] {
+            let (c0, c1, c2) = theme_wave_gradient(&pal);
+            let span = (c0.r - c2.r).abs() + (c0.g - c2.g).abs() + (c0.b - c2.b).abs();
+            assert!(
+                span > 0.08,
+                "expected visible gradient span across theme stops, got {span:.3}"
+            );
+            assert!(c1.a > 0.9);
+        }
     }
 }
