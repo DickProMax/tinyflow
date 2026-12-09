@@ -151,7 +151,8 @@ fn main() {
     }
 
     if args.iter().any(|a| a == "--settings") {
-        ui::run_settings_window();
+        let auto_start_daemon = !args.iter().any(|a| a == "--from-daemon" || a == "--no-daemon");
+        ui::run_settings_window(auto_start_daemon);
         return;
     }
 
@@ -161,14 +162,17 @@ fn main() {
         return;
     }
 
-    run_daemon();
+    let silent = args.iter().any(|a| a == "--silent" || a == "--background");
+    run_daemon(silent);
 }
 
-/// Spawns `tinyflow.exe --settings` as an isolated short-lived process so closing the
-/// Settings window reclaims 100% of UI memory via OS process exit.
+/// Spawns `tinyflow.exe --settings --from-daemon` as an isolated short-lived UI process so closing
+/// the main window returns TinyFlow silently to the tray and reclaims 100% of UI memory via OS exit.
 fn launch_settings_process() {
     if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe).arg("--settings").spawn();
+        let _ = std::process::Command::new(exe)
+            .args(["--settings", "--from-daemon"])
+            .spawn();
     }
 }
 
@@ -292,11 +296,13 @@ fn run_self_test(video_path: &str) {
     }
 }
 
-fn run_daemon() {
+fn run_daemon(silent: bool) {
     unsafe {
         let mutex = CreateMutexW(None, true, w!("Local\\TinyFlow_Daemon_Mutex_v1"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            let _ = ipc::send_command("OPEN_SETTINGS");
+            if !silent {
+                let _ = ipc::send_command("OPEN_SETTINGS");
+            }
             if let Ok(h) = mutex {
                 let _ = CloseHandle(h);
             }
@@ -407,7 +413,10 @@ fn run_daemon() {
             *cell.borrow_mut() = Some(state);
         });
 
-        if is_first_run {
+        // Unified app UX: interactive launches always open the TinyFlow window right alongside
+        // the wallpaper engine; `--silent` (Windows login autostart) stays quiet in the tray
+        // unless this is a brand-new first run with no wallpaper configured yet.
+        if !silent || is_first_run {
             launch_settings_process();
         }
 

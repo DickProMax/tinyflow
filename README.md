@@ -83,8 +83,8 @@ cargo build --release
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `tinyflow.exe` | 启动后台常驻守护进程（首次无配置自动拉起设置引导，之后静默驻留托盘） |
-| `tinyflow.exe --settings` | 单独呼出 Win11 Mica 可视化设置窗口（关窗即退出，释放 100% UI 内存） |
+| `tinyflow.exe` | 一体化启动 TinyFlow（启动壁纸引擎并打开主界面；若已在运行则直接唤出主界面，关闭窗口后静默驻留托盘并释放 100% UI 内存） |
+| `tinyflow.exe --silent` | 静默启动到系统托盘（开机自启自动使用此参数，不弹窗） |
 | `tinyflow.exe --video "D:\a.mp4"` | 命令行切换壁纸（后台运行中实时热重载） |
 | `tinyflow.exe --optimize "D:\4k.mp4"` | 使用系统原生 Media Foundation 生成无音轨、≤1080p/30fps 省电 H.264 副本 |
 | `tinyflow.exe --install` | 免管理员安装至 `%LOCALAPPDATA%\TinyFlow`，创建开始菜单快捷方式与系统卸载项（可加 `--autostart`） |

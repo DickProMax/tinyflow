@@ -147,15 +147,31 @@ thread_local! {
     static SETTINGS_APP: RefCell<Option<SettingsApp>> = const { RefCell::new(None) };
 }
 
-/// Entry point for the isolated `tinyflow.exe --settings` process.
-/// Closing the window terminates the process so Windows reclaims 100% of UI memory.
-pub fn run_settings_window() {
+/// Entry point for the unified TinyFlow UI window (`--settings`).
+/// Closing the window returns TinyFlow to the system tray and terminates this UI process so
+/// Windows reclaims 100% of Direct2D/Mica UI memory while the wallpaper engine keeps running.
+pub fn run_settings_window(auto_start_daemon: bool) {
     unsafe {
         if let Ok(existing) = FindWindowW(SETTINGS_CLASS, None) {
             if !existing.0.is_null() {
                 let _ = ShowWindow(existing, SW_RESTORE);
                 let _ = SetForegroundWindow(existing);
                 return;
+            }
+        }
+
+        // Ensure the background wallpaper engine is always running as one unified app when the
+        // window is opened directly (without spawning a second UI window).
+        if auto_start_daemon && ipc::query_telemetry().is_none() {
+            if let Ok(exe) = std::env::current_exe() {
+                if std::process::Command::new(exe).arg("--silent").spawn().is_ok() {
+                    for _ in 0..8 {
+                        std::thread::sleep(std::time::Duration::from_millis(60));
+                        if ipc::query_telemetry().is_some() {
+                            break;
+                        }
+                    }
+                }
             }
         }
 
@@ -408,7 +424,7 @@ impl SettingsApp {
         let Ok(exe) = std::env::current_exe() else {
             return false;
         };
-        if std::process::Command::new(exe).spawn().is_err() {
+        if std::process::Command::new(exe).arg("--silent").spawn().is_err() {
             return false;
         }
         for _ in 0..8 {

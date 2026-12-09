@@ -555,7 +555,7 @@ pub fn set_autostart_enabled(enable: bool) -> bool {
         }
         let ok = if enable {
             if let Ok(exe) = std::env::current_exe() {
-                let cmd = format!("\"{}\"", exe.display());
+                let cmd = format!("\"{}\" --silent", exe.display());
                 let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
                 let bytes =
                     std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);

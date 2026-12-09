@@ -125,7 +125,7 @@ pub fn install_self(enable_autostart: bool, relaunch_daemon: bool) -> Result<Pat
     }
 
     if relaunch_daemon {
-        let _ = Command::new(&target).spawn();
+        let _ = Command::new(&target).arg("--silent").spawn();
     }
 
     Ok(target)
@@ -223,6 +223,8 @@ fn create_start_menu_shortcuts(exe_path: &Path) -> Result<(), String> {
         return Ok(());
     };
     fs::create_dir_all(&sm_dir).map_err(|e| format!("无法创建开始菜单目录: {e}"))?;
+    // Remove legacy split "TinyFlow 设置.lnk" so Start Menu has one unified TinyFlow app.
+    let _ = fs::remove_file(sm_dir.join("TinyFlow 设置.lnk"));
 
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -232,15 +234,8 @@ fn create_start_menu_shortcuts(exe_path: &Path) -> Result<(), String> {
             "",
             "TinyFlow 极致省电动态壁纸",
         );
-        let r2 = write_shortcut(
-            &sm_dir.join("TinyFlow 设置.lnk"),
-            exe_path,
-            "--settings",
-            "打开 TinyFlow 可视化设置",
-        );
         CoUninitialize();
         r1?;
-        r2?;
     }
     Ok(())
 }
@@ -351,7 +346,7 @@ fn set_autostart_to_path(exe_path: &Path) {
         )
         .is_ok()
         {
-            let cmd = format!("\"{}\"", exe_path.display());
+            let cmd = format!("\"{}\" --silent", exe_path.display());
             set_reg_sz(hkey, w!("TinyFlow"), &cmd);
             let _ = RegCloseKey(hkey);
         }
