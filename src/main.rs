@@ -341,9 +341,11 @@ fn run_daemon(silent: bool) {
             return;
         }
 
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
         if MFStartup(MF_VERSION, MFSTARTUP_LITE).is_err() {
-            CoUninitialize();
+            if com_ok {
+                CoUninitialize();
+            }
             return;
         }
 
@@ -368,7 +370,9 @@ fn run_daemon(silent: bool) {
 
         let Ok(gpu) = GpuContext::new(config.prefer_igpu) else {
             let _ = MFShutdown();
-            CoUninitialize();
+            if com_ok {
+                CoUninitialize();
+            }
             return;
         };
         let gpu = Arc::new(gpu);
@@ -398,7 +402,9 @@ fn run_daemon(silent: bool) {
             None,
         ) else {
             let _ = MFShutdown();
-            CoUninitialize();
+            if com_ok {
+                CoUninitialize();
+            }
             return;
         };
 
@@ -491,7 +497,9 @@ fn run_daemon(silent: bool) {
         });
 
         let _ = MFShutdown();
-        CoUninitialize();
+        if com_ok {
+            CoUninitialize();
+        }
         if let Ok(h) = mutex {
             let _ = CloseHandle(h);
         }

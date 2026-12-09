@@ -41,9 +41,7 @@ impl ThumbnailLoader {
         thread::Builder::new()
             .name("tinyflow-thumbs".to_string())
             .spawn(move || {
-                unsafe {
-                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-                }
+                let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
                 while let Ok(path) = req_rx.recv() {
                     if let Some((w, h, bgra)) = extract_shell_thumbnail(&path, 320, 180) {
                         let _ = res_tx.send(ThumbnailImage {
@@ -64,8 +62,10 @@ impl ThumbnailLoader {
                         }
                     }
                 }
-                unsafe {
-                    CoUninitialize();
+                if com_ok {
+                    unsafe {
+                        CoUninitialize();
+                    }
                 }
             })
             .ok();

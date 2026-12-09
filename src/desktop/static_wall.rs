@@ -39,7 +39,7 @@ pub struct StaticSyncTarget {
 /// cleanly restore it if the user disables static sync or uninstalls the app.
 pub fn capture_original_wallpaper() -> Option<(String, i32)> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
         let result = (|| {
             let dw: IDesktopWallpaper =
                 CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL).ok()?;
@@ -52,7 +52,9 @@ pub fn capture_original_wallpaper() -> Option<(String, i32)> {
                 Some((path, pos))
             }
         })();
-        CoUninitialize();
+        if com_ok {
+            CoUninitialize();
+        }
         result
     }
 }
@@ -82,7 +84,7 @@ pub fn restore_original_wallpaper_blocking(original_path: &str, original_pos: i3
         return;
     }
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
         let h_path = HSTRING::from(original_path);
         let applied = if let Ok(dw) =
             CoCreateInstance::<_, IDesktopWallpaper>(&DesktopWallpaper, None, CLSCTX_ALL)
@@ -107,7 +109,9 @@ pub fn restore_original_wallpaper_blocking(original_path: &str, original_pos: i3
                 SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
             );
         }
-        CoUninitialize();
+        if com_ok {
+            CoUninitialize();
+        }
     }
 }
 
@@ -147,7 +151,7 @@ fn sync_first_frames_blocking(
     multi_mode: MultiMonitorMode,
 ) -> Result<(), String> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
         let mf_ok = MFStartup(MF_VERSION, MFSTARTUP_LITE).is_ok();
         let res = if mf_ok {
             let r = extract_and_apply_all(targets, scale_mode, multi_mode);
@@ -156,7 +160,9 @@ fn sync_first_frames_blocking(
         } else {
             Err("MFStartup failed".to_string())
         };
-        CoUninitialize();
+        if com_ok {
+            CoUninitialize();
+        }
         crate::player::trim_working_set();
         res
     }

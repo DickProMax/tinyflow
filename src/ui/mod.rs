@@ -66,6 +66,7 @@ const TIMER_TELEMETRY_POLL: usize = 101;
 const TIMER_WAVE_ANIM: usize = 102;
 const WM_OPTIMIZE_DONE: u32 = WM_APP + 41;
 const WM_TELEMETRY_READY: u32 = WM_APP + 43;
+const WM_INSTALL_DONE: u32 = WM_APP + 44;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const DEFAULT_W_DIP: i32 = 620;
 const DEFAULT_H_DIP: i32 = 512;
@@ -191,6 +192,8 @@ struct SettingsApp {
     wave_phase: f32,
     telemetry_rx: Option<Receiver<Option<DaemonTelemetry>>>,
     telemetry_in_flight: bool,
+    installing: bool,
+    install_rx: Option<Receiver<Result<PathBuf, String>>>,
     oversize_prompt: Option<OversizePrompt>,
     copy_meta: HashMap<String, String>,
     missing_paths: HashSet<String>,
@@ -235,22 +238,7 @@ pub fn run_settings_window(auto_start_daemon: bool) {
             }
         }
 
-        // Ensure the background wallpaper engine is always running as one unified app when the
-        // window is opened directly (without spawning a second UI window).
-        if auto_start_daemon && ipc::query_telemetry().is_none() {
-            if let Ok(exe) = std::env::current_exe() {
-                if std::process::Command::new(exe).arg("--silent").spawn().is_ok() {
-                    for _ in 0..8 {
-                        std::thread::sleep(std::time::Duration::from_millis(60));
-                        if ipc::query_telemetry().is_some() {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -277,7 +265,9 @@ pub fn run_settings_window(auto_start_daemon: bool) {
             hinst,
             None,
         ) else {
-            CoUninitialize();
+            if com_ok {
+                CoUninitialize();
+            }
             return;
         };
 
@@ -339,7 +329,9 @@ pub fn run_settings_window(auto_start_daemon: bool) {
                 let _ = DestroyIcon(ic);
             }
             let _ = DestroyWindow(hwnd);
-            CoUninitialize();
+            if com_ok {
+                CoUninitialize();
+            }
             return;
         };
 
@@ -356,8 +348,8 @@ pub fn run_settings_window(auto_start_daemon: bool) {
                 missing_paths.insert(path.clone());
             }
         }
-        let running_apps = enumerate_running_window_apps();
-        let telemetry = ipc::query_telemetry();
+        let running_apps = Vec::new();
+        let telemetry = None;
         let install_status = detect_install_status();
 
         let mut app = SettingsApp {
@@ -387,6 +379,8 @@ pub fn run_settings_window(auto_start_daemon: bool) {
             wave_phase: 0.0,
             telemetry_rx: None,
             telemetry_in_flight: false,
+            installing: false,
+            install_rx: None,
             oversize_prompt: None,
             copy_meta: HashMap::new(),
             missing_paths,
@@ -402,6 +396,12 @@ pub fn run_settings_window(auto_start_daemon: bool) {
             scrollbar_hovered: false,
         };
         app.render();
+        // Non-blocking startup sync: show window instantly and ensure daemon/telemetry asynchronously.
+        if auto_start_daemon {
+            app.send_ipc_async_and_refresh("STATUS", true);
+        } else {
+            app.request_async_telemetry();
+        }
 
         SETTINGS_APP.with(|cell| {
             *cell.borrow_mut() = Some(app);
@@ -428,7 +428,9 @@ pub fn run_settings_window(auto_start_daemon: bool) {
                 }
             }
         });
-        CoUninitialize();
+        if com_ok {
+            CoUninitialize();
+        }
     }
 }
 
@@ -585,6 +587,28 @@ impl SettingsApp {
                 self.telemetry = fresh;
                 self.request_repaint();
             }
+        }
+    }
+
+    fn handle_install_done(&mut self) {
+        self.installing = false;
+        let Some(rx) = self.install_rx.take() else {
+            return;
+        };
+        if let Ok(result) = rx.try_recv() {
+            match result {
+                Ok(_) => {
+                    self.install_status = detect_install_status();
+                    self.config.dismiss_install_banner = true;
+                    let _ = self.config.save();
+                    self.toast = Some(tr(self.lang).toast_installed.to_string());
+                    self.request_async_telemetry();
+                }
+                Err(e) => {
+                    self.toast = Some(e);
+                }
+            }
+            self.request_repaint();
         }
     }
 
@@ -1331,20 +1355,27 @@ impl SettingsApp {
                 self.request_repaint();
             }
             Action::InstallToMachine => {
-                let relaunch = self.telemetry.is_some();
-                match install_self(self.config.autostart, relaunch) {
-                    Ok(_) => {
-                        self.install_status = detect_install_status();
-                        self.config.dismiss_install_banner = true;
-                        let _ = self.config.save();
-                        self.telemetry = ipc::query_telemetry();
-                        self.toast = Some(s.toast_installed.to_string());
-                    }
-                    Err(e) => {
-                        self.toast = Some(e);
-                    }
+                if !self.installing {
+                    self.installing = true;
+                    let autostart = self.config.autostart;
+                    let relaunch = self.telemetry.is_some();
+                    let (tx, rx) = mpsc::channel();
+                    self.install_rx = Some(rx);
+                    let hwnd_raw = self.hwnd.0 as isize;
+                    std::thread::spawn(move || {
+                        let res = install_self(autostart, relaunch);
+                        let _ = tx.send(res);
+                        unsafe {
+                            let _ = PostMessageW(
+                                HWND(hwnd_raw as *mut _),
+                                WM_INSTALL_DONE,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    });
+                    self.request_repaint();
                 }
-                self.request_repaint();
             }
             Action::DismissInstallBanner => {
                 self.config.dismiss_install_banner = true;
@@ -3086,9 +3117,10 @@ impl SettingsApp {
             s.sub_battery,
             &[
                 (s.opt_bat_pause, BatteryPolicy::Pause),
-                ("20 fps", BatteryPolicy::Fps20),
-                ("24 fps", BatteryPolicy::Fps24),
-                (s.opt_bat_keep, BatteryPolicy::Normal),
+                ("24", BatteryPolicy::Fps24),
+                (s.opt_fps_rec, BatteryPolicy::Fps30),
+                ("60", BatteryPolicy::Fps60),
+                (s.opt_fps_native, BatteryPolicy::Native),
             ],
             self.config.battery_policy,
             Action::SetBatteryPolicy,
@@ -4673,6 +4705,10 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             WM_TELEMETRY_READY => {
                 app.handle_telemetry_ready();
+                true
+            }
+            WM_INSTALL_DONE => {
+                app.handle_install_done();
                 true
             }
             WM_TIMER => {

@@ -152,27 +152,14 @@ pub fn evaluate_eco_state(
         return (PlaybackState::Paused, 0);
     }
 
-    // Desktop is visible: check battery throttle.
+    // Desktop is visible: apply explicit battery FPS policy (same choices as AC: 24/30/60/Native).
     if power.on_battery {
         match config.battery_policy {
             BatteryPolicy::Pause => return (PlaybackState::Hibernated, 0),
-            BatteryPolicy::Fps20 => {
-                let cap = if config.fps_cap > 0 {
-                    config.fps_cap.min(20)
-                } else {
-                    20
-                };
-                return (PlaybackState::EcoThrottled, cap);
-            }
-            BatteryPolicy::Fps24 => {
-                let cap = if config.fps_cap > 0 {
-                    config.fps_cap.min(24)
-                } else {
-                    24
-                };
-                return (PlaybackState::EcoThrottled, cap);
-            }
-            BatteryPolicy::Normal => {}
+            BatteryPolicy::Fps24 => return (PlaybackState::EcoThrottled, 24),
+            BatteryPolicy::Fps30 => return (PlaybackState::EcoThrottled, 30),
+            BatteryPolicy::Fps60 => return (PlaybackState::EcoThrottled, 60),
+            BatteryPolicy::Native => return (PlaybackState::Active, 0),
         }
     }
 
@@ -254,24 +241,41 @@ mod tests {
     #[test]
     fn battery_throttles_fps() {
         let mut cfg = AppConfig::default();
-        cfg.fps_cap = 30;
-        cfg.battery_policy = BatteryPolicy::Fps20;
-        let (st, fps) = evaluate_eco_state(
-            &cfg,
-            true,
-            PowerSessionState {
-                on_battery: true,
-                ..Default::default()
-            },
-            OcclusionResult {
-                occluded: false,
-                any_fullscreen: false,
-                force_hibernate: false,
-            },
-            None,
-            Instant::now(),
+        assert_eq!(cfg.battery_policy, BatteryPolicy::Fps30);
+        let on_bat = PowerSessionState {
+            on_battery: true,
+            ..Default::default()
+        };
+        let visible = OcclusionResult {
+            occluded: false,
+            any_fullscreen: false,
+            force_hibernate: false,
+        };
+        let now = Instant::now();
+
+        assert_eq!(
+            evaluate_eco_state(&cfg, true, on_bat, visible, None, now),
+            (PlaybackState::EcoThrottled, 30)
         );
-        assert_eq!(st, PlaybackState::EcoThrottled);
-        assert_eq!(fps, 20);
+        cfg.battery_policy = BatteryPolicy::Fps24;
+        assert_eq!(
+            evaluate_eco_state(&cfg, true, on_bat, visible, None, now),
+            (PlaybackState::EcoThrottled, 24)
+        );
+        cfg.battery_policy = BatteryPolicy::Fps60;
+        assert_eq!(
+            evaluate_eco_state(&cfg, true, on_bat, visible, None, now),
+            (PlaybackState::EcoThrottled, 60)
+        );
+        cfg.battery_policy = BatteryPolicy::Native;
+        assert_eq!(
+            evaluate_eco_state(&cfg, true, on_bat, visible, None, now),
+            (PlaybackState::Active, 0)
+        );
+        cfg.battery_policy = BatteryPolicy::Pause;
+        assert_eq!(
+            evaluate_eco_state(&cfg, true, on_bat, visible, None, now),
+            (PlaybackState::Hibernated, 0)
+        );
     }
 }

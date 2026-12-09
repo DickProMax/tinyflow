@@ -195,9 +195,7 @@ impl MonitorPlayer {
         let handle = thread::Builder::new()
             .name("tinyflow-player".to_string())
             .spawn(move || {
-                unsafe {
-                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                }
+                let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
                 run_worker_loop(
                     gpu,
                     HWND(hwnd_raw as *mut _),
@@ -209,8 +207,10 @@ impl MonitorPlayer {
                     pacer_clone,
                     tele_clone,
                 );
-                unsafe {
-                    CoUninitialize();
+                if com_ok {
+                    unsafe {
+                        CoUninitialize();
+                    }
                 }
             })
             .ok();

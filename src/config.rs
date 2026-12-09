@@ -87,27 +87,30 @@ impl OcclusionMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BatteryPolicy {
     Pause,
-    Fps20,
     Fps24,
-    Normal,
+    Fps30,
+    Fps60,
+    Native,
 }
 
 impl BatteryPolicy {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Pause => "pause",
-            Self::Fps20 => "fps20",
             Self::Fps24 => "fps24",
-            Self::Normal => "normal",
+            Self::Fps30 => "fps30",
+            Self::Fps60 => "fps60",
+            Self::Native => "native",
         }
     }
 
     pub fn from_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "pause" => Self::Pause,
-            "fps24" => Self::Fps24,
-            "normal" => Self::Normal,
-            _ => Self::Fps20,
+            "fps24" | "24" => Self::Fps24,
+            "fps60" | "60" => Self::Fps60,
+            "native" | "normal" | "0" => Self::Native,
+            _ => Self::Fps30,
         }
     }
 }
@@ -305,7 +308,7 @@ impl Default for AppConfig {
             speed_percent: 100,
             dim_percent: 0,
             import_resolution: ImportResolution::P1440,
-            battery_policy: BatteryPolicy::Fps20,
+            battery_policy: BatteryPolicy::Fps30,
             occlusion_mode: OcclusionMode::SmartPerMonitor,
             hibernate_delay_secs: 15,
             hibernate_on_fullscreen: true,
