@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 
-use windows::core::{w, PCWSTR};
+use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Gdi::{
@@ -28,15 +28,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, FindWindowW,
-    GetClientRect, GetMessageW, IsIconic, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowPos, ShowWindow, TranslateMessage, HICON, HTCLIENT, ICON_BIG, ICON_SMALL, IDC_ARROW,
-    IDC_HAND, MINMAXINFO, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, WA_INACTIVE,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
+    DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW,
+    IsIconic, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos,
+    ShowWindow, TrackPopupMenu, TranslateMessage, HICON, HTCLIENT, ICON_BIG, ICON_SMALL,
+    IDC_ARROW, IDC_HAND, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, SWP_NOACTIVATE, SWP_NOZORDER,
+    SW_RESTORE, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WA_INACTIVE,
     WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
     WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE,
-    WM_TIMER, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON,
+    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_EX_NOREDIRECTIONBITMAP,
+    WS_OVERLAPPEDWINDOW,
 };
 
 use crate::config::{
@@ -207,6 +210,7 @@ enum DeferredUiTask {
     PickVideo { hwnd: HWND, lang: Lang },
     PickBlacklistExe { hwnd: HWND, lang: Lang },
     PickWhitelistExe { hwnd: HWND, lang: Lang },
+    ShowCardContextMenu { hwnd: HWND, path: String, lang: Lang },
     Uninstall { hwnd: HWND },
 }
 
@@ -576,9 +580,14 @@ impl SettingsApp {
         let in_group_edit = self.editing_group && !self.config.active_group.is_empty();
         if !ready_mp4s.is_empty() {
             // Only prompt to create a compressed copy when the loaded MP4 is oversized enough to
-            // risk high GPU/RAM usage and compressing at the current preset gives a real benefit.
+            // risk high GPU/RAM usage and compressing at the target cap (default 2K) gives a real benefit.
+            let check_preset = if self.config.import_resolution == ImportResolution::Original {
+                ImportResolution::P1440
+            } else {
+                self.config.import_resolution
+            };
             let prompt_candidate = ready_mp4s.iter().find_map(|p| {
-                crate::player::transcode::inspect_mp4_oversize(p, self.config.import_resolution)
+                crate::player::transcode::inspect_mp4_oversize(p, check_preset)
                     .map(|info| OversizePrompt {
                         path: p.clone(),
                         info,
@@ -595,10 +604,12 @@ impl SettingsApp {
         }
 
         if !to_convert.is_empty() {
+            // Any imported non-MP4 format always converts at Original resolution by default
+            // (and does NOT count as a compressed copy).
             let apply_first = ready_mp4s.is_empty() && !in_group_edit;
             self.start_mp4_convert_batch(
                 to_convert,
-                self.config.import_resolution,
+                ImportResolution::Original,
                 apply_first,
                 true,
             );
@@ -621,9 +632,10 @@ impl SettingsApp {
             self.request_repaint();
             return;
         }
-        // Keep the live playback engine strictly MP4-focused: convert any legacy non-MP4 entry first.
+        // Keep the live playback engine strictly MP4-focused: convert any legacy non-MP4 entry
+        // at Original resolution first.
         if !is_mp4_file(Path::new(&path)) {
-            self.start_mp4_convert_batch(vec![path], self.config.import_resolution, true, true);
+            self.start_mp4_convert_batch(vec![path], ImportResolution::Original, true, true);
             return;
         }
         if self
@@ -665,7 +677,12 @@ impl SettingsApp {
             return;
         }
         self.oversize_prompt = None;
-        self.start_mp4_convert_batch(vec![path], self.config.import_resolution, true, false);
+        let target = if self.config.import_resolution == ImportResolution::Original {
+            ImportResolution::P1440
+        } else {
+            self.config.import_resolution
+        };
+        self.start_mp4_convert_batch(vec![path], target, true, false);
     }
 
     fn start_mp4_convert_batch(
@@ -764,18 +781,35 @@ impl SettingsApp {
                 }
             }
             if let Some(first) = first_out {
-                self.oversize_prompt = None;
                 let s = tr(self.lang);
                 let ok_msg = if job.was_import {
                     s.toast_converted_ok
                 } else {
                     s.toast_optimized_ok
                 };
+                // If an imported non-MP4 was just converted at Original resolution and is oversized
+                // (e.g., 4K > 2K or >= 120 MB), gently prompt whether to also create a 2K copy.
+                let prompt_after = if job.was_import {
+                    let cap_preset = if self.config.import_resolution == ImportResolution::Original {
+                        ImportResolution::P1440
+                    } else {
+                        self.config.import_resolution
+                    };
+                    crate::player::transcode::inspect_mp4_oversize(&first, cap_preset)
+                        .map(|info| OversizePrompt {
+                            path: first.clone(),
+                            info,
+                        })
+                } else {
+                    None
+                };
                 if job.apply_first {
                     self.apply_video_to_target(first);
+                    self.oversize_prompt = prompt_after;
                     self.toast = Some(ok_msg.to_string());
                     self.request_repaint();
                 } else {
+                    self.oversize_prompt = prompt_after;
                     self.save_and_reload(ok_msg);
                 }
             } else if let Some(err) = job.errors.into_iter().next() {
@@ -1859,10 +1893,14 @@ impl SettingsApp {
                 ("720p", ImportResolution::P720),
                 ("1080p", ImportResolution::P1080),
                 ("2K", ImportResolution::P1440),
-                (s.opt_res_orig, ImportResolution::Original),
             ];
+            let effective_res = if self.config.import_resolution == ImportResolution::Original {
+                ImportResolution::P1440
+            } else {
+                self.config.import_resolution
+            };
             let compress_w = 78.0;
-            let pill_w = 42.0;
+            let pill_w = 44.0;
             let pill_gap = 3.0;
             let pills_total = pill_w * res_opts.len() as f32 + pill_gap * (res_opts.len() - 1) as f32;
             let compress_l = x + w - 8.0 - compress_w;
@@ -1891,7 +1929,7 @@ impl SettingsApp {
             let mut px = pills_l;
             for (rlbl, rval) in &res_opts {
                 let rrc = rect(px, y + 6.0, px + pill_w, y + 28.0);
-                let active = self.config.import_resolution == *rval;
+                let active = effective_res == *rval;
                 let hov = pt_in_rect(self.mouse_x, self.mouse_y, rrc);
                 if active {
                     self.renderer.fill_round_rect_gradient(
@@ -4040,11 +4078,110 @@ unsafe fn run_deferred_ui_task(task: DeferredUiTask) {
                 });
             }
         }
+        DeferredUiTask::ShowCardContextMenu { hwnd, path, lang } => {
+            show_card_context_menu(hwnd, path, lang);
+        }
         DeferredUiTask::Uninstall { hwnd } => {
             let _ = uninstall_self_with_owner(false, true, Some(hwnd));
             PostQuitMessage(0);
         }
     }
+}
+
+fn show_card_context_menu(hwnd: HWND, path: String, lang: Lang) {
+    const CMD_COMPRESS_2K: usize = 3001;
+    const CMD_COMPRESS_1080: usize = 3002;
+    const CMD_COMPRESS_720: usize = 3003;
+    const CMD_APPLY_WALL: usize = 3010;
+    const CMD_REVEAL_FILE: usize = 3011;
+    const CMD_REMOVE_WALL: usize = 3012;
+
+    let s = tr(lang);
+    let is_copy = crate::player::transcode::is_compressed_copy_path(Path::new(&path));
+    let lower_presets = if !is_copy {
+        let (w, h) = crate::player::transcode::probe_video_dimensions(&path).unwrap_or((0, 0));
+        crate::player::transcode::lower_compression_presets(w, h)
+    } else {
+        Vec::new()
+    };
+
+    let chosen = unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+        if !lower_presets.is_empty() {
+            for preset in &lower_presets {
+                let (id, label) = match preset {
+                    ImportResolution::P1440 => (CMD_COMPRESS_2K, s.ctx_compress_2k),
+                    ImportResolution::P1080 => (CMD_COMPRESS_1080, s.ctx_compress_1080),
+                    ImportResolution::P720 => (CMD_COMPRESS_720, s.ctx_compress_720),
+                    ImportResolution::Original => continue,
+                };
+                let _ = AppendMenuW(menu, MF_STRING, id, &HSTRING::from(label));
+            }
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
+        let _ = AppendMenuW(menu, MF_STRING, CMD_APPLY_WALL, &HSTRING::from(s.ctx_apply_wall));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_REVEAL_FILE, &HSTRING::from(s.ctx_reveal_file));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, CMD_REMOVE_WALL, &HSTRING::from(s.ctx_remove_wall));
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            None,
+        );
+        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        cmd.0 as usize
+    };
+
+    if chosen == 0 {
+        return;
+    }
+    if chosen == CMD_REVEAL_FILE {
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(format!("/select,{}", path))
+            .spawn();
+        return;
+    }
+
+    SETTINGS_APP.with(|cell| {
+        if let Ok(mut borrow) = cell.try_borrow_mut() {
+            if let Some(app) = borrow.as_mut() {
+                match chosen {
+                    CMD_COMPRESS_2K => {
+                        app.start_mp4_convert_batch(vec![path], ImportResolution::P1440, true, false);
+                    }
+                    CMD_COMPRESS_1080 => {
+                        app.start_mp4_convert_batch(vec![path], ImportResolution::P1080, true, false);
+                    }
+                    CMD_COMPRESS_720 => {
+                        app.start_mp4_convert_batch(vec![path], ImportResolution::P720, true, false);
+                    }
+                    CMD_APPLY_WALL => app.apply_video_to_target(path),
+                    CMD_REMOVE_WALL => {
+                        app.config.remove_from_library(&path);
+                        app.copy_meta.remove(&path.to_ascii_lowercase());
+                        app.missing_paths.retain(|m| !m.eq_ignore_ascii_case(&path));
+                        app.renderer
+                            .prune_thumbnails(&app.config.library, BRAND_ICON_KEY);
+                        app.thumbs.prune(&app.config.library);
+                        let msg = tr(app.lang).toast_saved;
+                        app.save_and_reload(msg);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
 }
 
 unsafe extern "system" fn settings_wnd_proc(
@@ -4308,6 +4445,37 @@ unsafe extern "system" fn settings_wnd_proc(
                     app.dragging_scrollbar = false;
                     let _ = ReleaseCapture();
                     app.request_repaint();
+                }
+                true
+            }
+            WM_RBUTTONUP => {
+                let px = (lparam.0 & 0xFFFF) as i16 as f32;
+                let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                let scale = 96.0 / app.renderer.dpi;
+                app.mouse_x = px * scale;
+                app.mouse_y = py * scale;
+                if app.tab == Tab::Wallpapers {
+                    let card_path = app.hits.iter().rev().find_map(|h| {
+                        if !pt_in_rect(app.mouse_x, app.mouse_y, h.rect) {
+                            return None;
+                        }
+                        match &h.action {
+                            Action::ApplyVideo(p) | Action::ToggleVideoInActiveGroup(p) => {
+                                Some(p.clone())
+                            }
+                            _ => None,
+                        }
+                    });
+                    if let Some(path) = card_path {
+                        if !app.missing_paths.contains(&path) {
+                            app.active_info = None;
+                            deferred_task = Some(DeferredUiTask::ShowCardContextMenu {
+                                hwnd,
+                                path,
+                                lang: app.lang,
+                            });
+                        }
+                    }
                 }
                 true
             }

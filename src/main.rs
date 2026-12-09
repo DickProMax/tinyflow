@@ -1263,14 +1263,12 @@ fn run_deferred_daemon_task(task: DeferredDaemonTask) {
 
             if let Some(path) = pick_video_file(hwnd, lang) {
                 if crate::player::transcode::needs_mp4_conversion(&path) {
-                    let preset = DAEMON.with(|cell| {
-                        cell.try_borrow()
-                            .ok()
-                            .and_then(|b| b.as_ref().map(|s| s.config.import_resolution))
-                            .unwrap_or_default()
-                    });
+                    // Always convert imported non-MP4 resources at Original resolution by default.
                     std::thread::spawn(move || {
-                        if let Ok(out) = crate::player::transcode::transcode_to_mp4(&path, preset) {
+                        if let Ok(out) = crate::player::transcode::transcode_to_mp4(
+                            &path,
+                            config::ImportResolution::Original,
+                        ) {
                             let out_str = out.to_string_lossy().to_string();
                             let mut cfg = AppConfig::load();
                             cfg.video_path = out_str.clone();

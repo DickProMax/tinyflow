@@ -609,7 +609,10 @@ unsafe fn build_gpu_dxgi_nv12_sample(
 
 /// Computes the output `.mp4` path right alongside the original source file,
 /// falling back to `%LOCALAPPDATA%\TinyFlow\optimized\` only if the source has no parent folder.
-/// Never overwrites the source file itself.
+/// - `ImportResolution::Original` on a non-`.mp4` source produces `<stem>.mp4` (converted original,
+///   not a compressed copy).
+/// - Lower-resolution compression presets produce `<stem>_2k.mp4` / `_1080p.mp4` / `_720p.mp4`.
+/// - Never overwrites the source file itself.
 pub fn compute_output_path(in_p: &Path, preset: ImportResolution) -> PathBuf {
     let out_dir = in_p
         .parent()
@@ -621,7 +624,13 @@ pub fn compute_output_path(in_p: &Path, preset: ImportResolution) -> PathBuf {
         .and_then(|s| s.to_str())
         .unwrap_or("wallpaper");
     let base_stem = strip_resolution_suffix(raw_stem);
-    let candidate = out_dir.join(format!("{}_{}.mp4", base_stem, preset.file_tag()));
+
+    let candidate = if preset == ImportResolution::Original && !is_mp4_file(in_p) {
+        out_dir.join(format!("{}.mp4", raw_stem))
+    } else {
+        out_dir.join(format!("{}_{}.mp4", base_stem, preset.file_tag()))
+    };
+
     if candidate
         .to_string_lossy()
         .eq_ignore_ascii_case(&in_p.to_string_lossy())
@@ -807,21 +816,51 @@ pub fn strip_resolution_suffix(stem: &str) -> &str {
     stem
 }
 
-/// Returns `true` if `path` is a TinyFlow-generated compressed/converted MP4 copy
-/// (either saved inside `TinyFlow\optimized\` or carrying a TinyFlow conversion suffix
-/// `_720p` / `_1080p` / `_2k` / `_orig` / `_eco` / `_copy`).
+/// Returns `true` if `path` is a downscaled/compressed MP4 copy (`_720p`, `_1080p`, `_2k`, `_eco`, `_copy`).
+/// Original-resolution converted MP4s (`<name>.mp4` or `<name>_orig.mp4`) are NOT counted as copies.
 pub fn is_compressed_copy_path(path: &Path) -> bool {
-    let lower_full = path.to_string_lossy().to_ascii_lowercase();
-    if lower_full.contains(r"\tinyflow\optimized\") {
-        return true;
-    }
     let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
         return false;
     };
     let lower = stem.to_ascii_lowercase();
-    ["_720p", "_1080p", "_2k", "_orig", "_eco", "_copy"]
+    if lower.ends_with("_orig") {
+        return false;
+    }
+    if ["_720p", "_1080p", "_2k", "_eco", "_copy"]
         .iter()
         .any(|suf| lower.ends_with(suf) && lower.len() > suf.len())
+    {
+        return true;
+    }
+    let lower_full = path.to_string_lossy().to_ascii_lowercase();
+    lower_full.contains(r"\tinyflow\optimized\")
+}
+
+/// Returns strictly lower compression presets available for a video of native dimensions `(w, h)`.
+/// When dimensions are unknown (`0, 0`), returns all 3 standard presets (`2K`, `1080p`, `720p`).
+pub fn lower_compression_presets(w: u32, h: u32) -> Vec<ImportResolution> {
+    if w < 2 || h < 2 {
+        return vec![
+            ImportResolution::P1440,
+            ImportResolution::P1080,
+            ImportResolution::P720,
+        ];
+    }
+    let long = w.max(h);
+    let short = w.min(h);
+    let mut out = Vec::new();
+    for preset in [
+        ImportResolution::P1440,
+        ImportResolution::P1080,
+        ImportResolution::P720,
+    ] {
+        if let Some((cap_long, cap_short)) = preset.caps() {
+            if long > cap_long || short > cap_short {
+                out.push(preset);
+            }
+        }
+    }
+    out
 }
 
 /// Formats compressed copy resolution & file size cleanly for the hover detail tag.
@@ -952,8 +991,14 @@ mod tests {
 
     #[test]
     fn saves_converted_and_compressed_copies_next_to_source_without_overwriting_original() {
+        // Non-MP4 imported at Original resolution produces clean `<name>.mp4` next to source
         assert_eq!(
-            compute_output_path(Path::new(r"D:\app\scene.mov"), ImportResolution::P1440),
+            compute_output_path(Path::new(r"D:\app\scene.mov"), ImportResolution::Original),
+            PathBuf::from(r"D:\app\scene.mp4")
+        );
+        // Lower-resolution compression copies carry their resolution suffix next to source
+        assert_eq!(
+            compute_output_path(Path::new(r"D:\app\scene.mp4"), ImportResolution::P1440),
             PathBuf::from(r"D:\app\scene_2k.mp4")
         );
         assert_eq!(
@@ -982,15 +1027,35 @@ mod tests {
 
     #[test]
     fn detects_compressed_copy_paths_and_formats_hover_meta() {
+        // Lower-res copies ARE copies
         assert!(is_compressed_copy_path(Path::new(r"D:\app\scene_2k.mp4")));
         assert!(is_compressed_copy_path(Path::new(r"D:\app\scene_1080p.mp4")));
         assert!(is_compressed_copy_path(Path::new(r"D:\app\scene_720p.mp4")));
-        assert!(is_compressed_copy_path(Path::new(r"D:\app\scene_orig.mp4")));
         assert!(is_compressed_copy_path(Path::new(r"D:\app\scene_2k_copy.mp4")));
         assert!(is_compressed_copy_path(Path::new(
             r"C:\Users\1\AppData\Local\TinyFlow\optimized\foo_eco.mp4"
         )));
+        // Original-resolution MP4s (including converted `_orig.mp4` and `<name>.mp4`) are NOT copies
+        assert!(!is_compressed_copy_path(Path::new(r"D:\app\scene_orig.mp4")));
+        assert!(!is_compressed_copy_path(Path::new(
+            r"C:\Users\1\AppData\Local\TinyFlow\optimized\scene_orig.mp4"
+        )));
         assert!(!is_compressed_copy_path(Path::new(r"D:\app\original_wallpaper.mp4")));
+
+        // Strictly lower compression options
+        assert_eq!(
+            lower_compression_presets(3840, 2160),
+            vec![ImportResolution::P1440, ImportResolution::P1080, ImportResolution::P720]
+        );
+        assert_eq!(
+            lower_compression_presets(2560, 1440),
+            vec![ImportResolution::P1080, ImportResolution::P720]
+        );
+        assert_eq!(
+            lower_compression_presets(1920, 1080),
+            vec![ImportResolution::P720]
+        );
+        assert!(lower_compression_presets(1280, 720).is_empty());
 
         assert_eq!(
             format_copy_meta(2560, 1086, 9_221_186),
