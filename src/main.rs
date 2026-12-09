@@ -170,7 +170,7 @@ fn main() {
 
     if let Some(pos) = args.iter().position(|a| a == "--optimize") {
         if let Some(path) = args.get(pos + 1) {
-            match player::transcode::optimize_video_for_eco(path) {
+            match player::probe::optimize_or_convert_video(path) {
                 Ok(out) => println!("OPTIMIZED: {}", out.display()),
                 Err(e) => eprintln!("OPTIMIZE_ERR: {e}"),
             }
@@ -296,7 +296,9 @@ fn run_self_test(video_path: &str) {
                                     } else {
                                         sw_frames += 1;
                                     }
-                                    let _ = pres.present(&gpu, &frame);
+                                    if let Err(e) = pres.present(&gpu, &frame) {
+                                        eprintln!("Present error  : {e}");
+                                    }
                                 }
                             }
                             println!("Decoded frames : hw={hw_frames}, sw={sw_frames}");

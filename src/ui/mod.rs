@@ -545,7 +545,55 @@ impl SettingsApp {
             self.request_repaint();
             return;
         }
-        self.missing_paths.remove(&path);
+        // Broad-format compatibility check: if Windows Media Foundation / WIC cannot directly
+        // decode this video (e.g. FLV, Apple ProRes, H.264 10-bit Hi10P, or missing HEVC/AV1
+        // system extension), automatically convert ONCE via local `ffmpeg.exe` when available,
+        // or display an exact codec diagnostic message instead of silently showing a black screen.
+        if !crate::player::decoder::can_decode_natively(&path) {
+            let report = crate::player::probe::probe_media_file(Path::new(&path));
+            if let Some(ffmpeg) = crate::player::probe::find_external_ffmpeg() {
+                if !self.optimizing {
+                    self.start_compat_convert(path, ffmpeg, report.codec.label());
+                }
+                return;
+            }
+            let msg = if report.store_extension_url.is_some() {
+                match self.lang {
+                    Lang::Zh => format!(
+                        "需安装系统 {} 扩展，或将 ffmpeg.exe 放入数据目录\\tools\\",
+                        report.codec.label()
+                    ),
+                    Lang::Ja => format!(
+                        "{} 拡張機能を導入するか、tools\\ffmpeg.exe を配置してください",
+                        report.codec.label()
+                    ),
+                    _ => format!(
+                        "Install Windows {} extension or place ffmpeg.exe in data\\tools\\",
+                        report.codec.label()
+                    ),
+                }
+            } else {
+                match self.lang {
+                    Lang::Zh => format!(
+                        "{} 无法直接硬解，将 ffmpeg.exe 放入数据目录\\tools\\ 即可自动转换",
+                        report.codec.label()
+                    ),
+                    Lang::Ja => format!(
+                        "{} は直接再生不可。tools\\ffmpeg.exe 配置で自動変換できます",
+                        report.codec.label()
+                    ),
+                    _ => format!(
+                        "{} needs tools\\ffmpeg.exe in Data Folder for one-time H.264 conversion",
+                        report.codec.label()
+                    ),
+                }
+            };
+            self.toast = Some(msg);
+            self.request_repaint();
+            return;
+        }
+
+        self.missing_paths.retain(|m| !m.eq_ignore_ascii_case(&path));
         self.config.add_to_library(&path);
         self.thumbs.request(&path);
         self.config.manual_paused = false;
@@ -572,6 +620,35 @@ impl SettingsApp {
         self.request_repaint();
     }
 
+    fn start_compat_convert(&mut self, path: String, ffmpeg: PathBuf, codec_label: &'static str) {
+        if self.optimizing || path.is_empty() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.optimize_rx = Some(rx);
+        self.optimizing = true;
+        self.toast = Some(match self.lang {
+            Lang::Zh => format!("正在用本机 FFmpeg 转换 {} 为省电 MP4...", codec_label),
+            Lang::Ja => format!("FFmpeg で {} を省電力 MP4 に変換中...", codec_label),
+            _ => format!("Converting {} to eco H.264 via local FFmpeg...", codec_label),
+        });
+        self.request_repaint();
+
+        let hwnd_raw = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let result = crate::player::probe::transcode_with_external_ffmpeg(&ffmpeg, &path);
+            let _ = tx.send(result);
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut _),
+                    WM_OPTIMIZE_DONE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+
     fn start_eco_optimize(&mut self, path: String) {
         if self.optimizing || path.is_empty() {
             return;
@@ -584,7 +661,7 @@ impl SettingsApp {
 
         let hwnd_raw = self.hwnd.0 as isize;
         std::thread::spawn(move || {
-            let result = crate::player::transcode::optimize_video_for_eco(&path);
+            let result = crate::player::probe::optimize_or_convert_video(&path);
             let _ = tx.send(result);
             unsafe {
                 let _ = PostMessageW(

@@ -258,6 +258,20 @@ unsafe fn extract_and_apply_all(
 }
 
 unsafe fn extract_first_frame_bmp(video_path: &str, bmp_path: &PathBuf) -> Result<(), String> {
+    // Native WIC static frame-0 extraction for animated GIF / WebP wallpapers.
+    if crate::player::probe::is_wic_animation_file(Path::new(video_path)) {
+        if let Some((w, h, bgra)) =
+            crate::player::gif_decoder::extract_wic_thumbnail(video_path, 3840, 2160)
+        {
+            if let Some(parent) = bmp_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            write_bgra_bmp(bmp_path, w, h, bgra.as_ptr(), (w * 4) as i32)
+                .map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+    }
+
     let url = HSTRING::from(video_path);
     // Prefer Advanced Video Processing so rotated QuickTime `.mov` files render upright in static fallback.
     let reader = {

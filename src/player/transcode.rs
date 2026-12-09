@@ -256,7 +256,7 @@ unsafe fn transcode_inner(input_path: &str) -> Result<PathBuf, String> {
     Ok(out_path)
 }
 
-fn detect_eco_display_caps() -> (u32, u32) {
+pub(crate) fn detect_eco_display_caps() -> (u32, u32) {
     let monitors = crate::desktop::enumerate_monitors();
     let mut best_long = 1920u32;
     let mut best_short = 1080u32;

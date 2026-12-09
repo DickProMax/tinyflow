@@ -127,6 +127,15 @@ fn extract_video_thumbnail(
     max_h: i32,
     mf_ready: bool,
 ) -> Option<(u32, u32, Vec<u8>)> {
+    // Native Windows WIC poster frame for GIF / animated WebP (instant, exact frame 0).
+    if crate::player::probe::is_wic_animation_file(std::path::Path::new(path)) {
+        if let Some(pixels) =
+            crate::player::gif_decoder::extract_wic_thumbnail(path, max_w as u32, max_h as u32)
+        {
+            return Some(pixels);
+        }
+    }
+
     unsafe {
         let hpath = HSTRING::from(path);
         let size = SIZE {

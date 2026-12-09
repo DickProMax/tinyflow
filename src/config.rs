@@ -850,14 +850,47 @@ pub fn atomic_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Broad media acceptance:
+/// - Immediately accepts all known video & animated wallpaper extensions (including MOV, MKV, WebM,
+///   TS, FLV, GIF, WebP).
+/// - For unknown/custom extensions (e.g. dragged files or `*.*` picker), inspects the file header
+///   or probes native Media Foundation / WIC decodability instead of blindly rejecting by suffix.
 pub fn is_supported_video_file(path: &Path) -> bool {
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+    if !path.is_file() {
         return false;
-    };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "mp4" | "m4v" | "mov" | "wmv" | "mkv" | "avi" | "webm"
-    )
+    }
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "mp4"
+                | "m4v"
+                | "mov"
+                | "mkv"
+                | "webm"
+                | "wmv"
+                | "avi"
+                | "ts"
+                | "m2ts"
+                | "mpg"
+                | "mpeg"
+                | "3gp"
+                | "asf"
+                | "flv"
+                | "f4v"
+                | "ogv"
+                | "gif"
+                | "webp"
+        ) {
+            return true;
+        }
+    }
+    let rep = crate::player::probe::probe_media_file(path);
+    if rep.container != "Unknown" {
+        return true;
+    }
+    path.to_str()
+        .map(crate::player::decoder::can_decode_natively)
+        .unwrap_or(false)
 }
 
 fn parse_csv(s: &str) -> Vec<String> {
