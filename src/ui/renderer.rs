@@ -395,13 +395,14 @@ impl D2DRenderer {
         }
     }
 
-    /// Fills a rounded pill/button with a subtle diagonal Hydro-Flow gradient (sapphire/azure -> aqua-mint).
+    /// Fills a rounded pill/button with a silky 3-stop chromatic gradient (e.g. Gemini Rose -> Peach -> Gold).
     pub fn fill_round_rect_gradient(
         &self,
         rect: D2D_RECT_F,
         radius: f32,
         c0: D2D1_COLOR_F,
         c1: D2D1_COLOR_F,
+        c2: D2D1_COLOR_F,
     ) {
         let stops = [
             D2D1_GRADIENT_STOP {
@@ -409,8 +410,12 @@ impl D2DRenderer {
                 color: c0,
             },
             D2D1_GRADIENT_STOP {
-                position: 1.0,
+                position: 0.52,
                 color: c1,
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: c2,
             },
         ];
         if let Some(grad) = self.make_linear_gradient(
@@ -532,9 +537,9 @@ impl D2DRenderer {
             );
         }
 
-        // 3. Two whisper-subtle sweeping liquid S-wave ribbons behind the header echoing the icon
-        let wave_alpha_1 = if p.dark { 0.085 } else { 0.07 };
-        let wave_alpha_2 = if p.dark { 0.055 } else { 0.045 };
+        // 3. Two whisper-subtle sweeping 3-stop chromatic S-wave ribbons behind the header
+        let wave_alpha_1 = if p.dark { 0.095 } else { 0.075 };
+        let wave_alpha_2 = if p.dark { 0.065 } else { 0.05 };
         self.draw_ambient_wave_stroke(
             w,
             header_h * 0.72,
@@ -545,9 +550,13 @@ impl D2DRenderer {
             },
             D2D1_COLOR_F {
                 a: wave_alpha_1 * 1.15,
+                ..p.accent_mid
+            },
+            D2D1_COLOR_F {
+                a: wave_alpha_1 * 1.10,
                 ..p.accent_end
             },
-            18.0,
+            19.0,
         );
         self.draw_ambient_wave_stroke(
             w,
@@ -555,26 +564,37 @@ impl D2DRenderer {
             header_h * 0.44,
             D2D1_COLOR_F {
                 a: wave_alpha_2,
-                ..p.accent_end
+                ..p.mint_start
+            },
+            D2D1_COLOR_F {
+                a: wave_alpha_2 * 1.10,
+                ..p.mint_mid
             },
             D2D1_COLOR_F {
                 a: wave_alpha_2,
-                ..p.accent_start
+                ..p.mint_end
             },
             11.0,
         );
 
-        // 4. Signature luminous ocean-to-mint flow hairline under the header bar
+        // 4. Signature 3-stop luminous chromatic hairline under the header bar
         let line_stops = [
             D2D1_GRADIENT_STOP {
                 position: 0.0,
                 color: D2D1_COLOR_F {
-                    a: if p.dark { 0.55 } else { 0.42 },
+                    a: if p.dark { 0.62 } else { 0.48 },
                     ..p.accent_start
                 },
             },
             D2D1_GRADIENT_STOP {
-                position: 0.35,
+                position: 0.28,
+                color: D2D1_COLOR_F {
+                    a: if p.dark { 0.56 } else { 0.44 },
+                    ..p.accent_mid
+                },
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.56,
                 color: D2D1_COLOR_F {
                     a: if p.dark { 0.48 } else { 0.36 },
                     ..p.accent_end
@@ -609,6 +629,7 @@ impl D2DRenderer {
         y_right: f32,
         c0: D2D1_COLOR_F,
         c1: D2D1_COLOR_F,
+        c2: D2D1_COLOR_F,
         stroke_w: f32,
     ) {
         unsafe {
@@ -642,8 +663,12 @@ impl D2DRenderer {
                     color: c0,
                 },
                 D2D1_GRADIENT_STOP {
-                    position: 1.0,
+                    position: 0.5,
                     color: c1,
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: c2,
                 },
             ];
             if let Some(grad) = self.make_linear_gradient(

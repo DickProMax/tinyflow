@@ -34,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{
     is_supported_video_file, set_autostart_enabled, AppConfig, BatteryPolicy, MultiMonitorMode,
-    OcclusionMode, PlaylistOrder, PlaylistScheduler, ScaleMode, PLAYLIST_ON_BOOT,
+    OcclusionMode, PlaylistOrder, PlaylistScheduler, ScaleMode, UiThemeStyle, PLAYLIST_ON_BOOT,
     PLAYLIST_ON_VIDEO_END,
 };
 use crate::i18n::{tr, Lang, LanguageSetting};
@@ -73,6 +73,7 @@ enum Action {
     SelectTab(Tab),
     CycleLanguage,
     SetLanguage(LanguageSetting),
+    SetUiTheme(UiThemeStyle),
     SelectMonitor(usize),
     SetMultiMonitorMode(MultiMonitorMode),
     ImportVideo,
@@ -264,15 +265,15 @@ pub fn run_settings_window(auto_start_daemon: bool) {
 
         DragAcceptFiles(hwnd, true);
 
-        let palette = ThemePalette::from_system();
+        let config = AppConfig::load();
+        let lang = config.language.resolve();
+
+        let palette = ThemePalette::from_system_with_style(config.ui_theme);
         apply_win11_mica(hwnd, palette.dark);
 
         let mut cr = RECT::default();
         let _ = GetClientRect(hwnd, &mut cr);
         let dpi = GetDpiForWindow(hwnd).max(96) as f32;
-
-        let config = AppConfig::load();
-        let lang = config.language.resolve();
 
         let Ok(mut renderer) = D2DRenderer::new(
             hwnd,
@@ -672,6 +673,11 @@ impl SettingsApp {
                 self.apply_language(next);
             }
             Action::SetLanguage(setting) => self.apply_language(setting),
+            Action::SetUiTheme(style) => {
+                self.config.ui_theme = style;
+                self.palette = ThemePalette::from_system_with_style(style);
+                self.save_and_reload(s.toast_saved);
+            }
             Action::SelectMonitor(idx) => {
                 self.selected_monitor = idx;
                 self.request_repaint();
@@ -1151,7 +1157,7 @@ impl SettingsApp {
             let hov = pt_in_rect(self.mouse_x, self.mouse_y, trc);
 
             if active {
-                self.renderer.fill_round_rect_gradient(trc, 6.0, p.accent_start, p.accent_end);
+                self.renderer.fill_round_rect_gradient(trc, 6.0, p.accent_start, p.accent_mid, p.accent_end);
                 self.renderer.draw_text(
                     label,
                     trc,
@@ -1368,7 +1374,7 @@ impl SettingsApp {
             let active = self.config.multi_monitor_mode == *mval;
             let hov = pt_in_rect(self.mouse_x, self.mouse_y, brc);
             if active {
-                self.renderer.fill_round_rect_gradient(brc, 6.0, p.accent_start, p.accent_end);
+                self.renderer.fill_round_rect_gradient(brc, 6.0, p.accent_start, p.accent_mid, p.accent_end);
                 self.renderer.draw_text(
                     mlbl,
                     brc,
@@ -1552,7 +1558,7 @@ impl SettingsApp {
                 let brc = rect(cx_tab, cy_tab, cx_tab + cw, cy_tab + 23.0);
                 let hov = pt_in_rect(self.mouse_x, self.mouse_y, brc);
                 if is_sel {
-                    self.renderer.fill_round_rect_gradient(brc, 6.0, p.accent_start, p.accent_end);
+                    self.renderer.fill_round_rect_gradient(brc, 6.0, p.accent_start, p.accent_mid, p.accent_end);
                     self.renderer.draw_text(
                         &lbl,
                         brc,
@@ -1625,7 +1631,7 @@ impl SettingsApp {
                     let active = self.config.playlist_order == *oval;
                     let hov = pt_in_rect(self.mouse_x, self.mouse_y, brc);
                     if active {
-                        self.renderer.fill_round_rect_gradient(brc, 6.0, p.accent_start, p.accent_end);
+                        self.renderer.fill_round_rect_gradient(brc, 6.0, p.accent_start, p.accent_mid, p.accent_end);
                         self.renderer.draw_text(
                             olbl,
                             brc,
@@ -1680,6 +1686,7 @@ impl SettingsApp {
                             edit_rc,
                             6.0,
                             p.accent_hover_start,
+                            p.accent_hover_mid,
                             p.accent_hover_end,
                         );
                     } else {
@@ -1687,6 +1694,7 @@ impl SettingsApp {
                             edit_rc,
                             6.0,
                             p.mint_start,
+                            p.mint_mid,
                             p.mint_end,
                         );
                     }
@@ -1802,7 +1810,7 @@ impl SettingsApp {
                     let active = self.config.playlist_interval_mins == *tval;
                     let hov = pt_in_rect(self.mouse_x, self.mouse_y, brc);
                     if active {
-                        self.renderer.fill_round_rect_gradient(brc, 6.0, p.accent_start, p.accent_end);
+                        self.renderer.fill_round_rect_gradient(brc, 6.0, p.accent_start, p.accent_mid, p.accent_end);
                         self.renderer.draw_text(
                             tlbl,
                             brc,
@@ -2047,7 +2055,7 @@ impl SettingsApp {
                 if is_active {
                     let bw = 48.0;
                     let badge = rect(bx, cy + 8.0, bx + bw, cy + 25.0);
-                    self.renderer.fill_round_rect_gradient(badge, 4.0, p.accent_start, p.accent_end);
+                    self.renderer.fill_round_rect_gradient(badge, 4.0, p.accent_start, p.accent_mid, p.accent_end);
                     self.renderer.draw_text(
                         s.badge_active,
                         badge,
@@ -2147,6 +2155,7 @@ impl SettingsApp {
                                 grp_rc,
                                 5.0,
                                 p.accent_hover_start,
+                                p.accent_hover_mid,
                                 p.accent_hover_end,
                             );
                         } else {
@@ -2154,6 +2163,7 @@ impl SettingsApp {
                                 grp_rc,
                                 5.0,
                                 p.mint_start,
+                                p.mint_mid,
                                 p.mint_end,
                             );
                         }
@@ -2167,20 +2177,30 @@ impl SettingsApp {
                             true,
                         );
                     } else if self.editing_group || hovered || grp_hov {
-                        self.renderer.fill_round_rect(
-                            grp_rc,
-                            5.0,
-                            if grp_hov {
-                                rgba(14, 165, 233, 0.90)
-                            } else {
-                                rgba(15, 23, 42, 0.76)
-                            },
-                        );
+                        if grp_hov {
+                            self.renderer.fill_round_rect_gradient(
+                                grp_rc,
+                                5.0,
+                                p.accent_start,
+                                p.accent_mid,
+                                p.accent_end,
+                            );
+                        } else {
+                            self.renderer.fill_round_rect(
+                                grp_rc,
+                                5.0,
+                                rgba(20, 14, 22, 0.78),
+                            );
+                        }
                         self.renderer.draw_text(
                             s.btn_group_pick,
                             grp_rc,
                             &self.renderer.font_caption,
-                            rgba(248, 250, 252, 0.95),
+                            if grp_hov {
+                                p.accent_text
+                            } else {
+                                rgba(254, 248, 243, 0.95)
+                            },
                             true,
                             false,
                             true,
@@ -2853,10 +2873,10 @@ impl SettingsApp {
             y += 52.0;
         }
 
-        // Language, Installation, Autostart & Maintenance card
+        // Language, Theme, Installation, Autostart & Maintenance card
         y += 4.0;
         y = self.draw_section_label(x, y, w, s.sec_install);
-        let card = rect(x, y, x + w, y + 178.0);
+        let card = rect(x, y, x + w, y + 220.0);
         self.renderer.fill_glass(card, 9.0, p.card_bg, p.glass_rim);
         self.renderer
             .stroke_round_rect(card, 9.0, p.card_border, 1.0);
@@ -2881,8 +2901,24 @@ impl SettingsApp {
         );
         self.draw_divider(x, y + 44.0, w);
 
-        // Row 2: Install Status
-        let r2y = y + 46.0;
+        // Row 2: Visual Gradient Theme Style (Warm Gemini Prism | Ocean Flow)
+        self.draw_inline_segmented(
+            x,
+            y + 44.0,
+            w,
+            s.lbl_ui_theme,
+            s.sub_ui_theme,
+            &[
+                (s.opt_theme_warm, UiThemeStyle::Warm),
+                (s.opt_theme_ocean, UiThemeStyle::Ocean),
+            ],
+            self.config.ui_theme,
+            Action::SetUiTheme,
+        );
+        self.draw_divider(x, y + 86.0, w);
+
+        // Row 3: Install Status
+        let r2y = y + 88.0;
         let (status_dot, status_text, is_installed) = match &self.install_status {
             InstallStatus::InstalledAndRunningFromInstallDir => (
                 p.status_active,
@@ -3031,7 +3067,7 @@ impl SettingsApp {
             action: Action::UninstallApp,
         });
 
-        y + 186.0
+        y + 228.0
     }
 
     fn draw_divider(&self, x: f32, y: f32, w: f32) {
@@ -3045,6 +3081,7 @@ impl SettingsApp {
             rect(x + 2.0, y + 4.0, x + 5.0, y + 16.0),
             1.5,
             p.accent_start,
+            p.accent_mid,
             p.accent_end,
         );
         self.renderer.draw_text(
@@ -3110,7 +3147,7 @@ impl SettingsApp {
             let hov = pt_in_rect(self.mouse_x, self.mouse_y, brc);
 
             if active {
-                self.renderer.fill_round_rect_gradient(brc, 6.0, p.accent_start, p.accent_end);
+                self.renderer.fill_round_rect_gradient(brc, 6.0, p.accent_start, p.accent_mid, p.accent_end);
                 self.renderer.draw_text(
                     lbl,
                     brc,
@@ -3201,7 +3238,7 @@ impl SettingsApp {
         let p = self.palette;
         let sw = rect(x, y, x + 38.0, y + 20.0);
         if on {
-            self.renderer.fill_round_rect_gradient(sw, 10.0, p.accent_start, p.accent_end);
+            self.renderer.fill_round_rect_gradient(sw, 10.0, p.accent_start, p.accent_mid, p.accent_end);
             self.renderer
                 .fill_circle(sw.right - 10.0, y + 10.0, 6.2, p.accent_text);
         } else {
@@ -3219,10 +3256,10 @@ impl SettingsApp {
         if primary {
             if hov {
                 self.renderer
-                    .fill_round_rect_gradient(brc, 6.0, p.accent_hover_start, p.accent_hover_end);
+                    .fill_round_rect_gradient(brc, 6.0, p.accent_hover_start, p.accent_hover_mid, p.accent_hover_end);
             } else {
                 self.renderer
-                    .fill_round_rect_gradient(brc, 6.0, p.accent_start, p.accent_end);
+                    .fill_round_rect_gradient(brc, 6.0, p.accent_start, p.accent_mid, p.accent_end);
             }
             self.renderer.draw_text(
                 label,
@@ -3569,7 +3606,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 true
             }
             WM_SETTINGCHANGE => {
-                app.palette = ThemePalette::from_system();
+                app.palette = ThemePalette::from_system_with_style(app.config.ui_theme);
                 apply_win11_mica(hwnd, app.palette.dark);
                 app.request_repaint();
                 true

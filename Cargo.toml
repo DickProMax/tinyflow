@@ -1,6 +1,6 @@
 [package]
 name = "tinyflow"
-version = "0.9.0"
+version = "0.9.1"
 edition = "2021"
 description = "Ultra-low-power, zero-external-dependency Windows 11 live video wallpaper engine in Rust"
 license = "MIT"

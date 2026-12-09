@@ -114,6 +114,28 @@ pub const PLAYLIST_ON_VIDEO_END: u32 = 1;
 pub const PLAYLIST_ON_BOOT: u32 = 1440;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiThemeStyle {
+    Warm,
+    Ocean,
+}
+
+impl UiThemeStyle {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Warm => "warm",
+            Self::Ocean => "ocean",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ocean" | "cool" | "blue" => Self::Ocean,
+            _ => Self::Warm,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaylistOrder {
     Sequential,
     Random,
@@ -147,6 +169,8 @@ pub struct VideoGroup {
 pub struct AppConfig {
     /// UI & tray language (`Auto` detects system language on startup; user can switch manually anytime).
     pub language: LanguageSetting,
+    /// Visual gradient theme (`Warm` = Gemini-inspired sunset prism, `Ocean` = cool flowing-water blue).
+    pub ui_theme: UiThemeStyle,
     /// Default video path used when `multi_monitor_mode` is Clone or a monitor has no override.
     pub video_path: String,
     /// Multi-monitor layout strategy: Clone or Independent per screen.
@@ -213,6 +237,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             language: LanguageSetting::Auto,
+            ui_theme: UiThemeStyle::Warm,
             video_path: String::new(),
             multi_monitor_mode: MultiMonitorMode::Clone,
             monitor_videos: Vec::new(),
@@ -284,6 +309,7 @@ impl AppConfig {
                 let val = v.trim();
                 match key {
                     "language" => cfg.language = LanguageSetting::from_str(val),
+                    "ui_theme" => cfg.ui_theme = UiThemeStyle::from_str(val),
                     "video_path" => cfg.video_path = val.to_string(),
                     "multi_monitor_mode" => cfg.multi_monitor_mode = MultiMonitorMode::from_str(val),
                     "same_on_all_monitors" => {
@@ -426,6 +452,7 @@ impl AppConfig {
         let mut out = String::with_capacity(1536);
         out.push_str("# TinyFlow configuration (UTF-8 INI)\n");
         out.push_str(&format!("language={}\n", self.language.as_str()));
+        out.push_str(&format!("ui_theme={}\n", self.ui_theme.as_str()));
         out.push_str(&format!("video_path={}\n", self.video_path));
         out.push_str(&format!(
             "multi_monitor_mode={}\n",

@@ -10,8 +10,12 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::UI::Controls::MARGINS;
 
-/// TinyFlow Hydro-Fluent palette harmonized directly with the Edge-inspired flowing-water icon
-/// (Deep Sapphire `#094BA4` -> Fluent Azure `#0EA5E9` -> Luminous Aqua-Mint `#20D4B8 / #52E6B8`).
+use crate::config::UiThemeStyle;
+
+/// TinyFlow multi-stop chromatic theme palette supporting:
+/// - `UiThemeStyle::Warm`: Gemini-inspired warm sunset prism (Rose-Coral -> Sunset Peach -> Honey Gold
+///   with Orchid-Rose accents over warm obsidian / warm porcelain Mica glass).
+/// - `UiThemeStyle::Ocean`: Cool Edge-inspired flowing-water glass (Sapphire -> Azure -> Aqua-Mint).
 #[derive(Debug, Clone, Copy)]
 pub struct ThemePalette {
     pub dark: bool,
@@ -28,11 +32,14 @@ pub struct ThemePalette {
     pub text_secondary: D2D1_COLOR_F,
     pub accent: D2D1_COLOR_F,
     pub accent_start: D2D1_COLOR_F,
+    pub accent_mid: D2D1_COLOR_F,
     pub accent_end: D2D1_COLOR_F,
     pub accent_hover_start: D2D1_COLOR_F,
+    pub accent_hover_mid: D2D1_COLOR_F,
     pub accent_hover_end: D2D1_COLOR_F,
     pub accent_text: D2D1_COLOR_F,
     pub mint_start: D2D1_COLOR_F,
+    pub mint_mid: D2D1_COLOR_F,
     pub mint_end: D2D1_COLOR_F,
     pub mint_soft: D2D1_COLOR_F,
     pub mint_border: D2D1_COLOR_F,
@@ -49,15 +56,103 @@ pub struct ThemePalette {
 }
 
 impl ThemePalette {
-    pub fn from_system() -> Self {
-        if is_system_dark_mode() {
-            Self::dark_palette()
-        } else {
-            Self::light_palette()
+    pub fn from_system_with_style(style: UiThemeStyle) -> Self {
+        let dark = is_system_dark_mode();
+        match (style, dark) {
+            (UiThemeStyle::Warm, true) => Self::warm_dark_palette(),
+            (UiThemeStyle::Warm, false) => Self::warm_light_palette(),
+            (UiThemeStyle::Ocean, true) => Self::ocean_dark_palette(),
+            (UiThemeStyle::Ocean, false) => Self::ocean_light_palette(),
         }
     }
 
-    pub fn dark_palette() -> Self {
+    /// Gemini-inspired warm sunset prism over warm obsidian velvet Mica (Dark Mode).
+    /// Primary 3-stop silk gradient: Coral-Rose (#F4729A) -> Sunset Peach (#FB9252) -> Honey Gold (#FCD34D).
+    /// Secondary 3-stop prism: Orchid Lavender (#C084FC) -> Warm Rose (#F472B6) -> Apricot (#FBA15B).
+    pub fn warm_dark_palette() -> Self {
+        Self {
+            dark: true,
+            bg_wash_top: rgba(232, 82, 138, 0.13),
+            bg_wash_mid: rgba(251, 146, 60, 0.055),
+            header_bg: rgba(30, 19, 28, 0.48),
+            status_bg: rgba(24, 16, 24, 0.56),
+            card_bg: rgba(36, 25, 34, 0.58),
+            card_hover: rgba(52, 36, 48, 0.74),
+            card_border: rgba(255, 198, 168, 0.16),
+            glass_rim: rgba(255, 224, 196, 0.19),
+            nav_hover: rgba(251, 168, 134, 0.10),
+            text_primary: rgba(254, 248, 243, 0.97),
+            text_secondary: rgba(220, 194, 184, 0.84),
+            accent: rgba(251, 154, 98, 1.0),
+            accent_start: rgba(244, 114, 154, 1.0),
+            accent_mid: rgba(251, 146, 82, 1.0),
+            accent_end: rgba(252, 211, 77, 1.0),
+            accent_hover_start: rgba(249, 138, 172, 1.0),
+            accent_hover_mid: rgba(253, 168, 108, 1.0),
+            accent_hover_end: rgba(253, 224, 108, 1.0),
+            accent_text: rgba(34, 12, 20, 1.0),
+            mint_start: rgba(196, 132, 252, 1.0),
+            mint_mid: rgba(244, 114, 182, 1.0),
+            mint_end: rgba(251, 162, 92, 1.0),
+            mint_soft: rgba(244, 114, 164, 0.15),
+            mint_border: rgba(251, 166, 124, 0.66),
+            mint_text: rgba(253, 196, 148, 1.0),
+            mint_on_fill: rgba(34, 12, 20, 1.0),
+            control_bg: rgba(255, 204, 178, 0.085),
+            control_border: rgba(255, 196, 166, 0.20),
+            divider: rgba(255, 198, 170, 0.12),
+            status_active: rgba(251, 191, 36, 1.0),
+            status_eco: rgba(251, 146, 60, 1.0),
+            status_paused: rgba(244, 114, 182, 1.0),
+            status_hibernated: rgba(192, 132, 252, 1.0),
+            danger: rgba(251, 113, 133, 1.0),
+        }
+    }
+
+    /// Gemini-inspired warm porcelain silk over Light Mica (Light Mode).
+    /// Primary 3-stop jewel gradient: Berry Rose (#B82964) -> Sunset Coral (#C84628) -> Burnished Amber (#B45D08).
+    /// Secondary 3-stop prism: Gemini Orchid (#7C3AED) -> Berry Rose (#B82E6C) -> Warm Terracotta (#C24926).
+    pub fn warm_light_palette() -> Self {
+        Self {
+            dark: false,
+            bg_wash_top: rgba(236, 72, 153, 0.085),
+            bg_wash_mid: rgba(249, 115, 22, 0.055),
+            header_bg: rgba(255, 249, 245, 0.76),
+            status_bg: rgba(255, 246, 240, 0.82),
+            card_bg: rgba(255, 253, 250, 0.84),
+            card_hover: rgba(255, 245, 238, 0.96),
+            card_border: rgba(190, 92, 74, 0.16),
+            glass_rim: rgba(255, 255, 255, 0.94),
+            nav_hover: rgba(214, 88, 68, 0.08),
+            text_primary: rgba(42, 20, 24, 0.96),
+            text_secondary: rgba(116, 80, 74, 0.86),
+            accent: rgba(194, 62, 68, 1.0),
+            accent_start: rgba(182, 40, 102, 1.0),
+            accent_mid: rgba(198, 68, 42, 1.0),
+            accent_end: rgba(176, 90, 10, 1.0),
+            accent_hover_start: rgba(198, 48, 114, 1.0),
+            accent_hover_mid: rgba(214, 78, 48, 1.0),
+            accent_hover_end: rgba(192, 102, 14, 1.0),
+            accent_text: rgba(255, 255, 255, 1.0),
+            mint_start: rgba(122, 56, 224, 1.0),
+            mint_mid: rgba(182, 42, 106, 1.0),
+            mint_end: rgba(192, 72, 38, 1.0),
+            mint_soft: rgba(198, 68, 82, 0.10),
+            mint_border: rgba(198, 72, 76, 0.52),
+            mint_text: rgba(158, 42, 66, 1.0),
+            mint_on_fill: rgba(255, 255, 255, 1.0),
+            control_bg: rgba(186, 76, 58, 0.06),
+            control_border: rgba(186, 84, 66, 0.20),
+            divider: rgba(186, 84, 66, 0.12),
+            status_active: rgba(217, 119, 6, 1.0),
+            status_eco: rgba(234, 88, 12, 1.0),
+            status_paused: rgba(190, 24, 93, 1.0),
+            status_hibernated: rgba(124, 58, 237, 1.0),
+            danger: rgba(220, 38, 38, 1.0),
+        }
+    }
+
+    pub fn ocean_dark_palette() -> Self {
         Self {
             dark: true,
             bg_wash_top: rgba(12, 126, 218, 0.11),
@@ -73,11 +168,14 @@ impl ThemePalette {
             text_secondary: rgba(162, 194, 222, 0.82),
             accent: rgba(56, 214, 232, 1.0),
             accent_start: rgba(14, 165, 233, 1.0),
+            accent_mid: rgba(16, 192, 216, 1.0),
             accent_end: rgba(32, 212, 184, 1.0),
             accent_hover_start: rgba(56, 189, 248, 1.0),
+            accent_hover_mid: rgba(64, 212, 224, 1.0),
             accent_hover_end: rgba(82, 230, 184, 1.0),
             accent_text: rgba(4, 24, 42, 1.0),
             mint_start: rgba(6, 182, 212, 1.0),
+            mint_mid: rgba(24, 202, 198, 1.0),
             mint_end: rgba(52, 218, 182, 1.0),
             mint_soft: rgba(32, 212, 184, 0.14),
             mint_border: rgba(82, 230, 184, 0.62),
@@ -94,7 +192,7 @@ impl ThemePalette {
         }
     }
 
-    pub fn light_palette() -> Self {
+    pub fn ocean_light_palette() -> Self {
         Self {
             dark: false,
             bg_wash_top: rgba(14, 165, 233, 0.09),
@@ -110,11 +208,14 @@ impl ThemePalette {
             text_secondary: rgba(62, 92, 120, 0.86),
             accent: rgba(6, 112, 190, 1.0),
             accent_start: rgba(9, 84, 176, 1.0),
+            accent_mid: rgba(8, 106, 164, 1.0),
             accent_end: rgba(10, 122, 144, 1.0),
             accent_hover_start: rgba(11, 98, 198, 1.0),
+            accent_hover_mid: rgba(10, 120, 180, 1.0),
             accent_hover_end: rgba(12, 138, 158, 1.0),
             accent_text: rgba(255, 255, 255, 1.0),
             mint_start: rgba(4, 114, 164, 1.0),
+            mint_mid: rgba(7, 122, 142, 1.0),
             mint_end: rgba(11, 130, 120, 1.0),
             mint_soft: rgba(13, 148, 136, 0.10),
             mint_border: rgba(13, 148, 136, 0.52),
@@ -231,22 +332,36 @@ mod tests {
     }
 
     #[test]
-    fn hydro_fluent_palettes_meet_wcag_aa_contrast_on_accent_and_mint_pills() {
-        for p in [ThemePalette::dark_palette(), ThemePalette::light_palette()] {
-            let c_start = contrast_ratio(p.accent_text, p.accent_start);
-            let c_end = contrast_ratio(p.accent_text, p.accent_end);
-            assert!(
-                c_start >= 4.5 && c_end >= 4.5,
-                "accent pill contrast too low (dark={}): start={c_start:.2}, end={c_end:.2}",
-                p.dark
-            );
-            let m_start = contrast_ratio(p.mint_on_fill, p.mint_start);
-            let m_end = contrast_ratio(p.mint_on_fill, p.mint_end);
-            assert!(
-                m_start >= 4.5 && m_end >= 4.5,
-                "mint pill contrast too low (dark={}): start={m_start:.2}, end={m_end:.2}",
-                p.dark
-            );
+    fn all_theme_palettes_meet_wcag_aa_contrast_across_all_three_gradient_stops() {
+        let cases = [
+            ("warm_dark", ThemePalette::warm_dark_palette()),
+            ("warm_light", ThemePalette::warm_light_palette()),
+            ("ocean_dark", ThemePalette::ocean_dark_palette()),
+            ("ocean_light", ThemePalette::ocean_light_palette()),
+        ];
+        for (name, p) in cases {
+            for (stop_lbl, col) in [
+                ("accent_start", p.accent_start),
+                ("accent_mid", p.accent_mid),
+                ("accent_end", p.accent_end),
+            ] {
+                let c = contrast_ratio(p.accent_text, col);
+                assert!(
+                    c >= 4.5,
+                    "{name} {stop_lbl} contrast too low: {c:.2}"
+                );
+            }
+            for (stop_lbl, col) in [
+                ("mint_start", p.mint_start),
+                ("mint_mid", p.mint_mid),
+                ("mint_end", p.mint_end),
+            ] {
+                let c = contrast_ratio(p.mint_on_fill, col);
+                assert!(
+                    c >= 4.5,
+                    "{name} {stop_lbl} contrast too low: {c:.2}"
+                );
+            }
         }
     }
 }
