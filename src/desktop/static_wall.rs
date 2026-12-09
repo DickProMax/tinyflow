@@ -18,7 +18,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Shell::{
     DesktopWallpaper, IDesktopWallpaper, DESKTOP_WALLPAPER_POSITION, DWPOS_FILL, DWPOS_FIT,
-    DWPOS_SPAN, DWPOS_STRETCH,
+    DWPOS_STRETCH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER,
@@ -110,7 +110,7 @@ pub fn restore_original_wallpaper_blocking(original_path: &str, original_pos: i3
 }
 
 /// Asynchronously extracts frame 0 of each target video into a standard 24-bit BMP and sets it
-/// as the underlying Windows static desktop wallpaper (global for Clone/Span, or per-monitor
+/// as the underlying Windows static desktop wallpaper (global for Clone, or per-monitor
 /// via `IDesktopWallpaper` in Independent mode) so Hibernate / sleep-wake / exit never flashes.
 pub fn sync_first_frames_async(
     targets: Vec<StaticSyncTarget>,
@@ -153,14 +153,10 @@ unsafe fn extract_and_apply_all(
     scale_mode: ScaleMode,
     multi_mode: MultiMonitorMode,
 ) -> Result<(), String> {
-    let pos = if multi_mode == MultiMonitorMode::Span {
-        DWPOS_SPAN
-    } else {
-        match scale_mode {
-            ScaleMode::Cover => DWPOS_FILL,
-            ScaleMode::Contain => DWPOS_FIT,
-            ScaleMode::Stretch => DWPOS_STRETCH,
-        }
+    let pos = match scale_mode {
+        ScaleMode::Cover => DWPOS_FILL,
+        ScaleMode::Contain => DWPOS_FIT,
+        ScaleMode::Stretch => DWPOS_STRETCH,
     };
 
     let dw = CoCreateInstance::<_, IDesktopWallpaper>(&DesktopWallpaper, None, CLSCTX_ALL).ok();
@@ -212,7 +208,7 @@ unsafe fn extract_and_apply_all(
         }
     }
 
-    // Global sync (Clone / Span / single-monitor / fallback)
+    // Global sync (Clone / single-monitor / fallback)
     let Some(first) = targets
         .iter()
         .find(|t| !t.video_path.is_empty() && Path::new(&t.video_path).exists())

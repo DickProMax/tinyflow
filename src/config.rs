@@ -38,7 +38,6 @@ impl ScaleMode {
 pub enum MultiMonitorMode {
     Clone,
     Independent,
-    Span,
 }
 
 impl MultiMonitorMode {
@@ -46,14 +45,12 @@ impl MultiMonitorMode {
         match self {
             Self::Clone => "clone",
             Self::Independent => "independent",
-            Self::Span => "span",
         }
     }
 
     pub fn from_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "independent" => Self::Independent,
-            "span" => Self::Span,
             _ => Self::Clone,
         }
     }
@@ -116,9 +113,9 @@ impl BatteryPolicy {
 pub struct AppConfig {
     /// UI & tray language (`Auto` detects system language on startup; user can switch manually anytime).
     pub language: LanguageSetting,
-    /// Default video path used when `multi_monitor_mode` is Clone/Span or a monitor has no override.
+    /// Default video path used when `multi_monitor_mode` is Clone or a monitor has no override.
     pub video_path: String,
-    /// Multi-monitor layout strategy: Clone, Independent, or Span across virtual desktop.
+    /// Multi-monitor layout strategy: Clone or Independent per screen.
     pub multi_monitor_mode: MultiMonitorMode,
     /// Per-monitor overrides: (monitor_device_name, video_path).
     pub monitor_videos: Vec<(String, String)>,

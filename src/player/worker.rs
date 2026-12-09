@@ -10,7 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use crate::config::ScaleMode;
 use super::decoder::VideoDecoder;
 use super::gpu::GpuContext;
-use super::presenter::{DirectCompPresenter, SpanSlice};
+use super::presenter::DirectCompPresenter;
 use super::{PlaybackState, RenderPath};
 
 #[derive(Debug, Clone)]
@@ -44,7 +44,6 @@ impl Default for WorkerTelemetry {
 struct WorkerControl {
     video_path: String,
     scale_mode: ScaleMode,
-    span_slice: SpanSlice,
     dim_percent: u8,
     desired_state: PlaybackState,
     fps_cap: u32,
@@ -73,7 +72,6 @@ impl MonitorPlayer {
         dst_h: u32,
         video_path: String,
         scale_mode: ScaleMode,
-        span_slice: SpanSlice,
         dim_percent: u8,
         initial_state: PlaybackState,
         fps_cap: u32,
@@ -83,7 +81,6 @@ impl MonitorPlayer {
             Mutex::new(WorkerControl {
                 video_path: video_path.clone(),
                 scale_mode,
-                span_slice,
                 dim_percent,
                 desired_state: initial_state,
                 fps_cap,
@@ -142,7 +139,6 @@ impl MonitorPlayer {
         &self,
         video_path: String,
         scale_mode: ScaleMode,
-        span_slice: SpanSlice,
         dim_percent: u8,
         desired_state: PlaybackState,
         fps_cap: u32,
@@ -154,7 +150,6 @@ impl MonitorPlayer {
         if let Ok(mut guard) = lock.lock() {
             guard.video_path = video_path;
             guard.scale_mode = scale_mode;
-            guard.span_slice = span_slice;
             guard.dim_percent = dim_percent;
             guard.desired_state = desired_state;
             guard.fps_cap = fps_cap;
@@ -210,14 +205,13 @@ fn run_worker_loop(
     control: Arc<(Mutex<WorkerControl>, Condvar)>,
     telemetry: Arc<RwLock<WorkerTelemetry>>,
 ) {
-    let (init_w, init_h, init_scale, init_span, init_dim) = {
+    let (init_w, init_h, init_scale, init_dim) = {
         let g = control.0.lock().unwrap();
-        (g.dst_w, g.dst_h, g.scale_mode, g.span_slice, g.dim_percent)
+        (g.dst_w, g.dst_h, g.scale_mode, g.dim_percent)
     };
 
     let mut presenter = match DirectCompPresenter::new(&gpu, hwnd, init_w, init_h, init_scale) {
         Ok(mut p) => {
-            p.set_span_slice(init_span);
             p.set_dim_percent(&gpu, init_dim);
             p
         }
@@ -315,7 +309,6 @@ fn run_worker_loop(
         }
 
         presenter.set_scale_mode(cfg.scale_mode);
-        presenter.set_span_slice(cfg.span_slice);
         presenter.resize(&gpu, cfg.dst_w, cfg.dst_h);
         presenter.set_dim_percent(&gpu, cfg.dim_percent);
 

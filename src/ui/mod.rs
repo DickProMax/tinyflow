@@ -1033,13 +1033,13 @@ impl SettingsApp {
             y += 42.0;
         }
 
-        // Row 1: Monitor selector + 3-mode MultiMonitor selector (Clone / Independent / Span) + Import
+        // Row 1: Monitor selector + 2-mode MultiMonitor selector (Clone / Independent) + Import
         let bar_rc = rect(x, y, x + w, y + 42.0);
         self.renderer.fill_round_rect(bar_rc, 8.0, p.card_bg);
         self.renderer
             .stroke_round_rect(bar_rc, 8.0, p.card_border, 1.0);
 
-        let right_reserved = 310.0;
+        let right_reserved = 264.0;
         let mons = self
             .telemetry
             .as_ref()
@@ -1097,15 +1097,14 @@ impl SettingsApp {
             }
         }
 
-        // Compact 3-mode Multi-Monitor mini-segmented selector: Clone | Per-Screen | Span
+        // Compact 2-mode Multi-Monitor mini-segmented selector: Clone | Per-Screen
         let modes = [
             (s.mode_clone, MultiMonitorMode::Clone),
             (s.mode_indep, MultiMonitorMode::Independent),
-            (s.mode_span, MultiMonitorMode::Span),
         ];
-        let mode_w = 64.0;
-        let mode_gap = 3.0;
-        let mode_start = x + w - 104.0 - (mode_w * 3.0 + mode_gap * 2.0) - 6.0;
+        let mode_w = 72.0;
+        let mode_gap = 4.0;
+        let mode_start = x + w - 104.0 - (mode_w * 2.0 + mode_gap) - 6.0;
         for (i, (mlbl, mval)) in modes.iter().enumerate() {
             let bx = mode_start + i as f32 * (mode_w + mode_gap);
             let brc = rect(bx, y + 7.0, bx + mode_w, y + 35.0);

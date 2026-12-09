@@ -48,7 +48,6 @@ use monitor::occlusion::{compute_per_monitor_occlusion, AppRules, OcclusionResul
 use monitor::power::{PowerEvent, PowerWatcher};
 use monitor::{evaluate_eco_state, WinEventWatcher, WM_OCCLUSION_DIRTY};
 use player::gpu::GpuContext;
-use player::presenter::SpanSlice;
 use player::worker::MonitorPlayer;
 use player::{current_working_set_mb, set_eco_qos, PlaybackState};
 use tray::{
@@ -436,35 +435,6 @@ fn run_daemon() {
     }
 }
 
-fn compute_span_slices(
-    monitors: &[MonitorDescriptor],
-    mode: MultiMonitorMode,
-) -> Vec<SpanSlice> {
-    if mode != MultiMonitorMode::Span || monitors.len() <= 1 {
-        return vec![SpanSlice::default(); monitors.len()];
-    }
-    let min_l = monitors.iter().map(|m| m.rect.left).min().unwrap_or(0);
-    let min_t = monitors.iter().map(|m| m.rect.top).min().unwrap_or(0);
-    let max_r = monitors.iter().map(|m| m.rect.right).max().unwrap_or(1);
-    let max_b = monitors.iter().map(|m| m.rect.bottom).max().unwrap_or(1);
-    let total_w_u32 = (max_r - min_l).max(1) as u32;
-    let total_h_u32 = (max_b - min_t).max(1) as u32;
-    let total_w = total_w_u32 as f32;
-    let total_h = total_h_u32 as f32;
-
-    monitors
-        .iter()
-        .map(|m| SpanSlice {
-            u0: ((m.rect.left - min_l) as f32 / total_w).clamp(0.0, 1.0),
-            v0: ((m.rect.top - min_t) as f32 / total_h).clamp(0.0, 1.0),
-            u1: ((m.rect.right - min_l) as f32 / total_w).clamp(0.0, 1.0),
-            v1: ((m.rect.bottom - min_t) as f32 / total_h).clamp(0.0, 1.0),
-            virtual_w: total_w_u32,
-            virtual_h: total_h_u32,
-        })
-        .collect()
-}
-
 fn build_monitor_slots(
     gpu: &Arc<GpuContext>,
     config: &AppConfig,
@@ -473,7 +443,6 @@ fn build_monitor_slots(
 ) -> (DesktopTopology, Vec<MonitorSlot>) {
     let anchor = probe_desktop_anchor();
     let monitors = enumerate_monitors();
-    let slices = compute_span_slices(&monitors, config.multi_monitor_mode);
     let mut slots = Vec::with_capacity(monitors.len());
 
     let initial_state = if config.manual_paused {
@@ -482,12 +451,11 @@ fn build_monitor_slots(
         PlaybackState::Active
     };
 
-    for (i, desc) in monitors.into_iter().enumerate() {
+    for desc in monitors {
         if let Ok(host) = WallpaperHostWindow::create(&anchor, &desc) {
             let video = config
                 .video_for_monitor(&desc.device_name, system_dark)
                 .to_string();
-            let slice = slices.get(i).copied().unwrap_or_default();
             let player = MonitorPlayer::spawn(
                 Arc::clone(gpu),
                 host.hwnd,
@@ -497,7 +465,6 @@ fn build_monitor_slots(
                 desc.height() as u32,
                 video,
                 config.scale_mode,
-                slice,
                 config.dim_percent,
                 initial_state,
                 config.fps_cap,
@@ -739,24 +706,20 @@ impl DaemonState {
             return;
         }
 
-        let descs: Vec<MonitorDescriptor> = self.slots.iter().map(|s| s.desc.clone()).collect();
-        let slices = compute_span_slices(&descs, self.config.multi_monitor_mode);
         let state = if self.config.manual_paused {
             PlaybackState::Paused
         } else {
             PlaybackState::Active
         };
 
-        for (i, slot) in self.slots.iter().enumerate() {
+        for slot in &self.slots {
             let video = self
                 .config
                 .video_for_monitor(&slot.desc.device_name, self.system_dark)
                 .to_string();
-            let slice = slices.get(i).copied().unwrap_or_default();
             slot.player.update(
                 video,
                 self.config.scale_mode,
-                slice,
                 self.config.dim_percent,
                 state,
                 self.config.fps_cap,
@@ -808,7 +771,6 @@ impl DaemonState {
             return;
         }
 
-        let slices = compute_span_slices(&monitors, self.config.multi_monitor_mode);
         let state = if self.config.manual_paused {
             PlaybackState::Paused
         } else {
@@ -816,7 +778,7 @@ impl DaemonState {
         };
 
         let mut any_changed = false;
-        for (i, (slot, new_desc)) in self.slots.iter_mut().zip(monitors.into_iter()).enumerate() {
+        for (slot, new_desc) in self.slots.iter_mut().zip(monitors.into_iter()) {
             let geom_changed = slot.desc.rect.left != new_desc.rect.left
                 || slot.desc.rect.top != new_desc.rect.top
                 || slot.desc.rect.right != new_desc.rect.right
@@ -837,11 +799,9 @@ impl DaemonState {
                 .config
                 .video_for_monitor(&slot.desc.device_name, self.system_dark)
                 .to_string();
-            let slice = slices.get(i).copied().unwrap_or_default();
             slot.player.update(
                 video,
                 self.config.scale_mode,
-                slice,
                 self.config.dim_percent,
                 state,
                 self.config.fps_cap,

@@ -37,31 +37,6 @@ use super::RenderPath;
 
 const COMPOSITIONOBJECT_ALL_ACCESS: u32 = 0x0003;
 
-/// Normalized sub-region of the virtual desktop owned by one monitor (used in `Span` mode).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SpanSlice {
-    pub u0: f32,
-    pub v0: f32,
-    pub u1: f32,
-    pub v1: f32,
-    /// Total combined virtual desktop pixel size across spanned monitors (0 = single monitor).
-    pub virtual_w: u32,
-    pub virtual_h: u32,
-}
-
-impl Default for SpanSlice {
-    fn default() -> Self {
-        Self {
-            u0: 0.0,
-            v0: 0.0,
-            u1: 1.0,
-            v1: 1.0,
-            virtual_w: 0,
-            virtual_h: 0,
-        }
-    }
-}
-
 struct DecodeSwapChainState {
     surface_handle: HANDLE,
     swapchain: IDXGIDecodeSwapChain,
@@ -73,7 +48,6 @@ struct DecodeSwapChainState {
     dst_w: u32,
     dst_h: u32,
     scale_mode: ScaleMode,
-    span_slice: SpanSlice,
 }
 
 impl Drop for DecodeSwapChainState {
@@ -97,7 +71,6 @@ struct Nv12DirectState {
     dst_w: u32,
     dst_h: u32,
     scale_mode: ScaleMode,
-    span_slice: SpanSlice,
 }
 
 impl Drop for Nv12DirectState {
@@ -143,7 +116,6 @@ pub struct DirectCompPresenter {
     dst_w: u32,
     dst_h: u32,
     scale_mode: ScaleMode,
-    span_slice: SpanSlice,
     dim_percent: u8,
     pending_fade_in: bool,
     fade_started_at: Option<Instant>,
@@ -184,7 +156,6 @@ impl DirectCompPresenter {
                 dst_w: dst_w.max(2),
                 dst_h: dst_h.max(2),
                 scale_mode,
-                span_slice: SpanSlice::default(),
                 dim_percent: 0,
                 pending_fade_in: true,
                 fade_started_at: None,
@@ -204,14 +175,6 @@ impl DirectCompPresenter {
     pub fn set_scale_mode(&mut self, mode: ScaleMode) {
         if self.scale_mode != mode {
             self.scale_mode = mode;
-            self.decode_sc = None;
-            self.nv12_direct = None;
-        }
-    }
-
-    pub fn set_span_slice(&mut self, slice: SpanSlice) {
-        if self.span_slice != slice {
-            self.span_slice = slice;
             self.decode_sc = None;
             self.nv12_direct = None;
         }
@@ -463,7 +426,6 @@ impl DirectCompPresenter {
                     || st.dst_w != self.dst_w
                     || st.dst_h != self.dst_h
                     || st.scale_mode != self.scale_mode
-                    || st.span_slice != self.span_slice
             }
         };
 
@@ -503,7 +465,6 @@ impl DirectCompPresenter {
                     self.dst_w,
                     self.dst_h,
                     self.scale_mode,
-                    self.span_slice,
                     true,
                 );
 
@@ -526,7 +487,6 @@ impl DirectCompPresenter {
                     dst_w: self.dst_w,
                     dst_h: self.dst_h,
                     scale_mode: self.scale_mode,
-                    span_slice: self.span_slice,
                 });
             }
         }
@@ -553,7 +513,6 @@ impl DirectCompPresenter {
             self.dst_w,
             self.dst_h,
             self.scale_mode,
-            self.span_slice,
             true,
         );
         let crop_w = ((src_rect.right - src_rect.left) as u32).max(2);
@@ -569,7 +528,6 @@ impl DirectCompPresenter {
                     || st.dst_w != self.dst_w
                     || st.dst_h != self.dst_h
                     || st.scale_mode != self.scale_mode
-                    || st.span_slice != self.span_slice
             }
         };
 
@@ -643,7 +601,6 @@ impl DirectCompPresenter {
                     dst_w: self.dst_w,
                     dst_h: self.dst_h,
                     scale_mode: self.scale_mode,
-                    span_slice: self.span_slice,
                 });
             }
         }
@@ -770,7 +727,6 @@ impl DirectCompPresenter {
             self.dst_w,
             self.dst_h,
             self.scale_mode,
-            self.span_slice,
             false,
         );
         let out_rect = RECT {
@@ -861,100 +817,14 @@ fn compute_frame_layout(
     dst_w: u32,
     dst_h: u32,
     mode: ScaleMode,
-    span: SpanSlice,
     even_align: bool,
 ) -> (RECT, RECT) {
     let ox = frame.display_offset_x.min(desc.Width.saturating_sub(2));
     let oy = frame.display_offset_y.min(desc.Height.saturating_sub(2));
     let sw = frame.display_width.min(desc.Width.saturating_sub(ox)).max(2);
     let sh = frame.display_height.min(desc.Height.saturating_sub(oy)).max(2);
-    compute_layout_rects_ex(
-        ox,
-        oy,
-        sw,
-        sh,
-        frame.par_num,
-        frame.par_den,
-        dst_w,
-        dst_h,
-        mode,
-        span,
-        even_align,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn compute_layout_rects_ex(
-    offset_x: u32,
-    offset_y: u32,
-    src_w: u32,
-    src_h: u32,
-    par_num: u32,
-    par_den: u32,
-    dst_w: u32,
-    dst_h: u32,
-    mode: ScaleMode,
-    span: SpanSlice,
-    even_align: bool,
-) -> (RECT, RECT) {
-    let ox = offset_x as f64;
-    let oy = offset_y as f64;
-    let sw = src_w.max(2) as f64;
-    let sh = src_h.max(2) as f64;
-    let par = (par_num.max(1) as f64) / (par_den.max(1) as f64);
-    let src_ar = (sw * par) / sh;
-
-    // Multi-monitor Span mode: first compute an aspect-correct Cover viewport across the
-    // combined virtual desktop, then slice this monitor's normalized [u0..u1, v0..v1] region.
-    if span.u0 > 0.001 || span.v0 > 0.001 || span.u1 < 0.999 || span.v1 < 0.999 {
-        let virt_w = if span.virtual_w > 0 {
-            span.virtual_w as f64
-        } else {
-            dst_w as f64 / (span.u1 - span.u0).max(0.01) as f64
-        };
-        let virt_h = if span.virtual_h > 0 {
-            span.virtual_h as f64
-        } else {
-            dst_h as f64 / (span.v1 - span.v0).max(0.01) as f64
-        };
-        let virt_ar = (virt_w / virt_h).max(0.1);
-
-        let (base_x, base_y, base_w, base_h) = if mode == ScaleMode::Stretch {
-            (ox, oy, sw, sh)
-        } else if src_ar > virt_ar {
-            let cw = (sh * virt_ar / par).min(sw);
-            (ox + (sw - cw) * 0.5, oy, cw, sh)
-        } else {
-            let ch = (sw * par / virt_ar).min(sh);
-            (ox, oy + (sh - ch) * 0.5, sw, ch)
-        };
-
-        let mut s = RECT {
-            left: (base_x + span.u0.clamp(0.0, 1.0) as f64 * base_w).round() as i32,
-            top: (base_y + span.v0.clamp(0.0, 1.0) as f64 * base_h).round() as i32,
-            right: (base_x + span.u1.clamp(0.0, 1.0) as f64 * base_w).round() as i32,
-            bottom: (base_y + span.v1.clamp(0.0, 1.0) as f64 * base_h).round() as i32,
-        };
-        let max_r = (offset_x + src_w) as i32;
-        let max_b = (offset_y + src_h) as i32;
-        s.left = s.left.clamp(offset_x as i32, max_r - 2);
-        s.top = s.top.clamp(offset_y as i32, max_b - 2);
-        s.right = s.right.clamp(s.left + 2, max_r);
-        s.bottom = s.bottom.clamp(s.top + 2, max_b);
-
-        let d = RECT {
-            left: 0,
-            top: 0,
-            right: dst_w as i32,
-            bottom: dst_h as i32,
-        };
-        if even_align {
-            align_even(&mut s);
-        }
-        return (s, d);
-    }
-
-    compute_layout_rects_par(offset_x, offset_y, src_w, src_h, par, dst_w, dst_h, mode, even_align)
+    let par = (frame.par_num.max(1) as f64) / (frame.par_den.max(1) as f64);
+    compute_layout_rects_par(ox, oy, sw, sh, par, dst_w, dst_h, mode, even_align)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1108,52 +978,17 @@ mod tests {
     }
 
     #[test]
-    fn span_preserves_aspect_ratio_across_dual_16_9_monitors() {
-        // Spanning a 16:9 (1920x1080) video across dual 1920x1080 monitors (3840x1080 = 32:9):
-        // Must crop vertically to a centered 32:9 strip (y = 270..810) instead of stretching 2x!
-        let right_half = SpanSlice {
-            u0: 0.5,
-            v0: 0.0,
-            u1: 1.0,
-            v1: 1.0,
-            virtual_w: 3840,
-            virtual_h: 1080,
-        };
-        let (src, dst) = compute_layout_rects_ex(
-            0,
-            0,
-            1920,
-            1080,
-            1,
-            1,
-            1920,
-            1080,
-            ScaleMode::Cover,
-            right_half,
-            true,
-        );
-        assert_eq!(src.left, 960);
-        assert_eq!(src.right, 1920);
-        assert_eq!(src.top, 270);
-        assert_eq!(src.bottom, 810);
-        assert_eq!(dst.right, 1920);
-        assert_eq!(dst.bottom, 1080);
-    }
-
-    #[test]
     fn non_square_par_maps_anamorphic_hdv_cleanly() {
         // 1440x1080 with PAR 4:3 has true display aspect ratio 16:9 -> fills 1920x1080 with 0 crop!
-        let (src, dst) = compute_layout_rects_ex(
+        let (src, dst) = compute_layout_rects_par(
             0,
             0,
             1440,
             1080,
-            4,
-            3,
+            4.0 / 3.0,
             1920,
             1080,
             ScaleMode::Cover,
-            SpanSlice::default(),
             true,
         );
         assert_eq!(src.left, 0);
