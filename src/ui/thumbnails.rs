@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
@@ -30,7 +30,6 @@ pub struct ThumbnailLoader {
     req_tx: Sender<String>,
     res_rx: Receiver<ThumbnailImage>,
     requested: HashSet<String>,
-    pub cache: HashMap<String, Option<(u32, u32, Vec<u8>)>>,
 }
 
 impl ThumbnailLoader {
@@ -75,7 +74,6 @@ impl ThumbnailLoader {
             req_tx,
             res_rx,
             requested: HashSet::new(),
-            cache: HashMap::new(),
         }
     }
 
@@ -90,10 +88,6 @@ impl ThumbnailLoader {
     pub fn poll_ready(&mut self) -> Vec<ThumbnailImage> {
         let mut ready = Vec::new();
         while let Ok(img) = self.res_rx.try_recv() {
-            self.cache.insert(
-                img.path.clone(),
-                Some((img.width, img.height, img.bgra.clone())),
-            );
             ready.push(img);
         }
         ready

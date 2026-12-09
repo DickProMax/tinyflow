@@ -242,6 +242,7 @@ fn run_worker_loop(
 
     let mut decoder: Option<VideoDecoder> = None;
     let mut opened_path = String::new();
+    let mut pending_post_open_trim = false;
     let mut next_frame_due = Instant::now();
     let mut fps_window_start = Instant::now();
     let mut fps_frames = 0u32;
@@ -331,15 +332,20 @@ fn run_worker_loop(
         presenter.set_dim_percent(&gpu, cfg.dim_percent);
 
         if decoder.is_none() || opened_path != cfg.video_path {
+            let had_prev_decoder = decoder.is_some();
             decoder = None;
             opened_path.clear();
             failed_path.clear();
             frame_skip_accum = 0.0;
+            if had_prev_decoder {
+                gpu.trim_caches();
+            }
 
             match VideoDecoder::open(&cfg.video_path, &gpu) {
                 Ok(dec) => {
                     opened_path = cfg.video_path.clone();
                     decoder = Some(dec);
+                    pending_post_open_trim = true;
                     presenter.request_fade_in();
                     next_frame_due = Instant::now();
                     fps_window_start = Instant::now();
@@ -444,6 +450,10 @@ fn run_worker_loop(
                         Some(format!("Present error: {e}")),
                     );
                 } else {
+                    if pending_post_open_trim {
+                        pending_post_open_trim = false;
+                        crate::player::trim_working_set();
+                    }
                     consecutive_errors = 0;
                     fps_frames += 1;
                     let elapsed = fps_window_start.elapsed().as_secs_f32();

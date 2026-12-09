@@ -4,6 +4,7 @@ pub mod presenter;
 pub mod transcode;
 pub mod worker;
 
+use windows::Win32::System::Memory::{SetProcessWorkingSetSizeEx, SETPROCESSWORKINGSETSIZEEX_FLAGS};
 use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::{
     GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation,
@@ -91,5 +92,18 @@ pub fn current_working_set_mb() -> f32 {
         } else {
             0.0
         }
+    }
+}
+
+/// Prompts Windows to reclaim unreferenced resident pages from this process's working set
+/// (e.g. after dropping a previous Media Foundation decoder or finishing frame-0 BMP sync).
+pub fn trim_working_set() {
+    unsafe {
+        let _ = SetProcessWorkingSetSizeEx(
+            GetCurrentProcess(),
+            usize::MAX,
+            usize::MAX,
+            SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+        );
     }
 }

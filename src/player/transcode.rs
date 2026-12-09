@@ -29,6 +29,7 @@ pub fn optimize_video_for_eco(input_path: &str) -> Result<PathBuf, String> {
             Err("MFStartup failed".to_string())
         };
         CoUninitialize();
+        crate::player::trim_working_set();
         res
     }
 }

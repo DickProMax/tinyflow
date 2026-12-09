@@ -13,10 +13,6 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_GPU_PREFERENCE_UNSPECIFIED,
 };
 use windows::Win32::Media::MediaFoundation::{IMFDXGIDeviceManager, MFCreateDXGIDeviceManager};
-use windows::Win32::System::Memory::{
-    SetProcessWorkingSetSizeEx, SETPROCESSWORKINGSETSIZEEX_FLAGS,
-};
-use windows::Win32::System::Threading::GetCurrentProcess;
 
 /// Shared GPU + Media Foundation DXGI + DirectComposition context.
 /// Preferentially binds to the lowest-power adapter (iGPU) to keep dGPU in D3cold.
@@ -128,7 +124,19 @@ impl GpuContext {
         unsafe { self.device.GetDeviceRemovedReason().is_err() }
     }
 
-    /// Reclaims cached driver VRAM and trims process working set (called on Hibernate).
+    /// Reclaims unreferenced DXGI/D3D11VA driver caches and trims process working set
+    /// without clearing active pipeline state (safe during video switches and multi-monitor playback).
+    pub fn trim_caches(&self) {
+        unsafe {
+            self.context.Flush();
+            if let Ok(dxgi3) = self.device.cast::<IDXGIDevice3>() {
+                dxgi3.Trim();
+            }
+        }
+        crate::player::trim_working_set();
+    }
+
+    /// Reclaims cached driver VRAM and trims process working set (called on Hibernate / manual Trim).
     pub fn trim_vram(&self) {
         unsafe {
             self.context.ClearState();
@@ -136,12 +144,7 @@ impl GpuContext {
             if let Ok(dxgi3) = self.device.cast::<IDXGIDevice3>() {
                 dxgi3.Trim();
             }
-            let _ = SetProcessWorkingSetSizeEx(
-                GetCurrentProcess(),
-                usize::MAX,
-                usize::MAX,
-                SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
-            );
         }
+        crate::player::trim_working_set();
     }
 }

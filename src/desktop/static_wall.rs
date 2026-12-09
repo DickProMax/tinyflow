@@ -144,6 +144,7 @@ fn sync_first_frames_blocking(
             Err("MFStartup failed".to_string())
         };
         CoUninitialize();
+        crate::player::trim_working_set();
         res
     }
 }
