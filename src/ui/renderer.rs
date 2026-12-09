@@ -4,15 +4,22 @@ use windows::core::{HSTRING, Interface, Result};
 use crate::i18n::Lang;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW,
+    D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
     D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
-    ID2D1SolidColorBrush, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
-    D2D1_BITMAP_PROPERTIES1, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_ROUNDED_RECT, D2D1_UNIT_MODE_DIPS,
+    ID2D1LinearGradientBrush, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
+    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_ROUNDED_RECT, D2D1_UNIT_MODE_DIPS,
 };
+use windows::Foundation::Numerics::Matrix3x2;
+use super::theme::ThemePalette;
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP,
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
@@ -45,7 +52,7 @@ use windows::Win32::Graphics::Dxgi::{
 /// so Windows 11 Mica shines cleanly through the window background.
 pub struct D2DRenderer {
     _d3d: ID3D11Device,
-    _d2d_factory: ID2D1Factory1,
+    d2d_factory: ID2D1Factory1,
     _d2d_device: ID2D1Device,
     pub dc: ID2D1DeviceContext,
     dcomp: IDCompositionDevice,
@@ -187,7 +194,7 @@ impl D2DRenderer {
 
             let mut renderer = Self {
                 _d3d: d3d,
-                _d2d_factory: d2d_factory,
+                d2d_factory,
                 _d2d_device: d2d_device,
                 dc,
                 dcomp,
@@ -350,6 +357,305 @@ impl D2DRenderer {
         }
     }
 
+    /// Frosted glass fill + top specular catchlight (border drawn separately by caller).
+    pub fn fill_glass(&self, rect: D2D_RECT_F, radius: f32, bg: D2D1_COLOR_F, rim: D2D1_COLOR_F) {
+        self.fill_round_rect(rect, radius, bg);
+        let inset = radius.max(6.0);
+        if rect.right - rect.left > inset * 2.0 + 4.0 {
+            self.draw_line(
+                rect.left + inset,
+                rect.top + 0.75,
+                rect.right - inset,
+                rect.top + 0.75,
+                rim,
+                1.0,
+            );
+        }
+    }
+
+    fn make_linear_gradient(
+        &self,
+        start: D2D_POINT_2F,
+        end: D2D_POINT_2F,
+        stops: &[D2D1_GRADIENT_STOP],
+    ) -> Option<ID2D1LinearGradientBrush> {
+        unsafe {
+            let col = ID2D1RenderTarget::CreateGradientStopCollection(
+                &self.dc,
+                stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            )
+            .ok()?;
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: start,
+                endPoint: end,
+            };
+            self.dc.CreateLinearGradientBrush(&props, None, &col).ok()
+        }
+    }
+
+    /// Fills a rounded pill/button with a subtle diagonal Hydro-Flow gradient (sapphire/azure -> aqua-mint).
+    pub fn fill_round_rect_gradient(
+        &self,
+        rect: D2D_RECT_F,
+        radius: f32,
+        c0: D2D1_COLOR_F,
+        c1: D2D1_COLOR_F,
+    ) {
+        let stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: c0,
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: c1,
+            },
+        ];
+        if let Some(grad) = self.make_linear_gradient(
+            D2D_POINT_2F {
+                x: rect.left,
+                y: rect.bottom,
+            },
+            D2D_POINT_2F {
+                x: rect.right,
+                y: rect.top,
+            },
+            &stops,
+        ) {
+            let rr = D2D1_ROUNDED_RECT {
+                rect,
+                radiusX: radius,
+                radiusY: radius,
+            };
+            unsafe {
+                self.dc.FillRoundedRectangle(&rr, &grad);
+            }
+        } else {
+            self.fill_round_rect(rect, radius, c0);
+        }
+    }
+
+    pub fn draw_gradient_line(
+        &self,
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        c0: D2D1_COLOR_F,
+        c1: D2D1_COLOR_F,
+        width: f32,
+    ) {
+        let stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: c0,
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: c1,
+            },
+        ];
+        if let Some(grad) = self.make_linear_gradient(
+            D2D_POINT_2F { x: x1, y: y1 },
+            D2D_POINT_2F { x: x2, y: y2 },
+            &stops,
+        ) {
+            unsafe {
+                self.dc.DrawLine(
+                    D2D_POINT_2F { x: x1, y: y1 },
+                    D2D_POINT_2F { x: x2, y: y2 },
+                    &grad,
+                    width,
+                    None,
+                );
+            }
+        } else {
+            self.draw_line(x1, y1, x2, y2, c0, width);
+        }
+    }
+
+    /// Renders a subtle atmospheric Hydro-Fluent backdrop (ocean mist wash + two delicate sweeping
+    /// flowing-water ribbons echoing the TinyFlow icon) cleanly over Windows 11 Mica.
+    pub fn draw_ambient_flow_backdrop(&self, w: f32, h: f32, header_h: f32, p: &ThemePalette) {
+        // 1. Ultra-soft top-to-bottom ocean atmospheric wash (keeps Win11 Mica alive underneath)
+        let wash_h = (h * 0.48).clamp(160.0, 280.0);
+        let wash_stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: p.bg_wash_top,
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.55,
+                color: p.bg_wash_mid,
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: D2D1_COLOR_F {
+                    r: p.bg_wash_mid.r,
+                    g: p.bg_wash_mid.g,
+                    b: p.bg_wash_mid.b,
+                    a: 0.0,
+                },
+            },
+        ];
+        if let Some(grad) = self.make_linear_gradient(
+            D2D_POINT_2F { x: 0.0, y: 0.0 },
+            D2D_POINT_2F { x: w * 0.35, y: wash_h },
+            &wash_stops,
+        ) {
+            unsafe {
+                self.dc.FillRectangle(
+                    &D2D_RECT_F {
+                        left: 0.0,
+                        top: 0.0,
+                        right: w,
+                        bottom: wash_h,
+                    },
+                    &grad,
+                );
+            }
+        }
+
+        // 2. Frosted header glass strip
+        unsafe {
+            self.brush.SetColor(&p.header_bg);
+            self.dc.FillRectangle(
+                &D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: w,
+                    bottom: header_h,
+                },
+                &self.brush,
+            );
+        }
+
+        // 3. Two whisper-subtle sweeping liquid S-wave ribbons behind the header echoing the icon
+        let wave_alpha_1 = if p.dark { 0.085 } else { 0.07 };
+        let wave_alpha_2 = if p.dark { 0.055 } else { 0.045 };
+        self.draw_ambient_wave_stroke(
+            w,
+            header_h * 0.72,
+            header_h * 0.24,
+            D2D1_COLOR_F {
+                a: wave_alpha_1,
+                ..p.accent_start
+            },
+            D2D1_COLOR_F {
+                a: wave_alpha_1 * 1.15,
+                ..p.accent_end
+            },
+            18.0,
+        );
+        self.draw_ambient_wave_stroke(
+            w,
+            header_h * 0.92,
+            header_h * 0.44,
+            D2D1_COLOR_F {
+                a: wave_alpha_2,
+                ..p.accent_end
+            },
+            D2D1_COLOR_F {
+                a: wave_alpha_2,
+                ..p.accent_start
+            },
+            11.0,
+        );
+
+        // 4. Signature luminous ocean-to-mint flow hairline under the header bar
+        let line_stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: D2D1_COLOR_F {
+                    a: if p.dark { 0.55 } else { 0.42 },
+                    ..p.accent_start
+                },
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.35,
+                color: D2D1_COLOR_F {
+                    a: if p.dark { 0.48 } else { 0.36 },
+                    ..p.accent_end
+                },
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: p.divider,
+            },
+        ];
+        if let Some(grad) = self.make_linear_gradient(
+            D2D_POINT_2F { x: 0.0, y: header_h },
+            D2D_POINT_2F { x: w, y: header_h },
+            &line_stops,
+        ) {
+            unsafe {
+                self.dc.DrawLine(
+                    D2D_POINT_2F { x: 0.0, y: header_h },
+                    D2D_POINT_2F { x: w, y: header_h },
+                    &grad,
+                    1.25,
+                    None,
+                );
+            }
+        }
+    }
+
+    fn draw_ambient_wave_stroke(
+        &self,
+        w: f32,
+        y_left: f32,
+        y_right: f32,
+        c0: D2D1_COLOR_F,
+        c1: D2D1_COLOR_F,
+        stroke_w: f32,
+    ) {
+        unsafe {
+            let Ok(path) = self.d2d_factory.CreatePathGeometry() else {
+                return;
+            };
+            let Ok(sink) = path.Open() else {
+                return;
+            };
+            sink.BeginFigure(D2D_POINT_2F { x: -16.0, y: y_left }, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F {
+                    x: w * 0.28,
+                    y: y_left - 24.0,
+                },
+                point2: D2D_POINT_2F {
+                    x: w * 0.62,
+                    y: y_right + 22.0,
+                },
+                point3: D2D_POINT_2F {
+                    x: w + 16.0,
+                    y: y_right,
+                },
+            });
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            let _ = sink.Close();
+
+            let stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: c0,
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: c1,
+                },
+            ];
+            if let Some(grad) = self.make_linear_gradient(
+                D2D_POINT_2F { x: 0.0, y: y_left },
+                D2D_POINT_2F { x: w, y: y_right },
+                &stops,
+            ) {
+                self.dc.DrawGeometry(&path, &grad, stroke_w, None);
+            }
+        }
+    }
+
     pub fn stroke_round_rect(
         &self,
         rect: D2D_RECT_F,
@@ -429,11 +735,61 @@ impl D2DRenderer {
         }
     }
 
-    pub fn draw_thumbnail(&self, path: &str, dst: D2D_RECT_F) -> bool {
+    /// Draws an uncropped square/logo bitmap with crisp high-quality cubic filtering.
+    pub fn draw_bitmap_fit(&self, key: &str, dst: D2D_RECT_F) -> bool {
+        let Some(bmp) = self.bitmaps.get(key) else {
+            return false;
+        };
+        unsafe {
+            self.dc.DrawBitmap(
+                bmp,
+                Some(&dst),
+                1.0,
+                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                None,
+                None,
+            );
+        }
+        true
+    }
+
+    /// Draws a cover-cropped video thumbnail clipped cleanly to a true rounded rectangle,
+    /// overlaid with a smooth vertical deep-ocean bottom gradient scrim for crisp filename legibility.
+    pub fn draw_thumbnail_rounded(
+        &self,
+        path: &str,
+        dst: D2D_RECT_F,
+        radius: f32,
+        hovered: bool,
+    ) -> bool {
         let Some(bmp) = self.bitmaps.get(path) else {
             return false;
         };
         unsafe {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: dst,
+                radiusX: radius,
+                radiusY: radius,
+            };
+            let mask = self.d2d_factory.CreateRoundedRectangleGeometry(&rr).ok();
+            let pushed = if let Some(ref geo) = mask {
+                let params = D2D1_LAYER_PARAMETERS1 {
+                    contentBounds: dst,
+                    geometricMask: std::mem::ManuallyDrop::new(Some(geo.clone().into())),
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: Matrix3x2::identity(),
+                    opacity: 1.0,
+                    opacityBrush: std::mem::ManuallyDrop::new(None),
+                    layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                };
+                self.dc.PushLayer(&params, None);
+                let _ = std::mem::ManuallyDrop::into_inner(params.geometricMask);
+                let _ = std::mem::ManuallyDrop::into_inner(params.opacityBrush);
+                true
+            } else {
+                false
+            };
+
             let size = bmp.GetSize();
             let sw = size.width.max(1.0);
             let sh = size.height.max(1.0);
@@ -442,7 +798,6 @@ impl D2DRenderer {
             let sar = sw / sh;
             let dar = dw / dh;
 
-            // Cover crop thumbnail cleanly into 16:9 card slot
             let src = if sar > dar {
                 let cw = sh * dar;
                 let x = (sw - cw) * 0.5;
@@ -471,6 +826,63 @@ impl D2DRenderer {
                 Some(&src),
                 None,
             );
+
+            // Smooth vertical ocean-slate bottom fade scrim (replaces harsh solid rectangle)
+            let scrim_top = (dst.bottom - 44.0).max(dst.top);
+            let scrim_stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: D2D1_COLOR_F {
+                        r: 0.02,
+                        g: 0.06,
+                        b: 0.12,
+                        a: 0.0,
+                    },
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.52,
+                    color: D2D1_COLOR_F {
+                        r: 0.02,
+                        g: 0.06,
+                        b: 0.12,
+                        a: if hovered { 0.62 } else { 0.48 },
+                    },
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: D2D1_COLOR_F {
+                        r: 0.02,
+                        g: 0.05,
+                        b: 0.11,
+                        a: if hovered { 0.88 } else { 0.78 },
+                    },
+                },
+            ];
+            if let Some(grad) = self.make_linear_gradient(
+                D2D_POINT_2F {
+                    x: dst.left,
+                    y: scrim_top,
+                },
+                D2D_POINT_2F {
+                    x: dst.left,
+                    y: dst.bottom,
+                },
+                &scrim_stops,
+            ) {
+                self.dc.FillRectangle(
+                    &D2D_RECT_F {
+                        left: dst.left,
+                        top: scrim_top,
+                        right: dst.right,
+                        bottom: dst.bottom,
+                    },
+                    &grad,
+                );
+            }
+
+            if pushed {
+                self.dc.PopLayer();
+            }
         }
         true
     }

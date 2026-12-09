@@ -58,8 +58,8 @@ const DEFAULT_W_DIP: i32 = 780;
 const DEFAULT_H_DIP: i32 = 560;
 const MIN_W_DIP: i32 = 680;
 const MIN_H_DIP: i32 = 460;
-const HEADER_H: f32 = 46.0;
-const STATUS_BAR_H: f32 = 28.0;
+const HEADER_H: f32 = 50.0;
+const STATUS_BAR_H: f32 = 30.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -1035,10 +1035,10 @@ impl SettingsApp {
 
         self.hits.clear();
         self.renderer.begin_frame();
+        self.renderer
+            .draw_ambient_flow_backdrop(w, h, HEADER_H, &self.palette);
 
         self.draw_header(w);
-        self.renderer
-            .draw_line(0.0, HEADER_H, w, HEADER_H, self.palette.divider, 1.0);
 
         let clip = D2D_RECT_F {
             left: 0.0,
@@ -1091,34 +1091,45 @@ impl SettingsApp {
         let p = self.palette;
         let s = tr(self.lang);
 
-        // Left: Edge-inspired flowing-water brand icon + title + version pill
-        let logo_rc = rect(16.0, 12.0, 38.0, 34.0);
-        if !self.renderer.draw_thumbnail(BRAND_ICON_KEY, logo_rc) {
+        // Left: Edge-inspired flowing-water brand icon with subtle aqua halo + title + hydro version pill
+        self.renderer.fill_circle(
+            28.0,
+            HEADER_H * 0.5,
+            14.5,
+            D2D1_COLOR_F {
+                a: if p.dark { 0.14 } else { 0.11 },
+                ..p.accent_end
+            },
+        );
+        let logo_rc = rect(16.0, 13.0, 40.0, 37.0);
+        if !self.renderer.draw_bitmap_fit(BRAND_ICON_KEY, logo_rc) {
             self.renderer
-                .fill_circle(27.0, HEADER_H * 0.5, 6.5, p.accent);
+                .fill_circle(28.0, HEADER_H * 0.5, 7.0, p.accent);
         }
         self.renderer.draw_text(
             "TinyFlow",
-            rect(44.0, 0.0, 120.0, HEADER_H),
+            rect(46.0, 0.0, 122.0, HEADER_H),
             &self.renderer.font_title,
             p.text_primary,
             false,
             false,
             true,
         );
-        let ver_rc = rect(118.0, 15.0, 160.0, 31.0);
-        self.renderer.fill_round_rect(ver_rc, 5.0, p.control_bg);
+        let ver_rc = rect(119.0, 16.0, 162.0, 34.0);
+        self.renderer.fill_round_rect(ver_rc, 6.0, p.mint_soft);
+        self.renderer
+            .stroke_round_rect(ver_rc, 6.0, p.mint_border, 0.8);
         self.renderer.draw_text(
             &format!("v{}", APP_VERSION),
             ver_rc,
             &self.renderer.font_caption,
-            p.text_secondary,
+            p.mint_text,
             true,
             false,
             true,
         );
 
-        // Center: compact 3-tab Fluent pill switcher
+        // Center: frosted ocean-glass 3-tab Fluent pill switcher
         let tabs = [
             (Tab::Wallpapers, s.tab_wallpapers),
             (Tab::EcoPlayback, s.tab_eco),
@@ -1126,11 +1137,12 @@ impl SettingsApp {
         ];
         let tab_w = 104.0;
         let rail_w = tab_w * 3.0 + 6.0;
-        let rail_x = ((w - rail_w) * 0.5).clamp(168.0, (w - rail_w - 190.0).max(168.0));
-        let rail_rc = rect(rail_x, 8.0, rail_x + rail_w, HEADER_H - 8.0);
-        self.renderer.fill_round_rect(rail_rc, 8.0, p.control_bg);
+        let rail_x = ((w - rail_w) * 0.5).clamp(170.0, (w - rail_w - 190.0).max(170.0));
+        let rail_rc = rect(rail_x, 8.5, rail_x + rail_w, HEADER_H - 8.5);
         self.renderer
-            .stroke_round_rect(rail_rc, 8.0, p.card_border, 1.0);
+            .fill_glass(rail_rc, 9.5, p.card_bg, p.glass_rim);
+        self.renderer
+            .stroke_round_rect(rail_rc, 9.5, p.card_border, 1.0);
 
         for (i, (tab, label)) in tabs.iter().enumerate() {
             let tx = rail_x + 3.0 + i as f32 * tab_w;
@@ -1139,7 +1151,7 @@ impl SettingsApp {
             let hov = pt_in_rect(self.mouse_x, self.mouse_y, trc);
 
             if active {
-                self.renderer.fill_round_rect(trc, 6.0, p.accent);
+                self.renderer.fill_round_rect_gradient(trc, 6.0, p.accent_start, p.accent_end);
                 self.renderer.draw_text(
                     label,
                     trc,
@@ -1274,7 +1286,7 @@ impl SettingsApp {
 
         // Row 1: Monitor selector + 2-mode MultiMonitor selector (Clone / Independent) + Import
         let bar_rc = rect(x, y, x + w, y + 42.0);
-        self.renderer.fill_round_rect(bar_rc, 8.0, p.card_bg);
+        self.renderer.fill_glass(bar_rc, 8.0, p.card_bg, p.glass_rim);
         self.renderer
             .stroke_round_rect(bar_rc, 8.0, p.card_border, 1.0);
 
@@ -1313,10 +1325,10 @@ impl SettingsApp {
                 self.renderer.fill_round_rect(
                     mrc,
                     6.0,
-                    if sel { p.nav_selected } else { p.control_bg },
+                    if sel { p.mint_soft } else { p.control_bg },
                 );
                 if sel {
-                    self.renderer.stroke_round_rect(mrc, 6.0, p.accent, 1.4);
+                    self.renderer.stroke_round_rect(mrc, 6.0, p.accent, 1.3);
                 }
                 self.renderer
                     .fill_circle(mx + 12.0, y + 21.0, 3.8, state_color(&p, &m.state));
@@ -1356,7 +1368,7 @@ impl SettingsApp {
             let active = self.config.multi_monitor_mode == *mval;
             let hov = pt_in_rect(self.mouse_x, self.mouse_y, brc);
             if active {
-                self.renderer.fill_round_rect(brc, 6.0, p.accent);
+                self.renderer.fill_round_rect_gradient(brc, 6.0, p.accent_start, p.accent_end);
                 self.renderer.draw_text(
                     mlbl,
                     brc,
@@ -1404,7 +1416,7 @@ impl SettingsApp {
         // Compact Active Wallpaper Actions Bar (Set Light / Set Dark / Eco Optimize) when a video is active
         if !active_path.is_empty() && !lib.is_empty() {
             let act_rc = rect(x, y, x + w, y + 34.0);
-            self.renderer.fill_round_rect(act_rc, 7.0, p.card_bg);
+            self.renderer.fill_glass(act_rc, 7.0, p.card_bg, p.glass_rim);
             self.renderer
                 .stroke_round_rect(act_rc, 7.0, p.card_border, 1.0);
 
@@ -1502,12 +1514,12 @@ impl SettingsApp {
                 tabs_h
             };
             let grp_rc = rect(x, y, x + w, y + grp_h);
-            self.renderer.fill_round_rect(grp_rc, 8.0, p.card_bg);
+            self.renderer.fill_glass(grp_rc, 8.0, p.card_bg, p.glass_rim);
             self.renderer.stroke_round_rect(
                 grp_rc,
                 8.0,
                 if self.editing_group && has_active_group {
-                    rgba(20, 184, 166, 0.92)
+                    p.mint_border
                 } else {
                     p.card_border
                 },
@@ -1540,7 +1552,7 @@ impl SettingsApp {
                 let brc = rect(cx_tab, cy_tab, cx_tab + cw, cy_tab + 23.0);
                 let hov = pt_in_rect(self.mouse_x, self.mouse_y, brc);
                 if is_sel {
-                    self.renderer.fill_round_rect(brc, 6.0, p.accent);
+                    self.renderer.fill_round_rect_gradient(brc, 6.0, p.accent_start, p.accent_end);
                     self.renderer.draw_text(
                         &lbl,
                         brc,
@@ -1555,22 +1567,19 @@ impl SettingsApp {
                         brc,
                         6.0,
                         if hov {
-                            rgba(20, 184, 166, 0.24)
+                            p.mint_soft
                         } else {
-                            rgba(20, 184, 166, 0.12)
+                            p.mint_soft
                         },
                     );
                     self.renderer
-                        .stroke_round_rect(brc, 6.0, rgba(20, 184, 166, 0.78), 1.0);
+                        .stroke_round_rect(brc, 6.0, p.mint_border, 1.0);
                     self.renderer.draw_text(
                         &lbl,
                         brc,
                         &self.renderer.font_caption,
-                        if p.dark {
-                            rgba(94, 234, 212, 1.0)
-                        } else {
-                            rgba(13, 148, 136, 1.0)
-                        },
+                        p.mint_text,
+
                         true,
                         false,
                         true,
@@ -1616,7 +1625,7 @@ impl SettingsApp {
                     let active = self.config.playlist_order == *oval;
                     let hov = pt_in_rect(self.mouse_x, self.mouse_y, brc);
                     if active {
-                        self.renderer.fill_round_rect(brc, 6.0, p.accent);
+                        self.renderer.fill_round_rect_gradient(brc, 6.0, p.accent_start, p.accent_end);
                         self.renderer.draw_text(
                             olbl,
                             brc,
@@ -1666,20 +1675,26 @@ impl SettingsApp {
                 let edit_rc = rect(edit_l, r2y + 5.0, edit_l + edit_w, r2y + 29.0);
                 let edit_hov = pt_in_rect(self.mouse_x, self.mouse_y, edit_rc);
                 if self.editing_group {
-                    self.renderer.fill_round_rect(
-                        edit_rc,
-                        6.0,
-                        if edit_hov {
-                            rgba(13, 148, 136, 1.0)
-                        } else {
-                            rgba(20, 184, 166, 0.95)
-                        },
-                    );
+                    if edit_hov {
+                        self.renderer.fill_round_rect_gradient(
+                            edit_rc,
+                            6.0,
+                            p.accent_hover_start,
+                            p.accent_hover_end,
+                        );
+                    } else {
+                        self.renderer.fill_round_rect_gradient(
+                            edit_rc,
+                            6.0,
+                            p.mint_start,
+                            p.mint_end,
+                        );
+                    }
                     self.renderer.draw_text(
                         s.btn_group_done,
                         edit_rc,
                         &self.renderer.font_caption,
-                        rgba(255, 255, 255, 1.0),
+                        p.mint_on_fill,
                         true,
                         false,
                         true,
@@ -1787,7 +1802,7 @@ impl SettingsApp {
                     let active = self.config.playlist_interval_mins == *tval;
                     let hov = pt_in_rect(self.mouse_x, self.mouse_y, brc);
                     if active {
-                        self.renderer.fill_round_rect(brc, 6.0, p.accent);
+                        self.renderer.fill_round_rect_gradient(brc, 6.0, p.accent_start, p.accent_end);
                         self.renderer.draw_text(
                             tlbl,
                             brc,
@@ -1833,11 +1848,8 @@ impl SettingsApp {
                 let (strip_text, strip_color) = if group_videos.is_empty() {
                     (
                         s.tip_group_pick_order.to_string(),
-                        if p.dark {
-                            rgba(94, 234, 212, 0.95)
-                        } else {
-                            rgba(13, 148, 136, 1.0)
-                        },
+                        p.mint_text,
+
                     )
                 } else {
                     let parts: Vec<String> = group_videos
@@ -1859,11 +1871,8 @@ impl SettingsApp {
                     (
                         format!("{}{}", prefix, parts.join("  →  ")),
                         if self.editing_group {
-                            if p.dark {
-                                rgba(94, 234, 212, 0.95)
-                            } else {
-                                rgba(13, 148, 136, 1.0)
-                            }
+                            p.mint_text
+
                         } else {
                             p.text_secondary
                         },
@@ -1886,7 +1895,7 @@ impl SettingsApp {
         if lib.is_empty() {
             // First-run 3-step onboarding dropzone
             let card = rect(x, y, x + w, y + 216.0);
-            self.renderer.fill_round_rect(card, 10.0, p.card_bg);
+            self.renderer.fill_glass(card, 10.0, p.card_bg, p.glass_rim);
             self.renderer
                 .stroke_round_rect(card, 10.0, p.control_border, 1.2);
             self.renderer.draw_text(
@@ -1980,10 +1989,11 @@ impl SettingsApp {
                     && self.config.dark_video_path.eq_ignore_ascii_case(path);
                 let hovered = pt_in_rect(self.mouse_x, self.mouse_y, crc);
 
-                let inner = rect(cx + 2.0, cy + 2.0, cx + card_w - 2.0, cy + card_h - 2.0);
+                let inner = rect(cx + 1.5, cy + 1.5, cx + card_w - 1.5, cy + card_h - 1.5);
+                let mut drew_thumb = false;
                 if is_missing {
                     self.renderer
-                        .fill_round_rect(inner, 6.0, rgba(220, 38, 38, if p.dark { 0.14 } else { 0.09 }));
+                        .fill_round_rect(inner, 7.5, rgba(220, 38, 38, if p.dark { 0.14 } else { 0.09 }));
                     self.renderer.draw_text(
                         s.badge_missing,
                         rect(inner.left + 8.0, inner.top + 8.0, inner.right - 8.0, inner.bottom - 26.0),
@@ -1993,8 +2003,10 @@ impl SettingsApp {
                         false,
                         true,
                     );
-                } else if !self.renderer.draw_thumbnail(path, inner) {
-                    self.renderer.fill_round_rect(inner, 6.0, p.control_bg);
+                } else if self.renderer.draw_thumbnail_rounded(path, inner, 7.5, hovered) {
+                    drew_thumb = true;
+                } else {
+                    self.renderer.fill_glass(inner, 7.5, p.card_bg, p.glass_rim);
                     self.renderer.draw_text(
                         s.loading_thumb,
                         inner,
@@ -2006,13 +2018,15 @@ impl SettingsApp {
                     );
                 }
 
-                // Bottom frosted dark scrim for crisp filename legibility
-                let scrim = rect(cx + 2.0, cy + card_h - 28.0, cx + card_w - 2.0, cy + card_h - 2.0);
-                self.renderer.fill_round_rect(
-                    scrim,
-                    4.0,
-                    rgba(8, 12, 18, if hovered { 0.80 } else { 0.66 }),
-                );
+                // Fallback bottom scrim only when thumbnail bitmap isn't loaded yet
+                if !drew_thumb {
+                    let scrim = rect(cx + 2.0, cy + card_h - 28.0, cx + card_w - 2.0, cy + card_h - 2.0);
+                    self.renderer.fill_round_rect(
+                        scrim,
+                        5.0,
+                        rgba(6, 16, 30, if hovered { 0.80 } else { 0.66 }),
+                    );
+                }
 
                 let fname = Path::new(path)
                     .file_name()
@@ -2033,7 +2047,7 @@ impl SettingsApp {
                 if is_active {
                     let bw = 48.0;
                     let badge = rect(bx, cy + 8.0, bx + bw, cy + 25.0);
-                    self.renderer.fill_round_rect(badge, 4.0, p.accent);
+                    self.renderer.fill_round_rect_gradient(badge, 4.0, p.accent_start, p.accent_end);
                     self.renderer.draw_text(
                         s.badge_active,
                         badge,
@@ -2077,17 +2091,29 @@ impl SettingsApp {
                     );
                 }
 
+                if is_active && !is_missing {
+                    let glow_rc = rect(crc.left - 1.5, crc.top - 1.5, crc.right + 1.5, crc.bottom + 1.5);
+                    self.renderer.stroke_round_rect(
+                        glow_rc,
+                        9.5,
+                        D2D1_COLOR_F {
+                            a: if p.dark { 0.28 } else { 0.22 },
+                            ..p.accent_end
+                        },
+                        2.5,
+                    );
+                }
                 self.renderer.stroke_round_rect(
                     crc,
-                    7.0,
+                    8.5,
                     if is_missing {
                         p.danger
                     } else if self.editing_group && group_order.is_some() {
-                        rgba(20, 184, 166, 0.98)
+                        p.mint_border
                     } else if is_active {
                         p.accent
                     } else if group_order.is_some() {
-                        rgba(20, 184, 166, 0.88)
+                        p.mint_border
                     } else if hovered {
                         p.control_border
                     } else {
@@ -2116,20 +2142,26 @@ impl SettingsApp {
                     let grp_hov = pt_in_rect(self.mouse_x, self.mouse_y, grp_rc);
                     if let Some(ord) = group_order {
                         let lbl = format!("✓ #{}", ord);
-                        self.renderer.fill_round_rect(
-                            grp_rc,
-                            5.0,
-                            if grp_hov {
-                                rgba(13, 148, 136, 1.0)
-                            } else {
-                                rgba(20, 184, 166, 0.94)
-                            },
-                        );
+                        if grp_hov {
+                            self.renderer.fill_round_rect_gradient(
+                                grp_rc,
+                                5.0,
+                                p.accent_hover_start,
+                                p.accent_hover_end,
+                            );
+                        } else {
+                            self.renderer.fill_round_rect_gradient(
+                                grp_rc,
+                                5.0,
+                                p.mint_start,
+                                p.mint_end,
+                            );
+                        }
                         self.renderer.draw_text(
                             &lbl,
                             grp_rc,
                             &self.renderer.font_caption,
-                            rgba(255, 255, 255, 1.0),
+                            p.mint_on_fill,
                             true,
                             false,
                             true,
@@ -2236,7 +2268,7 @@ impl SettingsApp {
         // Section 1: Display, Color & Pacing (4 rows)
         y = self.draw_section_label(x, y, w, s.sec_playback);
         let grp1 = rect(x, y, x + w, y + row_h * 4.0);
-        self.renderer.fill_round_rect(grp1, 9.0, self.palette.card_bg);
+        self.renderer.fill_glass(grp1, 9.0, self.palette.card_bg, self.palette.glass_rim);
         self.renderer
             .stroke_round_rect(grp1, 9.0, self.palette.card_border, 1.0);
 
@@ -2311,7 +2343,7 @@ impl SettingsApp {
         // Section 2: Occlusion Hibernate, Anti-Flash & Hotkeys (4 rows)
         y = self.draw_section_label(x, y, w, s.sec_occlusion);
         let grp2 = rect(x, y, x + w, y + row_h * 4.0);
-        self.renderer.fill_round_rect(grp2, 9.0, self.palette.card_bg);
+        self.renderer.fill_glass(grp2, 9.0, self.palette.card_bg, self.palette.glass_rim);
         self.renderer
             .stroke_round_rect(grp2, 9.0, self.palette.card_border, 1.0);
 
@@ -2386,7 +2418,7 @@ impl SettingsApp {
         // Section 3: Battery, Day/Night & Playlist Group (5 rows)
         y = self.draw_section_label(x, y, w, s.sec_laptop_auto);
         let grp3 = rect(x, y, x + w, y + row_h * 5.0);
-        self.renderer.fill_round_rect(grp3, 9.0, self.palette.card_bg);
+        self.renderer.fill_glass(grp3, 9.0, self.palette.card_bg, self.palette.glass_rim);
         self.renderer
             .stroke_round_rect(grp3, 9.0, self.palette.card_border, 1.0);
 
@@ -2510,7 +2542,7 @@ impl SettingsApp {
         let grp4_h = block1_h + block2_h;
 
         let grp4 = rect(x, y, x + w, y + grp4_h);
-        self.renderer.fill_round_rect(grp4, 9.0, p.card_bg);
+        self.renderer.fill_glass(grp4, 9.0, p.card_bg, p.glass_rim);
         self.renderer
             .stroke_round_rect(grp4, 9.0, p.card_border, 1.0);
 
@@ -2715,7 +2747,7 @@ impl SettingsApp {
             for (i, (lbl, val, sub)) in kpis.iter().enumerate() {
                 let kx = x + i as f32 * (kw + gap);
                 let krc = rect(kx, y, kx + kw, y + kh);
-                self.renderer.fill_round_rect(krc, 8.0, p.card_bg);
+                self.renderer.fill_glass(krc, 8.0, p.card_bg, p.glass_rim);
                 self.renderer
                     .stroke_round_rect(krc, 8.0, p.card_border, 1.0);
                 self.renderer.draw_text(
@@ -2750,7 +2782,7 @@ impl SettingsApp {
 
             for (i, m) in tele.monitors.iter().enumerate() {
                 let mrc = rect(x, y, x + w, y + 48.0);
-                self.renderer.fill_round_rect(mrc, 8.0, p.card_bg);
+                self.renderer.fill_glass(mrc, 8.0, p.card_bg, p.glass_rim);
                 self.renderer
                     .stroke_round_rect(mrc, 8.0, p.card_border, 1.0);
                 self.renderer
@@ -2800,7 +2832,7 @@ impl SettingsApp {
             }
         } else {
             let empty = rect(x, y, x + w, y + 44.0);
-            self.renderer.fill_round_rect(empty, 8.0, p.card_bg);
+            self.renderer.fill_glass(empty, 8.0, p.card_bg, p.glass_rim);
             self.renderer
                 .stroke_round_rect(empty, 8.0, p.card_border, 1.0);
             self.renderer.draw_text(
@@ -2825,7 +2857,7 @@ impl SettingsApp {
         y += 4.0;
         y = self.draw_section_label(x, y, w, s.sec_install);
         let card = rect(x, y, x + w, y + 178.0);
-        self.renderer.fill_round_rect(card, 9.0, p.card_bg);
+        self.renderer.fill_glass(card, 9.0, p.card_bg, p.glass_rim);
         self.renderer
             .stroke_round_rect(card, 9.0, p.card_border, 1.0);
 
@@ -3008,16 +3040,23 @@ impl SettingsApp {
     }
 
     fn draw_section_label(&self, x: f32, y: f32, w: f32, title: &str) -> f32 {
+        let p = self.palette;
+        self.renderer.fill_round_rect_gradient(
+            rect(x + 2.0, y + 4.0, x + 5.0, y + 16.0),
+            1.5,
+            p.accent_start,
+            p.accent_end,
+        );
         self.renderer.draw_text(
             title,
-            rect(x + 2.0, y, x + w, y + 20.0),
+            rect(x + 11.0, y, x + w, y + 20.0),
             &self.renderer.font_heading,
-            self.palette.text_secondary,
+            p.text_primary,
             false,
             false,
             true,
         );
-        y + 22.0
+        y + 23.0
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3071,7 +3110,7 @@ impl SettingsApp {
             let hov = pt_in_rect(self.mouse_x, self.mouse_y, brc);
 
             if active {
-                self.renderer.fill_round_rect(brc, 6.0, p.accent);
+                self.renderer.fill_round_rect_gradient(brc, 6.0, p.accent_start, p.accent_end);
                 self.renderer.draw_text(
                     lbl,
                     brc,
@@ -3162,7 +3201,7 @@ impl SettingsApp {
         let p = self.palette;
         let sw = rect(x, y, x + 38.0, y + 20.0);
         if on {
-            self.renderer.fill_round_rect(sw, 10.0, p.accent);
+            self.renderer.fill_round_rect_gradient(sw, 10.0, p.accent_start, p.accent_end);
             self.renderer
                 .fill_circle(sw.right - 10.0, y + 10.0, 6.2, p.accent_text);
         } else {
@@ -3178,11 +3217,13 @@ impl SettingsApp {
         let p = self.palette;
         let hov = pt_in_rect(self.mouse_x, self.mouse_y, brc);
         if primary {
-            self.renderer.fill_round_rect(
-                brc,
-                6.0,
-                if hov { p.accent_hover } else { p.accent },
-            );
+            if hov {
+                self.renderer
+                    .fill_round_rect_gradient(brc, 6.0, p.accent_hover_start, p.accent_hover_end);
+            } else {
+                self.renderer
+                    .fill_round_rect_gradient(brc, 6.0, p.accent_start, p.accent_end);
+            }
             self.renderer.draw_text(
                 label,
                 brc,
@@ -3217,7 +3258,20 @@ impl SettingsApp {
         let p = self.palette;
         let s = tr(self.lang);
         let top = h - STATUS_BAR_H;
-        self.renderer.draw_line(0.0, top, w, top, p.divider, 1.0);
+        self.renderer
+            .fill_round_rect(rect(0.0, top, w, h), 0.0, p.status_bg);
+        self.renderer.draw_gradient_line(
+            0.0,
+            top,
+            w,
+            top,
+            D2D1_COLOR_F {
+                a: if p.dark { 0.38 } else { 0.28 },
+                ..p.accent_start
+            },
+            p.divider,
+            1.0,
+        );
 
         let (dot_color, left_text) = if let Some(ref t) = self.telemetry {
             let (st, path, fps) = t
@@ -3240,11 +3294,21 @@ impl SettingsApp {
             (p.text_secondary, s.status_offline_bar.to_string())
         };
 
+        // Luminous status orb (soft outer halo + crisp core)
+        self.renderer.fill_circle(
+            17.0,
+            top + STATUS_BAR_H * 0.5,
+            6.4,
+            D2D1_COLOR_F {
+                a: 0.24,
+                ..dot_color
+            },
+        );
         self.renderer
-            .fill_circle(16.0, top + STATUS_BAR_H * 0.5, 3.6, dot_color);
+            .fill_circle(17.0, top + STATUS_BAR_H * 0.5, 3.6, dot_color);
         self.renderer.draw_text(
             &left_text,
-            rect(26.0, top, w - 230.0, h),
+            rect(28.0, top, w - 230.0, h),
             &self.renderer.font_caption,
             p.text_secondary,
             false,
@@ -3257,7 +3321,7 @@ impl SettingsApp {
                 toast,
                 rect(w - 236.0, top, w - 14.0, h),
                 &self.renderer.font_caption,
-                p.accent,
+                p.mint_text,
                 false,
                 true,
                 true,
