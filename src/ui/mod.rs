@@ -3,6 +3,7 @@ pub mod theme;
 pub mod thumbnails;
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 
@@ -18,16 +19,17 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_ESCAPE};
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DispatchMessageW, FindWindowW, GetClientRect,
     GetMessageW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
     SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
     TranslateMessage, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, MINMAXINFO, MSG,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, WM_APP, WM_DESTROY, WM_DPICHANGED,
-    WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_PAINT, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_ACCEPTFILES,
-    WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, WM_APP, WM_CLOSE, WM_DESTROY,
+    WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
+    WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::config::{
@@ -41,7 +43,8 @@ use crate::install::{
     InstallStatus, APP_VERSION,
 };
 use crate::ipc::{self, DaemonTelemetry};
-use crate::tray::pick_video_file;
+use crate::monitor::occlusion::enumerate_running_window_apps;
+use crate::tray::{pick_executable_name, pick_video_file};
 use renderer::D2DRenderer;
 use theme::{apply_win11_mica, is_system_dark_mode, rgba, ThemePalette};
 use thumbnails::{ThumbnailLoader, WM_THUMBNAIL_READY};
@@ -73,6 +76,7 @@ enum Action {
     ImportVideo,
     ApplyVideo(String),
     RemoveLibraryVideo(String),
+    CleanMissingVideos,
     SetLightVideo(String),
     SetDarkVideo(String),
     OptimizeActiveVideo(String),
@@ -92,6 +96,10 @@ enum Action {
     ToggleEcoQos,
     ToggleThemeAutoSwitch,
     ToggleForceHibernateApp(String),
+    ToggleIgnoreOcclusionApp(String),
+    PickBlacklistExe,
+    PickWhitelistExe,
+    RefreshRunningApps,
     ToggleAutostart,
     ToggleManualPause,
     InstallToMachine,
@@ -130,6 +138,8 @@ struct SettingsApp {
     confirm_uninstall: bool,
     optimizing: bool,
     optimize_rx: Option<Receiver<Result<PathBuf, String>>>,
+    missing_paths: HashSet<String>,
+    running_apps: Vec<String>,
 }
 
 thread_local! {
@@ -233,9 +243,15 @@ pub fn run_settings_window() {
         };
 
         let mut thumbs = ThumbnailLoader::new(hwnd);
+        let mut missing_paths = HashSet::new();
         for path in &config.library {
-            thumbs.request(path);
+            if Path::new(path).exists() {
+                thumbs.request(path);
+            } else {
+                missing_paths.insert(path.clone());
+            }
         }
+        let running_apps = enumerate_running_window_apps();
         let telemetry = ipc::query_telemetry();
         let install_status = detect_install_status();
 
@@ -260,6 +276,8 @@ pub fn run_settings_window() {
             confirm_uninstall: false,
             optimizing: false,
             optimize_rx: None,
+            missing_paths,
+            running_apps,
         };
         app.render();
 
@@ -380,7 +398,23 @@ impl SettingsApp {
         }
     }
 
+    fn refresh_missing_paths(&mut self) {
+        self.missing_paths.clear();
+        for p in &self.config.library {
+            if !Path::new(p).exists() {
+                self.missing_paths.insert(p.clone());
+            }
+        }
+    }
+
     fn apply_video_to_target(&mut self, path: String) {
+        if !Path::new(&path).exists() {
+            self.missing_paths.insert(path);
+            self.toast = Some(tr(self.lang).toast_missing_file.to_string());
+            self.request_repaint();
+            return;
+        }
+        self.missing_paths.remove(&path);
         self.config.add_to_library(&path);
         self.thumbs.request(&path);
         self.config.manual_paused = false;
@@ -499,6 +533,9 @@ impl SettingsApp {
                     self.tab = tab;
                     self.scroll_y = 0.0;
                     self.toast = None;
+                    if tab == Tab::EcoPlayback {
+                        self.running_apps = enumerate_running_window_apps();
+                    }
                     self.request_repaint();
                 }
             }
@@ -529,7 +566,17 @@ impl SettingsApp {
             Action::ApplyVideo(path) => self.apply_video_to_target(path),
             Action::RemoveLibraryVideo(path) => {
                 self.config.remove_from_library(&path);
+                self.missing_paths.remove(&path);
                 self.save_and_reload(s.toast_saved);
+            }
+            Action::CleanMissingVideos => {
+                let removed = self.config.prune_missing_library();
+                self.refresh_missing_paths();
+                if removed > 0 {
+                    self.save_and_reload(s.toast_cleaned_missing);
+                } else {
+                    self.request_repaint();
+                }
             }
             Action::SetLightVideo(path) => {
                 self.config.light_video_path = path;
@@ -575,8 +622,14 @@ impl SettingsApp {
                 self.save_and_reload(s.toast_saved);
             }
             Action::ToggleSyncStatic => {
+                let turning_off = self.config.sync_static_wallpaper;
                 self.config.sync_static_wallpaper = !self.config.sync_static_wallpaper;
-                self.save_and_reload(s.toast_saved);
+                let msg = if turning_off && !self.config.original_static_wallpaper.is_empty() {
+                    s.toast_static_restored
+                } else {
+                    s.toast_saved
+                };
+                self.save_and_reload(msg);
             }
             Action::ToggleHotkeys => {
                 self.config.hotkeys_enabled = !self.config.hotkeys_enabled;
@@ -603,20 +656,42 @@ impl SettingsApp {
                 self.save_and_reload(s.toast_saved);
             }
             Action::ToggleForceHibernateApp(proc_name) => {
-                let lower = proc_name.to_ascii_lowercase();
-                if self
-                    .config
-                    .force_hibernate_apps
-                    .iter()
-                    .any(|x| x.eq_ignore_ascii_case(&lower))
-                {
-                    self.config
-                        .force_hibernate_apps
-                        .retain(|x| !x.eq_ignore_ascii_case(&lower));
-                } else {
-                    self.config.force_hibernate_apps.push(lower);
-                }
+                toggle_app_rule(&mut self.config.force_hibernate_apps, &proc_name);
                 self.save_and_reload(s.toast_saved);
+            }
+            Action::ToggleIgnoreOcclusionApp(proc_name) => {
+                toggle_app_rule(&mut self.config.ignore_occlusion_apps, &proc_name);
+                self.save_and_reload(s.toast_saved);
+            }
+            Action::PickBlacklistExe => {
+                if let Some(exe) = pick_executable_name(self.hwnd, self.lang) {
+                    if !self
+                        .config
+                        .force_hibernate_apps
+                        .iter()
+                        .any(|x| x.eq_ignore_ascii_case(&exe))
+                    {
+                        self.config.force_hibernate_apps.push(exe);
+                        self.save_and_reload(s.toast_saved);
+                    }
+                }
+            }
+            Action::PickWhitelistExe => {
+                if let Some(exe) = pick_executable_name(self.hwnd, self.lang) {
+                    if !self
+                        .config
+                        .ignore_occlusion_apps
+                        .iter()
+                        .any(|x| x.eq_ignore_ascii_case(&exe))
+                    {
+                        self.config.ignore_occlusion_apps.push(exe);
+                        self.save_and_reload(s.toast_saved);
+                    }
+                }
+            }
+            Action::RefreshRunningApps => {
+                self.running_apps = enumerate_running_window_apps();
+                self.request_repaint();
             }
             Action::ToggleAutostart => {
                 let target = !self.config.autostart;
@@ -1189,6 +1264,7 @@ impl SettingsApp {
                 let cy = y + row as f32 * (card_h + gap);
                 let crc = rect(cx, cy, cx + card_w, cy + card_h);
                 let is_active = !active_path.is_empty() && active_path.eq_ignore_ascii_case(path);
+                let is_missing = self.missing_paths.contains(path);
                 let is_day = !self.config.light_video_path.is_empty()
                     && self.config.light_video_path.eq_ignore_ascii_case(path);
                 let is_night = !self.config.dark_video_path.is_empty()
@@ -1196,7 +1272,19 @@ impl SettingsApp {
                 let hovered = pt_in_rect(self.mouse_x, self.mouse_y, crc);
 
                 let inner = rect(cx + 2.0, cy + 2.0, cx + card_w - 2.0, cy + card_h - 2.0);
-                if !self.renderer.draw_thumbnail(path, inner) {
+                if is_missing {
+                    self.renderer
+                        .fill_round_rect(inner, 6.0, rgba(220, 38, 38, if p.dark { 0.14 } else { 0.09 }));
+                    self.renderer.draw_text(
+                        s.badge_missing,
+                        rect(inner.left + 8.0, inner.top + 8.0, inner.right - 8.0, inner.bottom - 26.0),
+                        &self.renderer.font_body_semi,
+                        p.danger,
+                        true,
+                        false,
+                        true,
+                    );
+                } else if !self.renderer.draw_thumbnail(path, inner) {
                     self.renderer.fill_round_rect(inner, 6.0, p.control_bg);
                     self.renderer.draw_text(
                         s.loading_thumb,
@@ -1283,14 +1371,16 @@ impl SettingsApp {
                 self.renderer.stroke_round_rect(
                     crc,
                     7.0,
-                    if is_active {
+                    if is_missing {
+                        p.danger
+                    } else if is_active {
                         p.accent
                     } else if hovered {
                         p.control_border
                     } else {
                         p.card_border
                     },
-                    if is_active { 2.2 } else { 1.0 },
+                    if is_active || is_missing { 1.8 } else { 1.0 },
                 );
 
                 self.hits.push(HitRegion {
@@ -1328,16 +1418,37 @@ impl SettingsApp {
 
             let rows = (lib.len() + cols - 1) / cols;
             y += rows as f32 * (card_h + gap) + 4.0;
-            self.renderer.draw_text(
-                s.tip_drag_drop,
-                rect(x, y, x + w, y + 20.0),
-                &self.renderer.font_small,
-                p.text_secondary,
-                false,
-                false,
-                true,
-            );
-            y += 22.0;
+            let missing_n = self.missing_paths.len();
+            if missing_n > 0 {
+                let clean_lbl = format!("{} ({})", s.btn_clean_missing, missing_n);
+                self.renderer.draw_text(
+                    s.tip_drag_drop,
+                    rect(x, y, x + w - 134.0, y + 24.0),
+                    &self.renderer.font_small,
+                    p.text_secondary,
+                    false,
+                    false,
+                    true,
+                );
+                self.draw_button(
+                    rect(x + w - 126.0, y, x + w, y + 24.0),
+                    &clean_lbl,
+                    false,
+                    Action::CleanMissingVideos,
+                );
+                y += 28.0;
+            } else {
+                self.renderer.draw_text(
+                    s.tip_drag_drop,
+                    rect(x, y, x + w, y + 20.0),
+                    &self.renderer.font_small,
+                    p.text_secondary,
+                    false,
+                    false,
+                    true,
+                );
+                y += 22.0;
+            }
         }
 
         y
@@ -1498,9 +1609,9 @@ impl SettingsApp {
         );
         y += row_h * 4.0 + 10.0;
 
-        // Section 3: Battery, Day/Night, Playlist & Per-App Rules (5 rows)
+        // Section 3: Battery, Day/Night & Playlist (4 rows)
         y = self.draw_section_label(x, y, w, s.sec_laptop_auto);
-        let grp3 = rect(x, y, x + w, y + row_h * 5.0);
+        let grp3 = rect(x, y, x + w, y + row_h * 4.0);
         self.renderer.fill_round_rect(grp3, 9.0, self.palette.card_bg);
         self.renderer
             .stroke_round_rect(grp3, 9.0, self.palette.card_border, 1.0);
@@ -1594,16 +1705,28 @@ impl SettingsApp {
             true,
             true,
         );
-        self.draw_divider(x, y + row_h * 4.0, w);
+        y += row_h * 4.0 + 10.0;
 
-        // Row 5: Per-App Force-Hibernate quick preset chips + config.ini hint
-        let r5y = y + row_h * 4.0;
-        let presets = ["blender.exe", "obs64.exe", "davinciresolve.exe"];
-        let chip_area_w = 344.0;
-        let left_max = x + w - chip_area_w - 14.0;
+        // Section 4: Zero-INI Graphical Per-App Rules (Blacklist & Whitelist + Running Apps + .exe Picker)
+        y = self.draw_section_label(x, y, w, s.sec_app_rules);
+
+        let bl_chips = self.build_app_rule_chips(true);
+        let wl_chips = self.build_app_rule_chips(false);
+        let bl_h = measure_chip_flow_height(w - 28.0, &bl_chips);
+        let wl_h = measure_chip_flow_height(w - 28.0, &wl_chips);
+        let block1_h = 38.0 + bl_h + 10.0;
+        let block2_h = 38.0 + wl_h + 10.0;
+        let grp4_h = block1_h + block2_h;
+
+        let grp4 = rect(x, y, x + w, y + grp4_h);
+        self.renderer.fill_round_rect(grp4, 9.0, p.card_bg);
+        self.renderer
+            .stroke_round_rect(grp4, 9.0, p.card_border, 1.0);
+
+        // Sub-block 1: Force-Hibernate Blacklist
         self.renderer.draw_text(
-            s.lbl_app_rules,
-            rect(x + 14.0, r5y + 4.0, left_max, r5y + 21.0),
+            s.lbl_blacklist,
+            rect(x + 14.0, y + 6.0, x + w - 208.0, y + 22.0),
             &self.renderer.font_body_semi,
             p.text_primary,
             false,
@@ -1611,46 +1734,136 @@ impl SettingsApp {
             true,
         );
         self.renderer.draw_text(
-            s.sub_app_rules,
-            rect(x + 14.0, r5y + 21.0, left_max, r5y + 37.0),
+            s.sub_blacklist,
+            rect(x + 14.0, y + 21.0, x + w - 208.0, y + 36.0),
             &self.renderer.font_caption,
             p.text_secondary,
             false,
             false,
             true,
         );
-
-        let mut cx = x + w - 12.0 - chip_area_w;
-        for (idx, proc_name) in presets.iter().enumerate() {
-            let cw = if idx == 2 { 114.0 } else { 78.0 };
-            let crc = rect(cx, r5y + 8.0, cx + cw, r5y + 32.0);
-            let on = self
-                .config
-                .force_hibernate_apps
-                .iter()
-                .any(|a| a.eq_ignore_ascii_case(proc_name));
-            let label = match idx {
-                0 => "blender",
-                1 => "obs64",
-                _ => "resolve",
-            };
-            self.draw_button(
-                crc,
-                label,
-                on,
-                Action::ToggleForceHibernateApp((*proc_name).to_string()),
-            );
-            cx += cw + 5.0;
-        }
         self.draw_button(
-            rect(cx, r5y + 8.0, x + w - 12.0, r5y + 32.0),
-            "config.ini",
+            rect(x + w - 200.0, y + 8.0, x + w - 110.0, y + 32.0),
+            s.btn_pick_exe,
             false,
-            Action::OpenInstallFolder,
+            Action::PickBlacklistExe,
         );
+        let refresh_lbl = format!(
+            "↻ {}",
+            s.lbl_running_apps
+                .trim_end_matches(':')
+                .trim_end_matches('：')
+                .trim()
+        );
+        self.draw_button(
+            rect(x + w - 104.0, y + 8.0, x + w - 12.0, y + 32.0),
+            &refresh_lbl,
+            false,
+            Action::RefreshRunningApps,
+        );
+        self.draw_chip_flow(x + 14.0, y + 40.0, w - 28.0, &bl_chips);
 
-        y += row_h * 5.0 + 10.0;
+        // Divider between Blacklist & Whitelist
+        let mid_y = y + block1_h;
+        self.draw_divider(x, mid_y, w);
+
+        // Sub-block 2: Ignore-Occlusion Whitelist
+        self.renderer.draw_text(
+            s.lbl_whitelist,
+            rect(x + 14.0, mid_y + 6.0, x + w - 110.0, mid_y + 22.0),
+            &self.renderer.font_body_semi,
+            p.text_primary,
+            false,
+            false,
+            true,
+        );
+        self.renderer.draw_text(
+            s.sub_whitelist,
+            rect(x + 14.0, mid_y + 21.0, x + w - 110.0, mid_y + 36.0),
+            &self.renderer.font_caption,
+            p.text_secondary,
+            false,
+            false,
+            true,
+        );
+        self.draw_button(
+            rect(x + w - 100.0, mid_y + 8.0, x + w - 12.0, mid_y + 32.0),
+            s.btn_pick_exe,
+            false,
+            Action::PickWhitelistExe,
+        );
+        self.draw_chip_flow(x + 14.0, mid_y + 40.0, w - 28.0, &wl_chips);
+
+        y += grp4_h + 10.0;
         y
+    }
+
+    fn build_app_rule_chips(&self, is_blacklist: bool) -> Vec<(String, bool, Action)> {
+        let mut out: Vec<(String, bool, Action)> = Vec::new();
+        let active_list = if is_blacklist {
+            &self.config.force_hibernate_apps
+        } else {
+            &self.config.ignore_occlusion_apps
+        };
+        let make_act = |name: String| -> Action {
+            if is_blacklist {
+                Action::ToggleForceHibernateApp(name)
+            } else {
+                Action::ToggleIgnoreOcclusionApp(name)
+            }
+        };
+
+        for app in active_list {
+            let short = app.strip_suffix(".exe").unwrap_or(app);
+            out.push((format!("{} ×", short), true, make_act(app.clone())));
+        }
+
+        let mut suggestions: Vec<String> = Vec::new();
+        if is_blacklist {
+            for preset in ["blender.exe", "obs64.exe", "davinciresolve.exe"] {
+                if !active_list.iter().any(|a| a.eq_ignore_ascii_case(preset)) {
+                    suggestions.push(preset.to_string());
+                }
+            }
+        }
+        for run in &self.running_apps {
+            if !active_list.iter().any(|a| a.eq_ignore_ascii_case(run))
+                && !suggestions.iter().any(|s| s.eq_ignore_ascii_case(run))
+            {
+                suggestions.push(run.clone());
+            }
+        }
+
+        for sug in suggestions.into_iter().take(6) {
+            let short = sug.strip_suffix(".exe").unwrap_or(&sug);
+            out.push((format!("+ {}", short), false, make_act(sug)));
+        }
+        out
+    }
+
+    fn draw_chip_flow(
+        &mut self,
+        x: f32,
+        y: f32,
+        max_w: f32,
+        chips: &[(String, bool, Action)],
+    ) {
+        let mut cx = x;
+        let mut cy = y;
+        let chip_h = 22.0;
+        let gap_x = 6.0;
+        let gap_y = 6.0;
+
+        for (label, active, action) in chips {
+            let cw = chip_width_dip(label);
+            if cx > x && cx + cw > x + max_w {
+                cx = x;
+                cy += chip_h + gap_y;
+            }
+            let crc = rect(cx, cy, cx + cw, cy + chip_h);
+            self.draw_button(crc, label, *active, action.clone());
+            cx += cw + gap_x;
+        }
     }
 
     /// Compact System, Language Switcher, Installation Management & Live Hardware Diagnostics tab.
@@ -2252,6 +2465,39 @@ impl SettingsApp {
     }
 }
 
+fn toggle_app_rule(list: &mut Vec<String>, proc_name: &str) {
+    let lower = proc_name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return;
+    }
+    if list.iter().any(|x| x.eq_ignore_ascii_case(&lower)) {
+        list.retain(|x| !x.eq_ignore_ascii_case(&lower));
+    } else {
+        list.push(lower);
+    }
+}
+
+fn chip_width_dip(label: &str) -> f32 {
+    (label.chars().count() as f32 * 6.8 + 18.0).clamp(58.0, 148.0)
+}
+
+fn measure_chip_flow_height(max_w: f32, chips: &[(String, bool, Action)]) -> f32 {
+    if chips.is_empty() {
+        return 24.0;
+    }
+    let mut cx = 0.0f32;
+    let mut rows = 1usize;
+    for (label, _, _) in chips {
+        let cw = chip_width_dip(label);
+        if cx > 0.0 && cx + cw > max_w {
+            cx = 0.0;
+            rows += 1;
+        }
+        cx += cw + 6.0;
+    }
+    rows as f32 * 28.0 - 4.0
+}
+
 fn short_gpu_name(name: &str) -> String {
     name.replace("(R)", "")
         .replace("(TM)", "")
@@ -2377,6 +2623,34 @@ unsafe extern "system" fn settings_wnd_proc(
                 app.mouse_y = py * scale;
                 app.handle_click();
                 true
+            }
+            WM_KEYDOWN => {
+                let vk = wparam.0 as u16;
+                let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                if vk == VK_ESCAPE.0 {
+                    let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    return true;
+                }
+                if ctrl {
+                    let next_tab = match vk {
+                        0x31 => Some(Tab::Wallpapers),
+                        0x32 => Some(Tab::EcoPlayback),
+                        0x33 => Some(Tab::SystemDiag),
+                        _ => None,
+                    };
+                    if let Some(t) = next_tab {
+                        if app.tab != t {
+                            app.tab = t;
+                            app.scroll_y = 0.0;
+                            if t == Tab::EcoPlayback {
+                                app.running_apps = enumerate_running_window_apps();
+                            }
+                            app.request_repaint();
+                        }
+                        return true;
+                    }
+                }
+                false
             }
             WM_MOUSEWHEEL => {
                 let delta = ((wparam.0 >> 16) as u16) as i16 as f32;

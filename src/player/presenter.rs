@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use windows::core::{Interface, Result};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, POINT, RECT};
 use windows::Win32::Graphics::Direct3D11::{
@@ -12,8 +14,8 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_TEX2D_VPOV,
 };
 use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateSurfaceHandle, IDCompositionScaleTransform, IDCompositionSurface,
-    IDCompositionTarget, IDCompositionVisual,
+    DCompositionCreateSurfaceHandle, IDCompositionEffectGroup, IDCompositionScaleTransform,
+    IDCompositionSurface, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED,
@@ -130,7 +132,7 @@ struct DimOverlayState {
 /// - Tier 3 (Path C): Hardware ID3D11VideoProcessorBlt + VideoProcessorSetStreamColorSpace1.
 pub struct DirectCompPresenter {
     _target: IDCompositionTarget,
-    _root_visual: IDCompositionVisual,
+    root_visual: IDCompositionVisual,
     visual: IDCompositionVisual,
     dim_visual: IDCompositionVisual,
     dst_w: u32,
@@ -138,6 +140,9 @@ pub struct DirectCompPresenter {
     scale_mode: ScaleMode,
     span_slice: SpanSlice,
     dim_percent: u8,
+    pending_fade_in: bool,
+    fade_started_at: Option<Instant>,
+    fade_effect: Option<IDCompositionEffectGroup>,
     decode_sc: Option<DecodeSwapChainState>,
     decode_sc_blocked: bool,
     nv12_direct: Option<Nv12DirectState>,
@@ -168,7 +173,7 @@ impl DirectCompPresenter {
 
             Ok(Self {
                 _target: target,
-                _root_visual: root_visual,
+                root_visual,
                 visual,
                 dim_visual,
                 dst_w: dst_w.max(2),
@@ -176,6 +181,9 @@ impl DirectCompPresenter {
                 scale_mode,
                 span_slice: SpanSlice::default(),
                 dim_percent: 0,
+                pending_fade_in: true,
+                fade_started_at: None,
+                fade_effect: None,
                 decode_sc: None,
                 decode_sc_blocked: false,
                 nv12_direct: None,
@@ -229,14 +237,24 @@ impl DirectCompPresenter {
         self.active_path
     }
 
+    /// Arms a 250ms hardware-composited DWM cubic ease-out fade-in on the next presented frame.
+    /// Automatically detaches the effect group after 320ms so pure zero-shader MPO resumes.
+    pub fn request_fade_in(&mut self) {
+        self.pending_fade_in = true;
+    }
+
     /// Drops all swapchain / video processor GPU buffers (used during Hibernate).
     pub fn release_surfaces(&mut self, gpu: &GpuContext) {
         self.decode_sc = None;
         self.nv12_direct = None;
         self.vp_state = None;
         self.dim_state = None;
+        self.fade_effect = None;
+        self.fade_started_at = None;
+        self.pending_fade_in = true;
         self.active_path = RenderPath::Idle;
         unsafe {
+            let _ = self.root_visual.SetEffect(None);
             let _ = self.visual.SetContent(None);
             let _ = self.visual.SetTransform(None);
             let _ = self.visual.SetOffsetX2(0.0);
@@ -244,6 +262,43 @@ impl DirectCompPresenter {
             let _ = self.dim_visual.SetContent(None);
             let _ = self.dim_visual.SetTransform(None);
             let _ = gpu.dcomp.Commit();
+        }
+    }
+
+    /// Runs hardware DWM opacity fade-in (0% CPU) and cleans up once complete to keep pure MPO.
+    fn sync_fade_animation(&mut self, gpu: &GpuContext) {
+        if self.pending_fade_in {
+            self.pending_fade_in = false;
+            unsafe {
+                if let (Ok(group), Ok(anim)) = (
+                    gpu.dcomp.CreateEffectGroup(),
+                    gpu.dcomp.CreateAnimation(),
+                ) {
+                    // Cubic ease-out from 0.0 -> 1.0 over T = 0.25s:
+                    // f(t) = 1 - (1 - t/T)^3 = (3/T)t - (3/T^2)t^2 + (1/T^3)t^3
+                    const T: f32 = 0.25;
+                    let c1 = 3.0 / T;
+                    let c2 = -3.0 / (T * T);
+                    let c3 = 1.0 / (T * T * T);
+                    let _ = anim.AddCubic(0.0, 0.0, c1, c2, c3);
+                    let _ = anim.End(T as f64, 1.0);
+                    let _ = group.SetOpacity(&anim);
+                    if self.root_visual.SetEffect(&group).is_ok() {
+                        self.fade_effect = Some(group);
+                        self.fade_started_at = Some(Instant::now());
+                        let _ = gpu.dcomp.Commit();
+                    }
+                }
+            }
+        } else if let Some(started) = self.fade_started_at {
+            if started.elapsed() >= Duration::from_millis(320) {
+                self.fade_started_at = None;
+                self.fade_effect = None;
+                unsafe {
+                    let _ = self.root_visual.SetEffect(None);
+                    let _ = gpu.dcomp.Commit();
+                }
+            }
         }
     }
 
@@ -325,6 +380,7 @@ impl DirectCompPresenter {
         if self.dim_percent > 0 && self.dim_state.is_none() {
             self.update_dim_overlay(gpu);
         }
+        self.sync_fade_animation(gpu);
 
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe {

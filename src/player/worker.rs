@@ -329,6 +329,7 @@ fn run_worker_loop(
                 Ok(dec) => {
                     opened_path = cfg.video_path.clone();
                     decoder = Some(dec);
+                    presenter.request_fade_in();
                     next_frame_due = Instant::now();
                     fps_window_start = Instant::now();
                     fps_frames = 0;

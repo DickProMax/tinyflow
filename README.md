@@ -1,6 +1,6 @@
 # TinyFlow
 
-> 面向 **Windows 11** 的极致省电、零外部依赖视频动态壁纸引擎（纯 Rust + Win32 / Media Foundation / DirectComposition，单文件约 **615 KB**，内置 **中文 / 日本語 / English / Español / Français** 五国语言）。
+> 面向 **Windows 11** 的极致省电、零外部依赖视频动态壁纸引擎（纯 Rust + Win32 / Media Foundation / DirectComposition，单文件约 **642 KB**，内置 **中文 / 日本語 / English / Español / Français** 五国语言）。
 
 [![Platform](https://img.shields.io/badge/Windows-11%2022H2--25H2-0078D4?logo=windows11)](https://github.com/DickProMax/tinyflow/releases)
 [![Release](https://img.shields.io/github/v/release/DickProMax/tinyflow?label=Download)](https://github.com/DickProMax/tinyflow/releases/latest)
@@ -16,7 +16,7 @@ TinyFlow 采用 **单文件自安装架构**（绿色免安装 + 内置规范安
 
 ### 方式 1：直接下载单文件（最简单 · 推荐）
 
-1. 前往 [**Releases 最新版本页**](https://github.com/DickProMax/tinyflow/releases/latest)，下载 **`tinyflow-x86_64-windows.exe`**（仅约 615 KB）。
+1. 前往 [**Releases 最新版本页**](https://github.com/DickProMax/tinyflow/releases/latest)，下载 **`tinyflow-x86_64-windows.exe`**（仅约 642 KB）。
 2. 直接双击运行：
    - **首次运行**会自动检测 Windows 系统显示语言（支持中/日/英/西/法）并弹出紧凑型 Win11 Mica 引导界面，**直接把本地 MP4 / MOV / MKV / WebM 视频拖进窗口**即可立即播放。
    - 若从「下载」文件夹运行，顶部会提示 **「一键安装」**，点击即可安装到 `%LOCALAPPDATA%\TinyFlow\tinyflow.exe`，同时自动创建 **开始菜单快捷方式** 与 **Windows「应用和功能」标准卸载项**。
@@ -45,25 +45,26 @@ cargo build --release
 
 ---
 
-## 二、核心特性（v0.3.0）
+## 二、核心特性（v0.4.0）
 
 ### 五国语言支持
-- 内置 **中文 (`zh`)、日本語 (`ja`)、English (`en`)、Español (`es`)、Français (`fr`)** 完整界面、系统托盘菜单、文件选择器和卸载提示。
+- 内置 **中文 (`zh`)、日本語 (`ja`)、English (`en`)、Español (`es`)、Français (`fr`)** 完整界面、系统托盘菜单、托盘悬浮状态、文件选择器和卸载提示。
 - **首次启动自动适配**：通过 `GetUserDefaultUILanguage()` 自动匹配系统语言，并自动选用对应语言的原生 DirectWrite 字体（`Microsoft YaHei UI` / `Yu Gothic UI` / `Segoe UI`）。
 - **随时手动切换**：点击设置顶栏语言胶囊或进入 **「系统与诊断 → 界面语言」** 实时热切换（设置窗与后台托盘同步生效）。
 
-### 稳定性、防闪屏与精准色彩（P0）
-- **首帧同步静态桌面壁纸（防闪屏）**：导入或切换视频时，异步提取首帧写入本地 BMP 并通过 `IDesktopWallpaper` 同步至底层静态壁纸，进入深度休眠、合盖唤醒或退出软件时画面平滑无闪烁。
+### 稳定性、丝滑过渡与零配置规则
+- **DWM 250ms 零着色器硬件淡入**：切换壁纸或从 `Hibernated` 唤醒时，通过 DirectComposition 原生 `IDCompositionEffectGroup` + 缓出曲线动画在 DWM 合成器内完成 250ms 硬件淡入（0% CPU），动画结束后自动卸载效果组恢复 100% 纯 MPO 直扫。
+- **首帧同步静态壁纸 + 原壁纸备份还原 + 独立分屏同步**：切换视频或填充模式时异步提取首帧同步至 `IDesktopWallpaper`（独立分屏模式按显示器分别同步），首次覆盖前自动备份用户原有 Windows 静态壁纸，关闭同步或卸载时完整还原不留痕迹。
 - **合盖睡眠恢复 & 显卡驱动重启自愈**：监听 `PBT_APMSUSPEND` / `PBT_APMRESUMEAUTOMATIC` 与 `DXGI_ERROR_DEVICE_REMOVED / DEVICE_RESET`，睡眠前主动释放显存、唤醒/驱动更新后自动重建 D3D11 + DirectComposition + 桌面挂载层。
 - **完整色域与 10-bit HDR10 (`P010`) 映射**：自动识别片源 BT.601 / BT.709 / BT.2020 与 Studio / Full Range，调用 `IDXGISwapChain3::SetColorSpace1` 与 `ID3D11VideoContext1` 防止画面发灰或过曝。
-- **应用黑白名单规则**：通过 `QueryFullProcessImageNameW` 支持 `force_hibernate_apps`（如运行 `blender.exe` / `obs64.exe` / `davinciresolve.exe` 时即便窗口化也立刻释放显存）与 `ignore_occlusion_apps`（忽略 `rainmeter.exe` / `translucenttb.exe` 等桌面挂件）。
+- **免改 `config.ini` 的图形化应用黑白名单**：在 **「播放与节能」** 页直接通过 **当前运行窗口一键捕获标签** 或 **原生 `.exe` 选择器** 增删强制释放显存黑名单与忽略遮挡白名单；同时自动检测失效视频卡片并支持一键清理。
 
-### 日常体验与零依赖省电转码（P1）
+### 日常体验与零依赖省电转码
 - **零着色器护眼调暗（0%–60%）**：使用 `2×2` 预乘黑色 `IDCompositionSurface`（仅占 16 字节显存，零 Pixel Shader）提升桌面图标文字可读性。
 - **播放倍速调节（0.5x / 0.75x / 1.0x / 1.25x）**：0.75x 舒缓慢放同时进一步降低解码功耗。
 - **多显示器三模式**：支持 **同步全屏 (`Clone`)**、**独立分屏 (`Independent`)** 与 **跨屏拼接 (`Span`)**，跨屏模式按虚拟桌面物理坐标精准切分视频视口。
 - **跟随 Win11 浅色 / 深色主题日夜切换 + 定时轮播**：可为当前视频一键设为浅色/深色壁纸，或按 15/30/60 分钟 / 每次开机自动轮播壁纸库。
-- **托盘最近壁纸子菜单 & 全局热键**：托盘右键展开最近 6 条壁纸快速切换；全局热键 `Ctrl+Alt+Shift+P` 一键暂停/恢复、`Ctrl+Alt+Shift+N` 下一张壁纸。
+- **快捷操作全覆盖**：托盘右键展开最近 6 条壁纸快速切换、**鼠标中键点击托盘一键暂停/恢复**；全局热键 `Ctrl+Alt+Shift+P` 暂停/恢复、`Ctrl+Alt+Shift+N` 下一张；设置窗支持 `Esc` 关闭、`Ctrl+1/2/3` 切标签页。
 - **内置零依赖「省电转码」（无需 FFmpeg）**：基于 Windows 原生 Media Foundation `IMFSinkWriter` 离线硬件编码，一键剥离音轨并生成 ≤1080p / ≤30fps 的低功耗 H.264 副本（支持设置页一键点击或命令行 `--optimize`）。
 
 ---

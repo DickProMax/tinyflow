@@ -125,8 +125,18 @@ pub fn install_self(enable_autostart: bool, relaunch_daemon: bool) -> Result<Pat
 /// Cleanly uninstalls TinyFlow: stops daemon, removes autostart, Start Menu shortcuts,
 /// Windows Uninstall registry key, and schedules self-removal of the installed binary.
 pub fn uninstall_self(remove_config: bool, show_dialog: bool) -> Result<(), String> {
+    let saved_cfg = AppConfig::load();
     let _ = ipc::send_command("QUIT");
     std::thread::sleep(std::time::Duration::from_millis(350));
+
+    // Restore the user's original Windows static wallpaper if TinyFlow had synced frame 0.
+    if !saved_cfg.original_static_wallpaper.is_empty() {
+        crate::desktop::static_wall::restore_original_wallpaper_blocking(
+            &saved_cfg.original_static_wallpaper,
+            saved_cfg.original_static_position,
+        );
+    }
+    crate::desktop::static_wall::cleanup_fallback_bmps();
 
     let _ = set_autostart_enabled(false);
     remove_start_menu_shortcuts();

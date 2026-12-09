@@ -264,3 +264,36 @@ pub fn pick_video_file(owner: HWND, lang: Lang) -> Option<String> {
         path
     }
 }
+
+/// Opens the native Windows 11 file picker filtered to `.exe` files and returns its lowercase basename.
+pub fn pick_executable_name(owner: HWND, lang: Lang) -> Option<String> {
+    let s = tr(lang);
+    let title_h = HSTRING::from(s.picker_exe_title);
+    let exe_name = HSTRING::from(s.picker_exes);
+    let exe_spec = HSTRING::from("*.exe");
+
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let _ = dialog.SetTitle(&title_h);
+        let filters = [COMDLG_FILTERSPEC {
+            pszName: PCWSTR(exe_name.as_ptr()),
+            pszSpec: PCWSTR(exe_spec.as_ptr()),
+        }];
+        let _ = dialog.SetFileTypes(&filters);
+        let opts = dialog.GetOptions().unwrap_or_default();
+        let _ = dialog.SetOptions(opts | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
+
+        dialog.Show(owner).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = pwstr.to_string().ok();
+        windows::Win32::System::Com::CoTaskMemFree(Some(pwstr.0 as *const _));
+        path.and_then(|p| {
+            Path::new(&p)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.to_ascii_lowercase())
+        })
+    }
+}

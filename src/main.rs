@@ -31,13 +31,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, PostQuitMessage,
     RegisterClassExW, RegisterWindowMessageW, SetTimer, TranslateMessage, MSG, WM_APP, WM_COMMAND,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_POWERBROADCAST,
-    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_OVERLAPPED,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MBUTTONUP,
+    WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW,
+    WS_OVERLAPPED,
 };
 
 use config::{AppConfig, MultiMonitorMode};
 use desktop::host::{probe_desktop_anchor, DesktopTopology, WallpaperHostWindow};
-use desktop::static_wall::sync_first_frame_async;
+use desktop::static_wall::{
+    capture_original_wallpaper, restore_original_wallpaper, sync_first_frames_async,
+    StaticSyncTarget,
+};
 use desktop::{enumerate_monitors, MonitorDescriptor};
 use ipc::{DaemonTelemetry, IpcCommand, MonitorStatusSnapshot};
 use monitor::occlusion::{compute_per_monitor_occlusion, AppRules, OcclusionResult};
@@ -554,13 +558,63 @@ impl DaemonState {
         if !self.config.sync_static_wallpaper {
             return;
         }
-        let target = self
-            .config
-            .effective_global_video(self.system_dark)
-            .to_string();
-        if !target.is_empty() && !self.last_static_synced.eq_ignore_ascii_case(&target) {
-            self.last_static_synced = target.clone();
-            sync_first_frame_async(target, self.config.scale_mode, self.config.multi_monitor_mode);
+        let targets: Vec<StaticSyncTarget> =
+            if self.config.multi_monitor_mode == MultiMonitorMode::Independent
+                && !self.slots.is_empty()
+            {
+                self.slots
+                    .iter()
+                    .map(|s| {
+                        let r = s.desc.rect;
+                        StaticSyncTarget {
+                            monitor_rect: Some((r.left, r.top, r.right, r.bottom)),
+                            video_path: self
+                                .config
+                                .video_for_monitor(&s.desc.device_name, self.system_dark)
+                                .to_string(),
+                        }
+                    })
+                    .filter(|t| !t.video_path.is_empty())
+                    .collect()
+            } else {
+                let global = self
+                    .config
+                    .effective_global_video(self.system_dark)
+                    .to_string();
+                if global.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![StaticSyncTarget {
+                        monitor_rect: None,
+                        video_path: global,
+                    }]
+                }
+            };
+
+        if targets.is_empty() {
+            return;
+        }
+
+        let mut sig = format!(
+            "{}|{}|",
+            self.config.multi_monitor_mode.as_str(),
+            self.config.scale_mode.as_str()
+        );
+        for t in &targets {
+            sig.push_str(&format!("{:?}={};", t.monitor_rect, t.video_path));
+        }
+
+        if !self.last_static_synced.eq_ignore_ascii_case(&sig) {
+            // Back up user's original Windows static wallpaper once before first overwrite.
+            if self.config.original_static_wallpaper.is_empty() {
+                if let Some((orig_path, orig_pos)) = capture_original_wallpaper() {
+                    self.config.original_static_wallpaper = orig_path;
+                    self.config.original_static_position = orig_pos;
+                    let _ = self.config.save();
+                }
+            }
+            self.last_static_synced = sig;
+            sync_first_frames_async(targets, self.config.scale_mode, self.config.multi_monitor_mode);
         }
     }
 
@@ -645,10 +699,26 @@ impl DaemonState {
         }
     }
 
-    fn apply_config(&mut self, new_cfg: AppConfig) {
+    fn apply_config(&mut self, mut new_cfg: AppConfig) {
         let gpu_pref_changed = self.config.prefer_igpu != new_cfg.prefer_igpu;
         let eco_changed = self.config.eco_qos != new_cfg.eco_qos;
+        let was_sync = self.config.sync_static_wallpaper;
+        // Preserve backed-up original wallpaper if Settings wrote an older snapshot
+        if new_cfg.original_static_wallpaper.is_empty()
+            && !self.config.original_static_wallpaper.is_empty()
+        {
+            new_cfg.original_static_wallpaper = self.config.original_static_wallpaper.clone();
+            new_cfg.original_static_position = self.config.original_static_position;
+        }
         self.config = new_cfg;
+
+        if was_sync && !self.config.sync_static_wallpaper {
+            self.last_static_synced.clear();
+            restore_original_wallpaper(
+                &self.config.original_static_wallpaper,
+                self.config.original_static_position,
+            );
+        }
 
         if eco_changed {
             set_eco_qos(self.config.eco_qos);
@@ -814,12 +884,19 @@ impl DaemonState {
         }
 
         let mem_mb = current_working_set_mb();
+        let lang = self.config.language.resolve();
+        let trs = i18n::tr(lang);
         let tip = if self.config.manual_paused {
-            format!("TinyFlow — Paused ({:.1} MB)", mem_mb)
+            format!("TinyFlow — {} ({:.1} MB)", trs.btn_pause, mem_mb)
         } else if let Some(first) = mons.first() {
+            let st_label = if first.state == "Hibernated" {
+                trs.state_sleeping
+            } else {
+                first.state.as_str()
+            };
             format!(
                 "TinyFlow — {} · {:.0}fps ({:.1} MB)",
-                first.state, first.fps, mem_mb
+                st_label, first.fps, mem_mb
             )
         } else {
             format!("TinyFlow ({:.1} MB)", mem_mb)
@@ -874,6 +951,8 @@ unsafe extern "system" fn ctrl_wnd_proc(
                         &state.config.library,
                         &active,
                     );
+                } else if ev == WM_MBUTTONUP {
+                    state.toggle_pause();
                 } else if ev == WM_LBUTTONDBLCLK || ev == WM_LBUTTONUP {
                     launch_settings_process();
                 }

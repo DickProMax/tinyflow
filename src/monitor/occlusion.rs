@@ -352,3 +352,57 @@ unsafe fn visible_window_rect(hwnd: HWND) -> Option<RECT> {
 fn rects_intersect(a: &RECT, b: &RECT) -> bool {
     a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
 }
+
+/// Enumerates deduplicated process basenames of currently visible user windows so the
+/// Settings UI can offer one-click graphical Blacklist/Whitelist chips (zero INI editing).
+pub fn enumerate_running_window_apps() -> Vec<String> {
+    let mut apps: Vec<String> = Vec::new();
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let list = &mut *(lparam.0 as *mut Vec<String>);
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut _ as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
+            return BOOL(1);
+        }
+        if let Some(name) = query_process_basename(hwnd) {
+            if !is_ignored_system_shell_proc(&name)
+                && !list.iter().any(|x| x.eq_ignore_ascii_case(&name))
+            {
+                list.push(name);
+            }
+        }
+        BOOL(1)
+    }
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut apps as *mut _ as isize));
+    }
+    apps.sort();
+    apps.truncate(10);
+    apps
+}
+
+fn is_ignored_system_shell_proc(name: &str) -> bool {
+    matches!(
+        name,
+        "tinyflow.exe"
+            | "explorer.exe"
+            | "applicationframehost.exe"
+            | "textinputhost.exe"
+            | "searchhost.exe"
+            | "shellexperiencehost.exe"
+            | "startmenuexperiencehost.exe"
+            | "systemsettings.exe"
+            | "lockapp.exe"
+            | "dwm.exe"
+    )
+}

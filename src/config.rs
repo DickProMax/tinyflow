@@ -144,6 +144,10 @@ pub struct AppConfig {
     pub pause_on_battery_saver: bool,
     /// Sync video frame 0 to the underlying Windows static wallpaper to prevent flash on Hibernate/Wake.
     pub sync_static_wallpaper: bool,
+    /// Backed-up path of the user's original Windows static wallpaper (restored on disable/uninstall).
+    pub original_static_wallpaper: String,
+    /// Backed-up `DESKTOP_WALLPAPER_POSITION` enum value (`-1` = unset).
+    pub original_static_position: i32,
     /// Register global hotkeys (`Ctrl+Alt+Shift+P` pause, `Ctrl+Alt+Shift+N` next).
     pub hotkeys_enabled: bool,
     /// Automatically switch between `light_video_path` and `dark_video_path` based on Win11 Light/Dark theme.
@@ -186,6 +190,8 @@ impl Default for AppConfig {
             hibernate_on_fullscreen: true,
             pause_on_battery_saver: true,
             sync_static_wallpaper: true,
+            original_static_wallpaper: String::new(),
+            original_static_position: -1,
             hotkeys_enabled: true,
             theme_auto_switch: false,
             light_video_path: String::new(),
@@ -262,6 +268,10 @@ impl AppConfig {
                         cfg.pause_on_battery_saver = parse_bool(val, true)
                     }
                     "sync_static_wallpaper" => cfg.sync_static_wallpaper = parse_bool(val, true),
+                    "original_static_wallpaper" => cfg.original_static_wallpaper = val.to_string(),
+                    "original_static_position" => {
+                        cfg.original_static_position = val.parse().unwrap_or(-1)
+                    }
                     "hotkeys_enabled" => cfg.hotkeys_enabled = parse_bool(val, true),
                     "theme_auto_switch" => cfg.theme_auto_switch = parse_bool(val, false),
                     "light_video_path" => cfg.light_video_path = val.to_string(),
@@ -353,6 +363,16 @@ impl AppConfig {
             "sync_static_wallpaper={}\n",
             bool_str(self.sync_static_wallpaper)
         ));
+        if !self.original_static_wallpaper.is_empty() {
+            out.push_str(&format!(
+                "original_static_wallpaper={}\n",
+                self.original_static_wallpaper
+            ));
+            out.push_str(&format!(
+                "original_static_position={}\n",
+                self.original_static_position
+            ));
+        }
         out.push_str(&format!(
             "hotkeys_enabled={}\n",
             bool_str(self.hotkeys_enabled)
@@ -460,6 +480,12 @@ impl AppConfig {
 
     pub fn remove_from_library(&mut self, path: &str) {
         self.library.retain(|x| !x.eq_ignore_ascii_case(path));
+    }
+
+    pub fn prune_missing_library(&mut self) -> usize {
+        let before = self.library.len();
+        self.library.retain(|p| Path::new(p).exists());
+        before.saturating_sub(self.library.len())
     }
 
     pub fn next_library_video(&self, current: &str) -> Option<String> {
