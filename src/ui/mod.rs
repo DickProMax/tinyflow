@@ -647,7 +647,12 @@ impl SettingsApp {
         apply_first: bool,
         was_import: bool,
     ) {
-        if self.optimizing || paths.is_empty() {
+        if paths.is_empty() {
+            return;
+        }
+        if self.optimizing {
+            self.toast = Some(tr(self.lang).toast_converting_mp4.to_string());
+            self.request_repaint();
             return;
         }
         let (tx, rx) = mpsc::channel();

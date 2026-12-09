@@ -62,7 +62,7 @@ pub struct DecodedFrame {
     pub par_num: u32,
     pub par_den: u32,
     pub color_space: VideoColorSpace,
-    pub _timestamp_hns: i64,
+    pub timestamp_hns: i64,
     pub is_hw_decode: bool,
     pub _format_changed: bool,
 }
@@ -133,11 +133,24 @@ impl VideoDecoder {
                 let out_type: IMFMediaType = MFCreateMediaType()?;
                 out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
                 out_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
-                reader.SetCurrentMediaType(
-                    MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
-                    None,
-                    &out_type,
-                )?;
+                if reader
+                    .SetCurrentMediaType(
+                        MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                        None,
+                        &out_type,
+                    )
+                    .is_err()
+                {
+                    // Fallback for 10-bit SDR HEVC/AV1 streams whose decoder only exposes P010
+                    let p010_type: IMFMediaType = MFCreateMediaType()?;
+                    p010_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+                    p010_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_P010)?;
+                    reader.SetCurrentMediaType(
+                        MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                        None,
+                        &p010_type,
+                    )?;
+                }
             }
 
             let m = read_media_metrics(&reader, native_cs);
@@ -168,6 +181,19 @@ impl VideoDecoder {
 
     /// Reads the next video frame; seamlessly loops back to timestamp 0 at EOF (no pre-buffering).
     pub fn read_next_frame(&mut self, gpu: &GpuContext) -> Result<Option<DecodedFrame>> {
+        self.read_next_frame_inner(gpu, true)
+    }
+
+    /// Reads the next video frame and stops cleanly with `Ok(None)` at EOF (used by offline transcoder).
+    pub fn read_next_frame_no_loop(&mut self, gpu: &GpuContext) -> Result<Option<DecodedFrame>> {
+        self.read_next_frame_inner(gpu, false)
+    }
+
+    fn read_next_frame_inner(
+        &mut self,
+        gpu: &GpuContext,
+        loop_on_eof: bool,
+    ) -> Result<Option<DecodedFrame>> {
         let mut looped_once = false;
         let mut format_changed = false;
         let mut empty_reads = 0u32;
@@ -203,7 +229,7 @@ impl VideoDecoder {
 
             if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
                 self.eof_reached = true;
-                if looped_once {
+                if !loop_on_eof || looped_once {
                     return Ok(None);
                 }
                 looped_once = true;
@@ -243,7 +269,7 @@ impl VideoDecoder {
                         par_num: self.par_num,
                         par_den: self.par_den,
                         color_space: self.color_space,
-                        _timestamp_hns: timestamp,
+                        timestamp_hns: timestamp,
                         is_hw_decode: true,
                         _format_changed: format_changed,
                     }));
@@ -264,7 +290,7 @@ impl VideoDecoder {
                     par_num: self.par_num,
                     par_den: self.par_den,
                     color_space: self.color_space,
-                    _timestamp_hns: timestamp,
+                    timestamp_hns: timestamp,
                     is_hw_decode: false,
                     _format_changed: format_changed,
                 }));
