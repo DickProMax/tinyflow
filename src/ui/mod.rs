@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 
-use windows::core::{w, HSTRING, PCWSTR};
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Gdi::{
@@ -26,18 +26,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
     VK_CONTROL, VK_ESCAPE,
 };
-use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+use windows::Win32::UI::Shell::{
+    DragAcceptFiles, DragFinish, DragQueryFileW, SHFileOperationW, FOF_ALLOWUNDO,
+    FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE, HDROP, SHFILEOPSTRUCTW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW,
-    IsIconic, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos,
-    ShowWindow, TrackPopupMenu, TranslateMessage, HICON, HTCLIENT, ICON_BIG, ICON_SMALL,
-    IDC_ARROW, IDC_HAND, MF_GRAYED, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, SWP_NOACTIVATE, SWP_NOZORDER,
-    SW_RESTORE, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WA_INACTIVE,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, FindWindowW,
+    GetClientRect, GetMessageW, IsIconic, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowPos, ShowWindow, TranslateMessage, HICON, HTCLIENT, ICON_BIG, ICON_SMALL, IDC_ARROW,
+    IDC_HAND, MINMAXINFO, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, WA_INACTIVE,
     WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
     WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON,
     WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_EX_NOREDIRECTIONBITMAP,
     WS_OVERLAPPEDWINDOW,
 };
@@ -67,6 +68,7 @@ const TIMER_WAVE_ANIM: usize = 102;
 const WM_OPTIMIZE_DONE: u32 = WM_APP + 41;
 const WM_TELEMETRY_READY: u32 = WM_APP + 43;
 const WM_INSTALL_DONE: u32 = WM_APP + 44;
+const WM_DELETE_DONE: u32 = WM_APP + 45;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const DEFAULT_W_DIP: i32 = 620;
 const DEFAULT_H_DIP: i32 = 512;
@@ -138,6 +140,34 @@ enum Action {
     UninstallApp,
     QuitDaemon,
     ToggleInfo(String, f32, f32),
+    CardMenuExec(CardMenuCmd),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CardMenuCmd {
+    Compress(ImportResolution),
+    Apply,
+    Reveal,
+    RemoveFromLibrary,
+    DeleteFile,
+}
+
+#[derive(Clone)]
+struct CardMenuItem {
+    label: String,
+    cmd: Option<CardMenuCmd>,
+    disabled: bool,
+    danger: bool,
+}
+
+#[derive(Clone)]
+struct CardContextMenu {
+    path: String,
+    anchor_x: f32,
+    anchor_y: f32,
+    rect: D2D_RECT_F,
+    items: Vec<CardMenuItem>,
+    confirm_delete: bool,
 }
 
 struct HitRegion {
@@ -200,6 +230,8 @@ struct SettingsApp {
     running_apps: Vec<String>,
     editing_group: bool,
     active_info: Option<(String, f32, f32)>,
+    card_menu: Option<CardContextMenu>,
+    delete_rx: Option<Receiver<Result<String, String>>>,
     tracking_mouse_leave: bool,
     last_hover_idx: Option<usize>,
     body_bounds: (f32, f32),
@@ -216,7 +248,6 @@ enum DeferredUiTask {
     PickVideo { hwnd: HWND, lang: Lang },
     PickBlacklistExe { hwnd: HWND, lang: Lang },
     PickWhitelistExe { hwnd: HWND, lang: Lang },
-    ShowCardContextMenu { hwnd: HWND, path: String, lang: Lang },
     Uninstall { hwnd: HWND },
 }
 
@@ -387,6 +418,8 @@ pub fn run_settings_window(auto_start_daemon: bool) {
             running_apps,
             editing_group: false,
             active_info: None,
+            card_menu: None,
+            delete_rx: None,
             tracking_mouse_leave: false,
             last_hover_idx: None,
             body_bounds: (HEADER_H, DEFAULT_H_DIP as f32 - STATUS_BAR_H),
@@ -610,6 +643,224 @@ impl SettingsApp {
             }
             self.request_repaint();
         }
+    }
+
+    fn handle_delete_done(&mut self) {
+        let Some(rx) = self.delete_rx.take() else {
+            return;
+        };
+        if let Ok(result) = rx.try_recv() {
+            let s = tr(self.lang);
+            match result {
+                Ok(_) => {
+                    self.toast = Some(s.toast_file_deleted.to_string());
+                    self.request_async_telemetry();
+                }
+                Err(_) => {
+                    self.toast = Some(s.toast_file_delete_failed.to_string());
+                }
+            }
+            self.request_repaint();
+        }
+    }
+
+    fn open_card_context_menu(&mut self, path: String, anchor_x: f32, anchor_y: f32) {
+        let s = tr(self.lang);
+        let mut items = Vec::new();
+
+        let is_copy = crate::player::transcode::is_compressed_copy_path(Path::new(&path));
+        if !is_copy {
+            let (w, h) = crate::player::transcode::probe_video_dimensions(&path).unwrap_or((0, 0));
+            let lower_presets = crate::player::transcode::lower_compression_presets(w, h);
+            if !lower_presets.is_empty() {
+                for preset in lower_presets {
+                    let label = match preset {
+                        ImportResolution::P1440 => s.ctx_compress_2k,
+                        ImportResolution::P1080 => s.ctx_compress_1080,
+                        ImportResolution::P720 => s.ctx_compress_720,
+                        ImportResolution::Original => continue,
+                    };
+                    let exists = crate::player::transcode::existing_copy_for_preset(
+                        Path::new(&path),
+                        preset,
+                    )
+                    .is_some();
+                    items.push(CardMenuItem {
+                        label: if exists {
+                            format!("{}{}", label, s.ctx_copy_exists_suffix)
+                        } else {
+                            label.to_string()
+                        },
+                        cmd: if exists {
+                            None
+                        } else {
+                            Some(CardMenuCmd::Compress(preset))
+                        },
+                        disabled: exists,
+                        danger: false,
+                    });
+                }
+                items.push(CardMenuItem {
+                    label: String::new(),
+                    cmd: None,
+                    disabled: true,
+                    danger: false,
+                });
+            }
+        }
+
+        items.push(CardMenuItem {
+            label: s.ctx_apply_wall.to_string(),
+            cmd: Some(CardMenuCmd::Apply),
+            disabled: false,
+            danger: false,
+        });
+        items.push(CardMenuItem {
+            label: s.ctx_reveal_file.to_string(),
+            cmd: Some(CardMenuCmd::Reveal),
+            disabled: false,
+            danger: false,
+        });
+        items.push(CardMenuItem {
+            label: String::new(),
+            cmd: None,
+            disabled: true,
+            danger: false,
+        });
+        items.push(CardMenuItem {
+            label: s.ctx_remove_wall.to_string(),
+            cmd: Some(CardMenuCmd::RemoveFromLibrary),
+            disabled: false,
+            danger: false,
+        });
+        items.push(CardMenuItem {
+            label: s.ctx_delete_file.to_string(),
+            cmd: Some(CardMenuCmd::DeleteFile),
+            disabled: false,
+            danger: true,
+        });
+
+        self.active_info = None;
+        self.card_menu = Some(CardContextMenu {
+            path,
+            anchor_x,
+            anchor_y,
+            rect: rect(0.0, 0.0, 0.0, 0.0),
+            items,
+            confirm_delete: false,
+        });
+        self.request_repaint();
+    }
+
+    fn handle_card_menu_cmd(&mut self, cmd: CardMenuCmd) {
+        if cmd == CardMenuCmd::DeleteFile {
+            let confirmed = self
+                .card_menu
+                .as_ref()
+                .is_some_and(|m| m.confirm_delete);
+            if !confirmed {
+                if let Some(m) = self.card_menu.as_mut() {
+                    m.confirm_delete = true;
+                }
+                self.request_repaint();
+                return;
+            }
+        }
+
+        let Some(menu) = self.card_menu.take() else {
+            return;
+        };
+        let path = menu.path;
+        let s = tr(self.lang);
+
+        match cmd {
+            CardMenuCmd::Compress(preset) => {
+                self.start_mp4_convert_batch(vec![path], preset, true, false);
+            }
+            CardMenuCmd::Apply => {
+                self.apply_video_to_target(path);
+            }
+            CardMenuCmd::Reveal => {
+                let _ = std::process::Command::new("explorer.exe")
+                    .arg(format!("/select,{}", path))
+                    .spawn();
+                self.request_repaint();
+            }
+            CardMenuCmd::RemoveFromLibrary => {
+                self.config.remove_from_library(&path);
+                self.copy_meta.remove(&path.to_ascii_lowercase());
+                self.missing_paths.retain(|m| !m.eq_ignore_ascii_case(&path));
+                self.renderer
+                    .prune_thumbnails(&self.config.library, BRAND_ICON_KEY);
+                self.thumbs.prune(&self.config.library);
+                self.save_and_reload(s.toast_saved);
+            }
+            CardMenuCmd::DeleteFile => {
+                self.delete_wallpaper_file_async(path);
+            }
+        }
+    }
+
+    fn delete_wallpaper_file_async(&mut self, path: String) {
+        // Detach from library, groups, and active playback immediately so the daemon releases
+        // its Media Foundation file lock before we move the file to the Windows Recycle Bin.
+        self.config.remove_from_library(&path);
+        self.copy_meta.remove(&path.to_ascii_lowercase());
+        self.missing_paths.retain(|m| !m.eq_ignore_ascii_case(&path));
+        if self
+            .oversize_prompt
+            .as_ref()
+            .is_some_and(|pr| pr.path.eq_ignore_ascii_case(&path))
+        {
+            self.oversize_prompt = None;
+        }
+        let fallback = self.config.library.first().cloned().unwrap_or_default();
+        if self.config.video_path.eq_ignore_ascii_case(&path) {
+            self.config.video_path = fallback.clone();
+        }
+        for (_, v) in &mut self.config.monitor_videos {
+            if v.eq_ignore_ascii_case(&path) {
+                *v = fallback.clone();
+            }
+        }
+        let _ = self.config.save();
+        self.renderer
+            .prune_thumbnails(&self.config.library, BRAND_ICON_KEY);
+        self.thumbs.prune(&self.config.library);
+        self.request_repaint();
+
+        let (tx, rx) = mpsc::channel();
+        self.delete_rx = Some(rx);
+        let hwnd_raw = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            // Ask daemon to reload first so it drops any open handle on `path`.
+            let _ = ipc::send_command("RELOAD");
+            let mut last_err = String::new();
+            let mut ok = false;
+            for attempt in 0..6 {
+                if attempt > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                }
+                match move_file_to_recycle_bin(&path) {
+                    Ok(()) => {
+                        ok = true;
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = e;
+                    }
+                }
+            }
+            let _ = tx.send(if ok { Ok(path) } else { Err(last_err) });
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut _),
+                    WM_DELETE_DONE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
     }
 
     fn save_and_reload(&mut self, toast_msg: &str) {
@@ -992,6 +1243,30 @@ impl SettingsApp {
     fn handle_click(&mut self) -> Option<DeferredUiTask> {
         let mx = self.mouse_x;
         let my = self.mouse_y;
+
+        // When the floating themed card context menu is open, clicks are strictly scoped to it:
+        // clicking an enabled item runs it, clicking inside the menu (separator/disabled) keeps it
+        // open, and clicking anywhere outside dismisses the menu without activating cards underneath.
+        if let Some(menu_rc) = self.card_menu.as_ref().map(|m| m.rect) {
+            let menu_cmd = self.hits.iter().rev().find_map(|h| {
+                if !pt_in_rect(mx, my, h.rect) {
+                    return None;
+                }
+                match h.action {
+                    Action::CardMenuExec(cmd) => Some(cmd),
+                    _ => None,
+                }
+            });
+            if let Some(cmd) = menu_cmd {
+                self.handle_card_menu_cmd(cmd);
+            } else if !pt_in_rect(mx, my, menu_rc) {
+                self.card_menu = None;
+                self.last_hover_idx = None;
+                self.request_repaint();
+            }
+            return None;
+        }
+
         let hit = self
             .hits
             .iter()
@@ -1422,6 +1697,9 @@ impl SettingsApp {
                 }
                 self.request_repaint();
             }
+            Action::CardMenuExec(cmd) => {
+                self.handle_card_menu_cmd(cmd);
+            }
         }
         None
     }
@@ -1557,6 +1835,7 @@ impl SettingsApp {
 
         self.draw_status_bar(w, h);
         self.draw_info_popover(w, h);
+        self.draw_card_context_menu(w, h);
         let device_lost = self.renderer.end_frame();
         if device_lost {
             self.recover_renderer();
@@ -3851,6 +4130,169 @@ impl SettingsApp {
         );
     }
 
+    /// Floating glassmorphic card context menu styled identically to TinyFlow's current theme
+    /// (Warm / Cool / Win11 Default, Light & Dark), rendered at top z-order above all cards.
+    fn draw_card_context_menu(&mut self, w: f32, h: f32) {
+        let Some(menu) = self.card_menu.clone() else {
+            return;
+        };
+        let p = self.palette;
+        let s = tr(self.lang);
+
+        const PAD_X: f32 = 5.0;
+        const PAD_Y: f32 = 5.0;
+        const ROW_H: f32 = 28.0;
+        const SEP_H: f32 = 9.0;
+
+        let mut max_label_w = 0.0f32;
+        let mut total_h = PAD_Y * 2.0;
+        for item in &menu.items {
+            if item.label.is_empty() {
+                total_h += SEP_H;
+            } else {
+                total_h += ROW_H;
+                let text = if item.cmd == Some(CardMenuCmd::DeleteFile) && menu.confirm_delete {
+                    s.ctx_confirm_delete_file
+                } else {
+                    item.label.as_str()
+                };
+                max_label_w = max_label_w.max(estimate_text_width_dip(text));
+            }
+        }
+        let menu_w = (max_label_w + 30.0).clamp(168.0, (w - 20.0).min(278.0));
+        let menu_rc = compute_card_menu_rect(menu.anchor_x, menu.anchor_y, menu_w, total_h, w, h);
+
+        if let Some(m) = self.card_menu.as_mut() {
+            m.rect = menu_rc;
+        }
+
+        // Layered soft ambient drop shadow + glassmorphic themed card shell
+        let shadow_outer = rect(
+            menu_rc.left - 2.0,
+            menu_rc.top + 3.0,
+            menu_rc.right + 2.0,
+            menu_rc.bottom + 7.0,
+        );
+        let shadow_inner = rect(
+            menu_rc.left,
+            menu_rc.top + 1.5,
+            menu_rc.right,
+            menu_rc.bottom + 3.5,
+        );
+        self.renderer.fill_round_rect(
+            shadow_outer,
+            10.0,
+            rgba(0, 0, 0, if p.dark { 0.30 } else { 0.10 }),
+        );
+        self.renderer.fill_round_rect(
+            shadow_inner,
+            9.0,
+            rgba(0, 0, 0, if p.dark { 0.32 } else { 0.12 }),
+        );
+        self.renderer
+            .fill_glass(menu_rc, 8.5, popover_bg_color(&p), p.glass_rim);
+        self.renderer.stroke_round_rect(
+            menu_rc,
+            8.5,
+            D2D1_COLOR_F {
+                a: if p.dark { 0.36 } else { 0.28 },
+                ..p.accent_start
+            },
+            1.0,
+        );
+
+        let mut cy = menu_rc.top + PAD_Y;
+        for item in &menu.items {
+            if item.label.is_empty() {
+                let ly = cy + SEP_H * 0.5;
+                self.renderer.draw_line(
+                    menu_rc.left + 10.0,
+                    ly,
+                    menu_rc.right - 10.0,
+                    ly,
+                    p.divider,
+                    1.0,
+                );
+                cy += SEP_H;
+                continue;
+            }
+
+            let row_rc = rect(
+                menu_rc.left + PAD_X,
+                cy + 1.0,
+                menu_rc.right - PAD_X,
+                cy + ROW_H - 1.0,
+            );
+            let is_confirm_del = item.cmd == Some(CardMenuCmd::DeleteFile) && menu.confirm_delete;
+            let hov = !item.disabled && pt_in_rect(self.mouse_x, self.mouse_y, row_rc);
+
+            let text_color = if item.disabled {
+                D2D1_COLOR_F {
+                    a: 0.46,
+                    ..p.text_secondary
+                }
+            } else if is_confirm_del {
+                self.renderer.fill_round_rect(
+                    row_rc,
+                    6.0,
+                    rgba(220, 38, 38, if hov { 0.96 } else { 0.88 }),
+                );
+                rgba(255, 255, 255, 1.0)
+            } else if item.danger {
+                if hov {
+                    self.renderer.fill_round_rect(
+                        row_rc,
+                        6.0,
+                        rgba(220, 38, 38, if p.dark { 0.24 } else { 0.13 }),
+                    );
+                    self.renderer
+                        .stroke_round_rect(row_rc, 6.0, rgba(220, 38, 38, 0.45), 0.9);
+                }
+                p.danger
+            } else if hov {
+                self.renderer.fill_round_rect_gradient(
+                    row_rc,
+                    6.0,
+                    p.accent_start,
+                    p.accent_mid,
+                    p.accent_end,
+                );
+                p.accent_text
+            } else {
+                p.text_primary
+            };
+
+            let display_label = if is_confirm_del {
+                s.ctx_confirm_delete_file
+            } else {
+                item.label.as_str()
+            };
+            self.renderer.draw_text(
+                display_label,
+                rect(row_rc.left + 9.0, row_rc.top, row_rc.right - 9.0, row_rc.bottom),
+                if is_confirm_del || (hov && !item.danger) {
+                    &self.renderer.font_caption
+                } else {
+                    &self.renderer.font_small
+                },
+                text_color,
+                false,
+                false,
+                true,
+            );
+
+            if !item.disabled {
+                if let Some(cmd) = item.cmd {
+                    self.hits.push(HitRegion {
+                        rect: row_rc,
+                        action: Action::CardMenuExec(cmd),
+                    });
+                }
+            }
+            cy += ROW_H;
+        }
+    }
+
     fn draw_paired_toggles(
         &mut self,
         x: f32,
@@ -4221,9 +4663,6 @@ unsafe fn run_deferred_ui_task(task: DeferredUiTask) {
                 });
             }
         }
-        DeferredUiTask::ShowCardContextMenu { hwnd, path, lang } => {
-            show_card_context_menu(hwnd, path, lang);
-        }
         DeferredUiTask::Uninstall { hwnd } => {
             let _ = uninstall_self_with_owner(false, true, Some(hwnd));
             PostQuitMessage(0);
@@ -4231,108 +4670,63 @@ unsafe fn run_deferred_ui_task(task: DeferredUiTask) {
     }
 }
 
-fn show_card_context_menu(hwnd: HWND, path: String, lang: Lang) {
-    const CMD_COMPRESS_2K: usize = 3001;
-    const CMD_COMPRESS_1080: usize = 3002;
-    const CMD_COMPRESS_720: usize = 3003;
-    const CMD_APPLY_WALL: usize = 3010;
-    const CMD_REVEAL_FILE: usize = 3011;
-    const CMD_REMOVE_WALL: usize = 3012;
-
-    let s = tr(lang);
-    let is_copy = crate::player::transcode::is_compressed_copy_path(Path::new(&path));
-    let lower_presets = if !is_copy {
-        let (w, h) = crate::player::transcode::probe_video_dimensions(&path).unwrap_or((0, 0));
-        crate::player::transcode::lower_compression_presets(w, h)
+/// Computes the clamped DIP bounding box for the floating card context menu so it always stays
+/// fully inside the window viewport between the header and status bar.
+fn compute_card_menu_rect(
+    anchor_x: f32,
+    anchor_y: f32,
+    menu_w: f32,
+    menu_h: f32,
+    win_w: f32,
+    win_h: f32,
+) -> D2D_RECT_F {
+    let min_x = 8.0;
+    let max_x = (win_w - menu_w - 8.0).max(min_x);
+    let left = if anchor_x + menu_w <= win_w - 8.0 {
+        anchor_x.clamp(min_x, max_x)
     } else {
-        Vec::new()
+        (anchor_x - menu_w).clamp(min_x, max_x)
     };
 
-    let chosen = unsafe {
-        let Ok(menu) = CreatePopupMenu() else {
-            return;
+    let min_y = HEADER_H + 4.0;
+    let max_y = (win_h - STATUS_BAR_H - menu_h - 6.0).max(min_y);
+    let top = if anchor_y + menu_h <= win_h - STATUS_BAR_H - 6.0 {
+        anchor_y.clamp(min_y, max_y)
+    } else {
+        (anchor_y - menu_h).clamp(min_y, max_y)
+    };
+    rect(left, top, left + menu_w, top + menu_h)
+}
+
+/// Safely moves a local wallpaper file into the Windows Recycle Bin (`FOF_ALLOWUNDO`) without
+/// showing system dialogs. Must run on a background worker thread, never on the UI thread.
+fn move_file_to_recycle_bin(path: &str) -> Result<(), String> {
+    if !Path::new(path).exists() {
+        return Ok(());
+    }
+    let mut wide: Vec<u16> = path.encode_utf16().collect();
+    wide.push(0);
+    wide.push(0); // SHFileOperationW requires a double-null-terminated path list
+
+    unsafe {
+        let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let mut op = SHFILEOPSTRUCTW {
+            wFunc: FO_DELETE,
+            pFrom: PCWSTR(wide.as_ptr()),
+            fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16,
+            ..Default::default()
         };
-        if !lower_presets.is_empty() {
-            for preset in &lower_presets {
-                let (id, label) = match preset {
-                    ImportResolution::P1440 => (CMD_COMPRESS_2K, s.ctx_compress_2k),
-                    ImportResolution::P1080 => (CMD_COMPRESS_1080, s.ctx_compress_1080),
-                    ImportResolution::P720 => (CMD_COMPRESS_720, s.ctx_compress_720),
-                    ImportResolution::Original => continue,
-                };
-                let already_exists =
-                    crate::player::transcode::existing_copy_for_preset(Path::new(&path), *preset)
-                        .is_some();
-                if already_exists {
-                    let text = format!("{}{}", label, s.ctx_copy_exists_suffix);
-                    let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, id, &HSTRING::from(text));
-                } else {
-                    let _ = AppendMenuW(menu, MF_STRING, id, &HSTRING::from(label));
-                }
-            }
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let rc = SHFileOperationW(&mut op);
+        let aborted = op.fAnyOperationsAborted.as_bool();
+        if com_ok {
+            CoUninitialize();
         }
-        let _ = AppendMenuW(menu, MF_STRING, CMD_APPLY_WALL, &HSTRING::from(s.ctx_apply_wall));
-        let _ = AppendMenuW(menu, MF_STRING, CMD_REVEAL_FILE, &HSTRING::from(s.ctx_reveal_file));
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, CMD_REMOVE_WALL, &HSTRING::from(s.ctx_remove_wall));
-
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(
-            menu,
-            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
-            pt.x,
-            pt.y,
-            0,
-            hwnd,
-            None,
-        );
-        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(menu);
-        cmd.0 as usize
-    };
-
-    if chosen == 0 {
-        return;
-    }
-    if chosen == CMD_REVEAL_FILE {
-        let _ = std::process::Command::new("explorer.exe")
-            .arg(format!("/select,{}", path))
-            .spawn();
-        return;
-    }
-
-    SETTINGS_APP.with(|cell| {
-        if let Ok(mut borrow) = cell.try_borrow_mut() {
-            if let Some(app) = borrow.as_mut() {
-                match chosen {
-                    CMD_COMPRESS_2K => {
-                        app.start_mp4_convert_batch(vec![path], ImportResolution::P1440, true, false);
-                    }
-                    CMD_COMPRESS_1080 => {
-                        app.start_mp4_convert_batch(vec![path], ImportResolution::P1080, true, false);
-                    }
-                    CMD_COMPRESS_720 => {
-                        app.start_mp4_convert_batch(vec![path], ImportResolution::P720, true, false);
-                    }
-                    CMD_APPLY_WALL => app.apply_video_to_target(path),
-                    CMD_REMOVE_WALL => {
-                        app.config.remove_from_library(&path);
-                        app.copy_meta.remove(&path.to_ascii_lowercase());
-                        app.missing_paths.retain(|m| !m.eq_ignore_ascii_case(&path));
-                        app.renderer
-                            .prune_thumbnails(&app.config.library, BRAND_ICON_KEY);
-                        app.thumbs.prune(&app.config.library);
-                        let msg = tr(app.lang).toast_saved;
-                        app.save_and_reload(msg);
-                    }
-                    _ => {}
-                }
-            }
+        if rc == 0 && !aborted && !Path::new(path).exists() {
+            Ok(())
+        } else {
+            Err(format!("SHFileOperationW failed (code={})", rc))
         }
-    });
+    }
 }
 
 unsafe extern "system" fn settings_wnd_proc(
@@ -4499,13 +4893,20 @@ unsafe extern "system" fn settings_wnd_proc(
                         info_dismissed = true;
                     }
                 }
-                let sb_hov = app
-                    .scrollbar
-                    .is_some_and(|sb| pt_in_rect(app.mouse_x, app.mouse_y, sb.track_rect));
+                let menu_open = app.card_menu.is_some();
+                let sb_hov = !menu_open
+                    && app
+                        .scrollbar
+                        .is_some_and(|sb| pt_in_rect(app.mouse_x, app.mouse_y, sb.track_rect));
                 let sb_changed = sb_hov != app.scrollbar_hovered;
                 app.scrollbar_hovered = sb_hov;
                 let hover_idx = if sb_hov {
                     None
+                } else if menu_open {
+                    app.hits.iter().rposition(|h| {
+                        matches!(h.action, Action::CardMenuExec(_))
+                            && pt_in_rect(app.mouse_x, app.mouse_y, h.rect)
+                    })
                 } else {
                     app.hits
                         .iter()
@@ -4537,6 +4938,7 @@ unsafe extern "system" fn settings_wnd_proc(
             WM_ACTIVATE => {
                 if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
                     let had_state = app.active_info.is_some()
+                        || app.card_menu.is_some()
                         || app.last_hover_idx.is_some()
                         || app.scrollbar_hovered
                         || app.dragging_scrollbar;
@@ -4545,6 +4947,7 @@ unsafe extern "system" fn settings_wnd_proc(
                         let _ = ReleaseCapture();
                     }
                     app.active_info = None;
+                    app.card_menu = None;
                     app.last_hover_idx = None;
                     app.scrollbar_hovered = false;
                     app.mouse_x = -1.0;
@@ -4562,30 +4965,32 @@ unsafe extern "system" fn settings_wnd_proc(
                 let scale = 96.0 / app.renderer.dpi;
                 app.mouse_x = px * scale;
                 app.mouse_y = py * scale;
-                if let Some(sb) = app.scrollbar {
-                    if pt_in_rect(app.mouse_x, app.mouse_y, sb.track_rect) {
-                        app.active_info = None;
-                        app.dragging_scrollbar = true;
-                        let on_thumb =
-                            app.mouse_y >= sb.thumb_top && app.mouse_y <= sb.thumb_top + sb.thumb_h;
-                        if on_thumb {
-                            app.drag_grab_offset = app.mouse_y - sb.thumb_top;
-                        } else {
-                            // Clicked on empty track: jump thumb center immediately to pointer & drag.
-                            app.drag_grab_offset = sb.thumb_h * 0.5;
-                            let track_h = sb.track_rect.bottom - sb.track_rect.top;
-                            app.scroll_y = compute_scroll_from_drag(
-                                app.mouse_y,
-                                sb.track_rect.top,
-                                track_h,
-                                sb.thumb_h,
-                                app.drag_grab_offset,
-                                app.max_scroll,
-                            );
+                if app.card_menu.is_none() {
+                    if let Some(sb) = app.scrollbar {
+                        if pt_in_rect(app.mouse_x, app.mouse_y, sb.track_rect) {
+                            app.active_info = None;
+                            app.dragging_scrollbar = true;
+                            let on_thumb = app.mouse_y >= sb.thumb_top
+                                && app.mouse_y <= sb.thumb_top + sb.thumb_h;
+                            if on_thumb {
+                                app.drag_grab_offset = app.mouse_y - sb.thumb_top;
+                            } else {
+                                // Clicked on empty track: jump thumb center immediately to pointer & drag.
+                                app.drag_grab_offset = sb.thumb_h * 0.5;
+                                let track_h = sb.track_rect.bottom - sb.track_rect.top;
+                                app.scroll_y = compute_scroll_from_drag(
+                                    app.mouse_y,
+                                    sb.track_rect.top,
+                                    track_h,
+                                    sb.thumb_h,
+                                    app.drag_grab_offset,
+                                    app.max_scroll,
+                                );
+                            }
+                            let _ = SetCapture(hwnd);
+                            app.request_repaint();
+                            return (true, None);
                         }
-                        let _ = SetCapture(hwnd);
-                        app.request_repaint();
-                        return (true, None);
                     }
                 }
                 deferred_task = app.handle_click();
@@ -4619,14 +5024,15 @@ unsafe extern "system" fn settings_wnd_proc(
                     });
                     if let Some(path) = card_path {
                         if !app.missing_paths.contains(&path) {
-                            app.active_info = None;
-                            deferred_task = Some(DeferredUiTask::ShowCardContextMenu {
-                                hwnd,
-                                path,
-                                lang: app.lang,
-                            });
+                            app.open_card_context_menu(path, app.mouse_x, app.mouse_y);
+                        } else if app.card_menu.take().is_some() {
+                            app.request_repaint();
                         }
+                    } else if app.card_menu.take().is_some() {
+                        app.request_repaint();
                     }
+                } else if app.card_menu.take().is_some() {
+                    app.request_repaint();
                 }
                 true
             }
@@ -4641,7 +5047,12 @@ unsafe extern "system" fn settings_wnd_proc(
                 let vk = wparam.0 as u16;
                 let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
                 if vk == VK_ESCAPE.0 {
-                    let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    if app.card_menu.take().is_some() {
+                        app.last_hover_idx = None;
+                        app.request_repaint();
+                    } else {
+                        let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
                     true
                 } else if ctrl {
                     let next_tab = match vk {
@@ -4655,6 +5066,7 @@ unsafe extern "system" fn settings_wnd_proc(
                             app.tab = t;
                             app.scroll_y = 0.0;
                             app.active_info = None;
+                            app.card_menu = None;
                             app.confirm_uninstall = false;
                             app.toast = None;
                             if t == Tab::EcoPlayback {
@@ -4674,6 +5086,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 let delta = ((wparam.0 >> 16) as u16) as i16 as f32;
                 app.scroll_y = (app.scroll_y - delta * 0.42).clamp(0.0, app.max_scroll);
                 app.active_info = None;
+                app.card_menu = None;
                 app.request_repaint();
                 true
             }
@@ -4709,6 +5122,10 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             WM_INSTALL_DONE => {
                 app.handle_install_done();
+                true
+            }
+            WM_DELETE_DONE => {
+                app.handle_delete_done();
                 true
             }
             WM_TIMER => {
@@ -4905,5 +5322,26 @@ mod tests {
         // Out-of-bounds drags clamp cleanly to [0, max_scroll]
         assert_eq!(compute_scroll_from_drag(-100.0, 50.0, 400.0, 80.0, 20.0, 640.0), 0.0);
         assert_eq!(compute_scroll_from_drag(999.0, 50.0, 400.0, 80.0, 20.0, 640.0), 640.0);
+    }
+
+    #[test]
+    fn card_menu_rect_clamps_inside_window_viewport() {
+        let win_w = 620.0;
+        let win_h = 512.0;
+        let mw = 210.0;
+        let mh = 180.0;
+
+        // Normal top-left click opens down-right from anchor.
+        let r1 = compute_card_menu_rect(100.0, 120.0, mw, mh, win_w, win_h);
+        assert_eq!(r1.left, 100.0);
+        assert_eq!(r1.top, 120.0);
+        assert_eq!(r1.right, 310.0);
+        assert_eq!(r1.bottom, 300.0);
+
+        // Near bottom-right corner flips up-left and stays strictly inside header..status_bar.
+        let r2 = compute_card_menu_rect(590.0, 470.0, mw, mh, win_w, win_h);
+        assert!(r2.left >= 8.0 && r2.right <= win_w - 8.0);
+        assert!(r2.top >= HEADER_H + 4.0 && r2.bottom <= win_h - STATUS_BAR_H - 6.0);
+        assert!(r2.left < 590.0 && r2.top < 470.0);
     }
 }
