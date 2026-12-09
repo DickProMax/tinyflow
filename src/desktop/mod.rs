@@ -1,4 +1,5 @@
 pub mod host;
+pub mod static_wall;
 
 use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{

@@ -2,18 +2,53 @@ use windows::core::{GUID, HSTRING, Interface, Result, PROPVARIANT};
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Texture2D, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_COLOR_SPACE_TYPE, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601,
+    DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020,
+    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P2020, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
+    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer, IMFAttributes, IMFDXGIBuffer, IMFMediaType, IMFSample, IMFSourceReader,
     MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Video,
-    MFVideoFormat_NV12, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
-    MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+    MFNominalRange_0_255, MFVideoArea, MFVideoFormat_NV12, MFVideoFormat_P010,
+    MFVideoTransFunc_2084, MFVideoTransferMatrix_BT2020_10, MFVideoTransferMatrix_BT2020_12,
+    MFVideoTransferMatrix_BT601, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
+    MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
+    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
     MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
     MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
-    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MFVideoArea,
+    MF_SOURCE_READER_FIRST_VIDEO_STREAM,
 };
 
 use super::gpu::GpuContext;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoColorSpace {
+    Bt709Studio,
+    Bt709Full,
+    Bt601Studio,
+    Bt601Full,
+    Bt2020Sdr,
+    Bt2020Hdr10,
+}
+
+impl VideoColorSpace {
+    pub fn to_dxgi_ycbcr(self) -> DXGI_COLOR_SPACE_TYPE {
+        match self {
+            Self::Bt709Studio => DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+            Self::Bt709Full => DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
+            Self::Bt601Studio => DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
+            Self::Bt601Full => DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601,
+            Self::Bt2020Sdr => DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P2020,
+            Self::Bt2020Hdr10 => DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020,
+        }
+    }
+
+    pub fn is_hdr(self) -> bool {
+        self == Self::Bt2020Hdr10
+    }
+}
 
 pub struct DecodedFrame {
     /// Kept alive so the D3D11VA decoder does not recycle the texture slice before Present completes.
@@ -22,6 +57,7 @@ pub struct DecodedFrame {
     pub subresource_index: u32,
     pub display_width: u32,
     pub display_height: u32,
+    pub color_space: VideoColorSpace,
     pub _timestamp_hns: i64,
     pub is_hw_decode: bool,
     pub _format_changed: bool,
@@ -29,11 +65,13 @@ pub struct DecodedFrame {
 
 /// Zero-dependency Media Foundation video-only hardware decoder.
 /// Explicitly disables audio streams so WASAPI / audio decoders are never initialized.
+/// Supports NV12 (8-bit SDR) and P010 (10-bit HDR10) with accurate color-space metadata.
 pub struct VideoDecoder {
     reader: IMFSourceReader,
     pub width: u32,
     pub height: u32,
     pub native_fps: f32,
+    pub color_space: VideoColorSpace,
     pub last_hw_decode: bool,
     sw_upload_tex: Option<ID3D11Texture2D>,
     sw_upload_w: u32,
@@ -56,23 +94,51 @@ impl VideoDecoder {
             reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
             reader.SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, true)?;
 
-            // Negotiate native hardware NV12 output.
-            let out_type: IMFMediaType = MFCreateMediaType()?;
-            out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            out_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
-            reader.SetCurrentMediaType(
-                MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
-                None,
-                &out_type,
-            )?;
+            // Inspect native media type first to detect 10-bit HDR10 (PQ / BT.2020).
+            let native_cs = reader
+                .GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, 0)
+                .ok()
+                .map(|mt| detect_color_space(&mt))
+                .unwrap_or(VideoColorSpace::Bt709Studio);
 
-            let (width, height, native_fps) = read_media_metrics(&reader);
+            // Try P010 for 10-bit HDR10 streams, otherwise negotiate NV12 directly.
+            let mut negotiated_p010 = false;
+            if native_cs.is_hdr() {
+                if let Ok(p010_type) = MFCreateMediaType() {
+                    let _ = p010_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+                    let _ = p010_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_P010);
+                    if reader
+                        .SetCurrentMediaType(
+                            MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                            None,
+                            &p010_type,
+                        )
+                        .is_ok()
+                    {
+                        negotiated_p010 = true;
+                    }
+                }
+            }
+
+            if !negotiated_p010 {
+                let out_type: IMFMediaType = MFCreateMediaType()?;
+                out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+                out_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+                reader.SetCurrentMediaType(
+                    MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                    None,
+                    &out_type,
+                )?;
+            }
+
+            let (width, height, native_fps, cur_cs) = read_media_metrics(&reader, native_cs);
 
             Ok(Self {
                 reader,
                 width,
                 height,
                 native_fps,
+                color_space: cur_cs,
                 last_hw_decode: true,
                 sw_upload_tex: None,
                 sw_upload_w: 0,
@@ -103,10 +169,11 @@ impl VideoDecoder {
             }
 
             if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 {
-                let (w, h, fps) = read_media_metrics(&self.reader);
+                let (w, h, fps, cs) = read_media_metrics(&self.reader, self.color_space);
                 self.width = w;
                 self.height = h;
                 self.native_fps = fps;
+                self.color_space = cs;
                 format_changed = true;
             }
 
@@ -142,6 +209,7 @@ impl VideoDecoder {
                         subresource_index,
                         display_width: self.width,
                         display_height: self.height,
+                        color_space: self.color_space,
                         _timestamp_hns: timestamp,
                         is_hw_decode: true,
                         _format_changed: format_changed,
@@ -149,7 +217,7 @@ impl VideoDecoder {
                 }
             }
 
-            // Fallback path: codec was decoded in software on CPU; upload NV12 once to D3D11 texture.
+            // Fallback path: software decoded frame uploaded once to NV12 D3D11 texture.
             self.last_hw_decode = false;
             if let Some(tex) = self.upload_software_nv12(gpu, &buffer)? {
                 return Ok(Some(DecodedFrame {
@@ -158,6 +226,7 @@ impl VideoDecoder {
                     subresource_index: 0,
                     display_width: self.width,
                     display_height: self.height,
+                    color_space: self.color_space,
                     _timestamp_hns: timestamp,
                     is_hw_decode: false,
                     _format_changed: format_changed,
@@ -166,7 +235,6 @@ impl VideoDecoder {
         }
     }
 
-    /// Reads and discards one frame without presenting (used when dropping FPS on battery).
     pub fn skip_one_frame(&mut self) -> Result<()> {
         let mut flags = 0u32;
         let mut timestamp = 0i64;
@@ -255,7 +323,7 @@ impl VideoDecoder {
             let mut ptr = std::ptr::null_mut();
             let mut cur_len = 0u32;
             if buffer.Lock(&mut ptr, None, Some(&mut cur_len)).is_ok() {
-                let expected = (w * h * 3 / 2) as u32;
+                let expected = w * h * 3 / 2;
                 if cur_len >= expected && !ptr.is_null() {
                     gpu.context
                         .UpdateSubresource(tex, 0, None, ptr as *const _, w, 0);
@@ -269,10 +337,42 @@ impl VideoDecoder {
     }
 }
 
-fn read_media_metrics(reader: &IMFSourceReader) -> (u32, u32, f32) {
+unsafe fn detect_color_space(mt: &IMFMediaType) -> VideoColorSpace {
+    let tf = mt.GetUINT32(&MF_MT_TRANSFER_FUNCTION).unwrap_or(0);
+    let matrix = mt.GetUINT32(&MF_MT_YUV_MATRIX).unwrap_or(0);
+    let range = mt.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).unwrap_or(0);
+    let full_range = range == MFNominalRange_0_255.0 as u32;
+
+    if tf == MFVideoTransFunc_2084.0 as u32 {
+        return VideoColorSpace::Bt2020Hdr10;
+    }
+    if matrix == MFVideoTransferMatrix_BT2020_10.0 as u32
+        || matrix == MFVideoTransferMatrix_BT2020_12.0 as u32
+    {
+        return VideoColorSpace::Bt2020Sdr;
+    }
+    if matrix == MFVideoTransferMatrix_BT601.0 as u32 {
+        return if full_range {
+            VideoColorSpace::Bt601Full
+        } else {
+            VideoColorSpace::Bt601Studio
+        };
+    }
+
+    if full_range {
+        VideoColorSpace::Bt709Full
+    } else {
+        VideoColorSpace::Bt709Studio
+    }
+}
+
+fn read_media_metrics(
+    reader: &IMFSourceReader,
+    fallback_cs: VideoColorSpace,
+) -> (u32, u32, f32, VideoColorSpace) {
     unsafe {
         let Ok(mt) = reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32) else {
-            return (1920, 1080, 30.0);
+            return (1920, 1080, 30.0, fallback_cs);
         };
 
         let mut width = 1920u32;
@@ -282,7 +382,6 @@ fn read_media_metrics(reader: &IMFSourceReader) -> (u32, u32, f32) {
             height = (packed & 0xFFFF_FFFF) as u32;
         }
 
-        // Respect display aperture if codec pads height (e.g., 1088 -> 1080).
         let mut area_bytes = [0u8; std::mem::size_of::<MFVideoArea>()];
         let mut blob_size = 0u32;
         if mt
@@ -310,6 +409,14 @@ fn read_media_metrics(reader: &IMFSourceReader) -> (u32, u32, f32) {
             }
         }
 
-        (width.max(2), height.max(2), fps)
+        let cs = if mt.GetUINT32(&MF_MT_YUV_MATRIX).is_ok()
+            || mt.GetUINT32(&MF_MT_TRANSFER_FUNCTION).is_ok()
+        {
+            detect_color_space(&mt)
+        } else {
+            fallback_cs
+        };
+
+        (width.max(2), height.max(2), fps, cs)
     }
 }

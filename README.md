@@ -1,9 +1,10 @@
 # TinyFlow
 
-> 面向 **Windows 11** 的极致省电、零外部依赖视频动态壁纸引擎（纯 Rust + Win32 / Media Foundation / DirectComposition，单文件约 **550 KB**）。
+> 面向 **Windows 11** 的极致省电、零外部依赖视频动态壁纸引擎（纯 Rust + Win32 / Media Foundation / DirectComposition，单文件约 **615 KB**，内置 **中文 / 日本語 / English / Español / Français** 五国语言）。
 
 [![Platform](https://img.shields.io/badge/Windows-11%2022H2--25H2-0078D4?logo=windows11)](https://github.com/DickProMax/tinyflow/releases)
 [![Release](https://img.shields.io/github/v/release/DickProMax/tinyflow?label=Download)](https://github.com/DickProMax/tinyflow/releases/latest)
+[![Languages](https://img.shields.io/badge/Languages-ZH%20%7C%20JA%20%7C%20EN%20%7C%20ES%20%7C%20FR-6366f1)](#五国语言支持)
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero%20DLLs-22c55e)](#为什么这么省电)
 [![License](https://img.shields.io/badge/License-MIT-blue)](https://github.com/DickProMax/tinyflow)
 
@@ -15,12 +16,12 @@ TinyFlow 采用 **单文件自安装架构**（绿色免安装 + 内置规范安
 
 ### 方式 1：直接下载单文件（最简单 · 推荐）
 
-1. 前往 [**Releases 最新版本页**](https://github.com/DickProMax/tinyflow/releases/latest)，下载 **`tinyflow-x86_64-windows.exe`**（仅约 550 KB）。
+1. 前往 [**Releases 最新版本页**](https://github.com/DickProMax/tinyflow/releases/latest)，下载 **`tinyflow-x86_64-windows.exe`**（仅约 615 KB）。
 2. 直接双击运行：
-   - **首次运行**会自动弹出紧凑型 Win11 Mica 引导界面，**直接把本地 MP4 / MOV / MKV / WebM 视频拖进窗口**即可立即播放。
+   - **首次运行**会自动检测 Windows 系统显示语言（支持中/日/英/西/法）并弹出紧凑型 Win11 Mica 引导界面，**直接把本地 MP4 / MOV / MKV / WebM 视频拖进窗口**即可立即播放。
    - 若从「下载」文件夹运行，顶部会提示 **「一键安装」**，点击即可安装到 `%LOCALAPPDATA%\TinyFlow\tinyflow.exe`，同时自动创建 **开始菜单快捷方式** 与 **Windows「应用和功能」标准卸载项**。
 
-### 方式 2：PowerShell 一行命令安装 / 升级（极客推荐）
+### 方式 2：PowerShell 一行命令安装 / 升级
 
 打开 Windows 终端（PowerShell，无需管理员权限），粘贴执行：
 
@@ -44,11 +45,26 @@ cargo build --release
 
 ---
 
-## 二、首次上手 3 步走
+## 二、核心特性（v0.3.0）
 
-1. **导入壁纸**：在自动弹出的 **「壁纸」** 页点击 **「+ 导入视频」** 或直接把本地视频拖入窗口（支持多屏独立指定不同壁纸或全屏同步）。
-2. **微调省电策略（可选）**：切换到 **「播放与节能」** 页，默认已开启最优组合（30fps 上限 + 智能单屏拼贴遮挡暂停 + 全屏游戏立即释放显存 + 15 秒遮挡深度休眠 + 拔电降帧 20fps + 优先核显 + Win11 EcoQoS 小核调度）。
-3. **关窗即 0 内存**：配置完毕直接关闭设置窗口——设置界面是独立的 `--settings` 短命进程，关窗后 Windows 内核立刻回收 **100% UI 内存**；日后随时点击右下角系统托盘图标即可再次呼出。
+### 五国语言支持
+- 内置 **中文 (`zh`)、日本語 (`ja`)、English (`en`)、Español (`es`)、Français (`fr`)** 完整界面、系统托盘菜单、文件选择器和卸载提示。
+- **首次启动自动适配**：通过 `GetUserDefaultUILanguage()` 自动匹配系统语言，并自动选用对应语言的原生 DirectWrite 字体（`Microsoft YaHei UI` / `Yu Gothic UI` / `Segoe UI`）。
+- **随时手动切换**：点击设置顶栏语言胶囊或进入 **「系统与诊断 → 界面语言」** 实时热切换（设置窗与后台托盘同步生效）。
+
+### 稳定性、防闪屏与精准色彩（P0）
+- **首帧同步静态桌面壁纸（防闪屏）**：导入或切换视频时，异步提取首帧写入本地 BMP 并通过 `IDesktopWallpaper` 同步至底层静态壁纸，进入深度休眠、合盖唤醒或退出软件时画面平滑无闪烁。
+- **合盖睡眠恢复 & 显卡驱动重启自愈**：监听 `PBT_APMSUSPEND` / `PBT_APMRESUMEAUTOMATIC` 与 `DXGI_ERROR_DEVICE_REMOVED / DEVICE_RESET`，睡眠前主动释放显存、唤醒/驱动更新后自动重建 D3D11 + DirectComposition + 桌面挂载层。
+- **完整色域与 10-bit HDR10 (`P010`) 映射**：自动识别片源 BT.601 / BT.709 / BT.2020 与 Studio / Full Range，调用 `IDXGISwapChain3::SetColorSpace1` 与 `ID3D11VideoContext1` 防止画面发灰或过曝。
+- **应用黑白名单规则**：通过 `QueryFullProcessImageNameW` 支持 `force_hibernate_apps`（如运行 `blender.exe` / `obs64.exe` / `davinciresolve.exe` 时即便窗口化也立刻释放显存）与 `ignore_occlusion_apps`（忽略 `rainmeter.exe` / `translucenttb.exe` 等桌面挂件）。
+
+### 日常体验与零依赖省电转码（P1）
+- **零着色器护眼调暗（0%–60%）**：使用 `2×2` 预乘黑色 `IDCompositionSurface`（仅占 16 字节显存，零 Pixel Shader）提升桌面图标文字可读性。
+- **播放倍速调节（0.5x / 0.75x / 1.0x / 1.25x）**：0.75x 舒缓慢放同时进一步降低解码功耗。
+- **多显示器三模式**：支持 **同步全屏 (`Clone`)**、**独立分屏 (`Independent`)** 与 **跨屏拼接 (`Span`)**，跨屏模式按虚拟桌面物理坐标精准切分视频视口。
+- **跟随 Win11 浅色 / 深色主题日夜切换 + 定时轮播**：可为当前视频一键设为浅色/深色壁纸，或按 15/30/60 分钟 / 每次开机自动轮播壁纸库。
+- **托盘最近壁纸子菜单 & 全局热键**：托盘右键展开最近 6 条壁纸快速切换；全局热键 `Ctrl+Alt+Shift+P` 一键暂停/恢复、`Ctrl+Alt+Shift+N` 下一张壁纸。
+- **内置零依赖「省电转码」（无需 FFmpeg）**：基于 Windows 原生 Media Foundation `IMFSinkWriter` 离线硬件编码，一键剥离音轨并生成 ≤1080p / ≤30fps 的低功耗 H.264 副本（支持设置页一键点击或命令行 `--optimize`）。
 
 ---
 
@@ -57,11 +73,12 @@ cargo build --release
 | 命令 | 说明 |
 | :--- | :--- |
 | `tinyflow.exe` | 启动后台常驻守护进程（首次无配置自动拉起设置引导，之后静默驻留托盘） |
-| `tinyflow.exe --settings` | 单独呼出 Win11 Mica 可视化设置窗口（关窗即退出） |
+| `tinyflow.exe --settings` | 单独呼出 Win11 Mica 可视化设置窗口（关窗即退出，释放 100% UI 内存） |
 | `tinyflow.exe --video "D:\a.mp4"` | 命令行切换壁纸（后台运行中实时热重载） |
+| `tinyflow.exe --optimize "D:\4k.mp4"` | 使用系统原生 Media Foundation 生成无音轨、≤1080p/30fps 省电 H.264 副本 |
 | `tinyflow.exe --install` | 免管理员安装至 `%LOCALAPPDATA%\TinyFlow`，创建开始菜单快捷方式与系统卸载项（可加 `--autostart`） |
 | `tinyflow.exe --uninstall` | 完整卸载：优雅停止后台进程、清理开机自启、开始菜单快捷方式、卸载注册表与程序本体 |
-| `tinyflow.exe --self-test "D:\a.mp4"` | 运行硬件解码 / MPO / 显存回收自检诊断 |
+| `tinyflow.exe --self-test "D:\a.mp4"` | 运行系统语言 / 硬件解码 / 色域 / MPO / 显存回收自检诊断 |
 
 > **通过系统卸载**：规范安装后，也可直接在 **Windows 设置 → 应用 → 安装的应用 → TinyFlow → 卸载**，或在设置界面 **「系统与诊断」** 页双击 **「卸载 TinyFlow」** 一键清理。
 
@@ -71,13 +88,13 @@ cargo build --release
 
 - **三层递进硬件呈现管线**（复刻 Chromium `SwapChainPresenter` 思路）：
   1. `IDXGIDecodeSwapChain`（DPB 纹理数组零拷贝 MPO）
-  2. `IDXGIFactoryMedia::CreateSwapChainForCompositionSurfaceHandle`（原生 `DXGI_FORMAT_NV12` + `CopySubresourceRegion` + `DirectComposition` 硬件缩放 **MPO**，零 YUV→RGB 转换与 3D 着色器，3K/4K 屏大幅节省交换链显存）
-  3. `ID3D11VideoProcessorBlt` + Flip Composition SwapChain（通用固定管线兜底）
+  2. `IDXGIFactoryMedia::CreateSwapChainForCompositionSurfaceHandle`（原生 `NV12` / `P010` + `CopySubresourceRegion` + `DirectComposition` 硬件缩放 **MPO**，零 YUV→RGB 转换与 3D 着色器）
+  3. `ID3D11VideoProcessorBlt` + Flip Composition SwapChain（带显式色域转换的固定管线兜底）
 - **物理禁用音频管线**：`IMFSourceReader` 只勾选首条视频流，永不初始化音频解码器与 WASAPI 会话。
 - **深度笔记本与游戏零影响**：
   - `DXGI_GPU_PREFERENCE_MINIMUM_POWER` 优先锁定核显，避免唤醒独显（保持 D3cold）。
   - Win11 **EcoQoS** 锁定 E-Core 小核调度，绝不调用 `timeBeginPeriod(1)` 破坏系统 15.6ms 时钟合并。
-  - `SetWinEventHook` + `DWMWA_CLOAKED` + `HRGN` 单屏精确遮挡（连多窗口拼贴也能精准识别），全屏游戏与长时遮挡自动销毁解码器并调用 `IDXGIDevice3::Trim()` + 工作集裁剪，休眠态常驻内存约 **5 MB**、显存归零。
+  - `SetWinEventHook` + `DWMWA_CLOAKED` + `HRGN` 单屏精确遮挡（连多窗口拼贴也能精准识别），全屏游戏、黑名单应用与长时遮挡自动销毁解码器并调用 `IDXGIDevice3::Trim()` + 工作集裁剪，休眠态常驻内存约 **5 MB**、显存归零。
 - **原生适配 Windows 11 24H2 / 25H2**：运行时自动探测 `RaisedDesktop` 与传统 `WorkerW` 双拓扑，支持 `explorer.exe` 重启自愈与多屏热插拔。
 
 ---
@@ -88,8 +105,8 @@ cargo build --release
   开源个人构建未购买商业 EV 代码签名证书，首次运行点击「更多信息 → 仍要运行」即可；也可通过 `SHA256SUMS.txt` 校验或自行 `cargo build --release` 从源码编译。
 - **如何确认当前真的走上了核显 + MPO 低功耗路径？**
   点击托盘打开设置 → 切到 **「系统与诊断」** 页，直接查看实时遥测卡片中的 **绑定显卡**、**桌面拓扑（`24H2+ Raised`）**、**呈现路径（`MPO Native NV12`）**、**D3D11VA 硬解** 与 **工作集内存**。
-- **视频壁纸有轻微循环顿挫怎么办？**
-  TinyFlow 采用零预缓冲直接尾帧回绕以保持极低内存占用；建议选用首尾帧对齐的 H.264/HEVC MP4（24–30fps 最佳，无音轨更轻量）。
+- **高码率 4K / 60fps 或软件解码视频耗电偏高怎么办？**
+  在 **「壁纸」** 页选中该视频，点击操作条上的 **「省电转码」**（或运行 `tinyflow.exe --optimize <视频路径>`），TinyFlow 会用 Windows 内置硬编生成一个无音轨、≤1080p/30fps 的 H.264 副本并自动切换。
 
 ## License
 

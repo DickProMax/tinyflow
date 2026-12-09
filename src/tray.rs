@@ -1,4 +1,6 @@
-use windows::core::{w, PCWSTR};
+use std::path::Path;
+
+use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
@@ -9,10 +11,11 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, SetForegroundWindow,
-    SetMenuDefaultItem, TrackPopupMenu, HICON, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    SetMenuDefaultItem, TrackPopupMenu, HICON, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP,
 };
 
+use crate::i18n::{tr, Lang};
 use crate::icon::create_app_icon;
 
 pub const WM_TRAY_ICON: u32 = WM_APP + 10;
@@ -20,9 +23,12 @@ pub const WM_TRAY_ICON: u32 = WM_APP + 10;
 pub const CMD_OPEN_SETTINGS: usize = 1001;
 pub const CMD_PICK_VIDEO: usize = 1002;
 pub const CMD_TOGGLE_PAUSE: usize = 1003;
-pub const CMD_REATTACH: usize = 1004;
-pub const CMD_TRIM_VRAM: usize = 1005;
+pub const CMD_NEXT_WALL: usize = 1004;
+pub const CMD_REATTACH: usize = 1005;
+pub const CMD_TRIM_VRAM: usize = 1006;
 pub const CMD_QUIT: usize = 1099;
+pub const CMD_RECENT_BASE: usize = 1200;
+pub const CMD_RECENT_MAX: usize = 6;
 
 pub struct TrayIcon {
     hwnd: HWND,
@@ -31,18 +37,24 @@ pub struct TrayIcon {
 }
 
 impl TrayIcon {
-    pub fn new(hwnd: HWND) -> Self {
+    pub fn new(hwnd: HWND, lang: Lang) -> Self {
         let icon = create_app_icon();
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
             uID: 1,
-            uFlags: NIF_MESSAGE | NIF_TIP | if icon.is_some() { NIF_ICON } else { Default::default() },
+            uFlags: NIF_MESSAGE
+                | NIF_TIP
+                | if icon.is_some() {
+                    NIF_ICON
+                } else {
+                    Default::default()
+                },
             uCallbackMessage: WM_TRAY_ICON,
             hIcon: icon.unwrap_or_default(),
             ..Default::default()
         };
-        write_tip(&mut nid.szTip, "TinyFlow — 极致省电动态壁纸");
+        write_tip(&mut nid.szTip, tr(lang).tray_tip_default);
         unsafe {
             let _ = Shell_NotifyIconW(NIM_ADD, &nid);
         }
@@ -53,7 +65,7 @@ impl TrayIcon {
         }
     }
 
-    pub fn re_add(&self) {
+    pub fn re_add(&self, lang: Lang) {
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.hwnd,
@@ -69,7 +81,7 @@ impl TrayIcon {
             hIcon: self.icon.unwrap_or_default(),
             ..Default::default()
         };
-        write_tip(&mut nid.szTip, "TinyFlow — 极致省电动态壁纸");
+        write_tip(&mut nid.szTip, tr(lang).tray_tip_default);
         unsafe {
             let _ = Shell_NotifyIconW(NIM_ADD, &nid);
         }
@@ -89,14 +101,64 @@ impl TrayIcon {
         }
     }
 
-    pub fn show_context_menu(&self, is_paused: bool) {
+    pub fn show_context_menu(
+        &self,
+        lang: Lang,
+        is_paused: bool,
+        library: &[String],
+        active_video: &str,
+    ) {
+        let s = tr(lang);
         unsafe {
             let Ok(menu) = CreatePopupMenu() else {
                 return;
             };
-            let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_SETTINGS, w!("打开 TinyFlow 设置..."));
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_OPEN_SETTINGS,
+                &HSTRING::from(s.tray_open_settings),
+            );
             let _ = SetMenuDefaultItem(menu, CMD_OPEN_SETTINGS as u32, 0);
-            let _ = AppendMenuW(menu, MF_STRING, CMD_PICK_VIDEO, w!("快速选择视频壁纸..."));
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_PICK_VIDEO,
+                &HSTRING::from(s.tray_pick_video),
+            );
+
+            // Quick-switch cascading submenu for up to 6 recent wallpapers
+            if !library.is_empty() {
+                if let Ok(sub) = CreatePopupMenu() {
+                    for (i, path) in library.iter().take(CMD_RECENT_MAX).enumerate() {
+                        let name = Path::new(path)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(path);
+                        let flags = if active_video.eq_ignore_ascii_case(path) {
+                            MF_STRING | MF_CHECKED
+                        } else {
+                            MF_STRING
+                        };
+                        let _ = AppendMenuW(sub, flags, CMD_RECENT_BASE + i, &HSTRING::from(name));
+                    }
+                    let _ = AppendMenuW(
+                        menu,
+                        MF_POPUP,
+                        sub.0 as usize,
+                        &HSTRING::from(s.tray_recent),
+                    );
+                }
+            }
+            if library.len() > 1 {
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    CMD_NEXT_WALL,
+                    &HSTRING::from(s.tray_next_wall),
+                );
+            }
+
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
             let pause_flags = if is_paused {
@@ -104,16 +166,22 @@ impl TrayIcon {
             } else {
                 MF_STRING
             };
-            let pause_label = if is_paused {
-                w!("已暂停（点击恢复）")
-            } else {
-                w!("暂停动态壁纸")
-            };
-            let _ = AppendMenuW(menu, pause_flags, CMD_TOGGLE_PAUSE, pause_label);
-            let _ = AppendMenuW(menu, MF_STRING, CMD_REATTACH, w!("重建桌面挂载层"));
-            let _ = AppendMenuW(menu, MF_STRING, CMD_TRIM_VRAM, w!("立即回收显存/内存"));
+            let pause_label = if is_paused { s.tray_resume } else { s.tray_pause };
+            let _ = AppendMenuW(
+                menu,
+                pause_flags,
+                CMD_TOGGLE_PAUSE,
+                &HSTRING::from(pause_label),
+            );
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_REATTACH,
+                &HSTRING::from(s.tray_reattach),
+            );
+            let _ = AppendMenuW(menu, MF_STRING, CMD_TRIM_VRAM, &HSTRING::from(s.tray_trim));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("退出 TinyFlow"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, &HSTRING::from(s.tray_quit));
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -162,19 +230,26 @@ fn write_tip(buf: &mut [u16; 128], text: &str) {
 }
 
 /// Opens the native Windows 11 file picker filtered to supported hardware-decoded video formats.
-pub fn pick_video_file(owner: HWND) -> Option<String> {
+pub fn pick_video_file(owner: HWND, lang: Lang) -> Option<String> {
+    let s = tr(lang);
+    let title_h = HSTRING::from(s.picker_title);
+    let vid_name = HSTRING::from(s.picker_videos);
+    let vid_spec = HSTRING::from("*.mp4;*.mov;*.m4v;*.mkv;*.wmv;*.webm");
+    let all_name = HSTRING::from(s.picker_all);
+    let all_spec = HSTRING::from("*.*");
+
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        let _ = dialog.SetTitle(w!("选择视频壁纸 — TinyFlow"));
+        let _ = dialog.SetTitle(&title_h);
         let filters = [
             COMDLG_FILTERSPEC {
-                pszName: w!("视频文件 (*.mp4;*.mov;*.m4v;*.mkv;*.wmv;*.webm)"),
-                pszSpec: w!("*.mp4;*.mov;*.m4v;*.mkv;*.wmv;*.webm"),
+                pszName: PCWSTR(vid_name.as_ptr()),
+                pszSpec: PCWSTR(vid_spec.as_ptr()),
             },
             COMDLG_FILTERSPEC {
-                pszName: w!("所有文件 (*.*)"),
-                pszSpec: w!("*.*"),
+                pszName: PCWSTR(all_name.as_ptr()),
+                pszSpec: PCWSTR(all_spec.as_ptr()),
             },
         ];
         let _ = dialog.SetFileTypes(&filters);

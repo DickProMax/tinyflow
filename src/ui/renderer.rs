@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
-use windows::core::{w, Interface, Result};
+use windows::core::{HSTRING, Interface, Result};
+use crate::i18n::Lang;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
@@ -53,7 +54,7 @@ pub struct D2DRenderer {
     swapchain: IDXGISwapChain1,
     target_bmp: Option<ID2D1Bitmap1>,
     brush: ID2D1SolidColorBrush,
-    _dwrite: IDWriteFactory,
+    dwrite: IDWriteFactory,
     pub font_title: IDWriteTextFormat,
     pub font_heading: IDWriteTextFormat,
     pub font_body: IDWriteTextFormat,
@@ -67,7 +68,7 @@ pub struct D2DRenderer {
 }
 
 impl D2DRenderer {
-    pub fn new(hwnd: HWND, width_px: u32, height_px: u32, dpi: f32) -> Result<Self> {
+    pub fn new(hwnd: HWND, width_px: u32, height_px: u32, dpi: f32, lang: Lang) -> Result<Self> {
         unsafe {
             // Prefer lowest-power iGPU so opening Settings never wakes a hybrid laptop's dGPU.
             let factory6: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
@@ -175,12 +176,14 @@ impl D2DRenderer {
             )?;
 
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let font_title = make_font(&dwrite, 16.0, DWRITE_FONT_WEIGHT_BOLD, false)?;
-            let font_heading = make_font(&dwrite, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?;
-            let font_body = make_font(&dwrite, 12.5, DWRITE_FONT_WEIGHT_NORMAL, false)?;
-            let font_body_semi = make_font(&dwrite, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?;
-            let font_small = make_font(&dwrite, 11.0, DWRITE_FONT_WEIGHT_NORMAL, false)?;
-            let font_caption = make_font(&dwrite, 10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?;
+            let font_title = make_font(&dwrite, 16.0, DWRITE_FONT_WEIGHT_BOLD, false, lang)?;
+            let font_heading = make_font(&dwrite, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang)?;
+            let font_body = make_font(&dwrite, 12.5, DWRITE_FONT_WEIGHT_NORMAL, false, lang)?;
+            let font_body_semi =
+                make_font(&dwrite, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang)?;
+            let font_small = make_font(&dwrite, 11.0, DWRITE_FONT_WEIGHT_NORMAL, false, lang)?;
+            let font_caption =
+                make_font(&dwrite, 10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang)?;
 
             let mut renderer = Self {
                 _d3d: d3d,
@@ -193,7 +196,7 @@ impl D2DRenderer {
                 swapchain,
                 target_bmp: None,
                 brush,
-                _dwrite: dwrite,
+                dwrite,
                 font_title,
                 font_heading,
                 font_body,
@@ -207,6 +210,30 @@ impl D2DRenderer {
             };
             renderer.bind_backbuffer()?;
             Ok(renderer)
+        }
+    }
+
+    /// Live-switches DirectWrite font family & locale when the user switches UI language.
+    pub fn set_language(&mut self, lang: Lang) {
+        unsafe {
+            if let Ok(f) = make_font(&self.dwrite, 16.0, DWRITE_FONT_WEIGHT_BOLD, false, lang) {
+                self.font_title = f;
+            }
+            if let Ok(f) = make_font(&self.dwrite, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang) {
+                self.font_heading = f;
+            }
+            if let Ok(f) = make_font(&self.dwrite, 12.5, DWRITE_FONT_WEIGHT_NORMAL, false, lang) {
+                self.font_body = f;
+            }
+            if let Ok(f) = make_font(&self.dwrite, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang) {
+                self.font_body_semi = f;
+            }
+            if let Ok(f) = make_font(&self.dwrite, 11.0, DWRITE_FONT_WEIGHT_NORMAL, false, lang) {
+                self.font_small = f;
+            }
+            if let Ok(f) = make_font(&self.dwrite, 10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang) {
+                self.font_caption = f;
+            }
         }
     }
 
@@ -448,15 +475,18 @@ unsafe fn make_font(
     size: f32,
     weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT,
     wrap: bool,
+    lang: Lang,
 ) -> Result<IDWriteTextFormat> {
+    let family = HSTRING::from(lang.font_family());
+    let locale = HSTRING::from(lang.locale_tag());
     let fmt = dwrite.CreateTextFormat(
-        w!("Microsoft YaHei UI"),
+        &family,
         None,
         weight,
         DWRITE_FONT_STYLE_NORMAL,
         DWRITE_FONT_STRETCH_NORMAL,
         size,
-        w!("zh-CN"),
+        &locale,
     )?;
     let _ = fmt.SetWordWrapping(if wrap {
         DWRITE_WORD_WRAPPING_WRAP

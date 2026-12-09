@@ -163,13 +163,12 @@ pub fn uninstall_self(remove_config: bool, show_dialog: bool) -> Result<(), Stri
     }
 
     if show_dialog {
+        let lang = AppConfig::load().language.resolve();
+        let s = crate::i18n::tr(lang);
+        let body = HSTRING::from(s.uninstall_done_body);
+        let title = HSTRING::from(s.uninstall_done_title);
         unsafe {
-            MessageBoxW(
-                None,
-                w!("TinyFlow 已从本机完整卸载（已清理后台进程、开机自启、开始菜单及系统应用列表）。"),
-                w!("TinyFlow 卸载完成"),
-                MB_OK | MB_ICONINFORMATION,
-            );
+            MessageBoxW(None, &body, &title, MB_OK | MB_ICONINFORMATION);
         }
     }
 

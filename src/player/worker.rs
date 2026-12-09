@@ -2,13 +2,15 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::config::ScaleMode;
 use super::decoder::VideoDecoder;
 use super::gpu::GpuContext;
-use super::presenter::DirectCompPresenter;
+use super::presenter::{DirectCompPresenter, SpanSlice};
 use super::{PlaybackState, RenderPath};
 
 #[derive(Debug, Clone)]
@@ -42,8 +44,11 @@ impl Default for WorkerTelemetry {
 struct WorkerControl {
     video_path: String,
     scale_mode: ScaleMode,
+    span_slice: SpanSlice,
+    dim_percent: u8,
     desired_state: PlaybackState,
     fps_cap: u32,
+    speed_percent: u32,
     dst_w: u32,
     dst_h: u32,
     stop: bool,
@@ -58,22 +63,31 @@ pub struct MonitorPlayer {
 }
 
 impl MonitorPlayer {
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         gpu: Arc<GpuContext>,
         hwnd: HWND,
+        notify_ctrl_hwnd: HWND,
+        gpu_lost_msg: u32,
         dst_w: u32,
         dst_h: u32,
         video_path: String,
         scale_mode: ScaleMode,
+        span_slice: SpanSlice,
+        dim_percent: u8,
         initial_state: PlaybackState,
         fps_cap: u32,
+        speed_percent: u32,
     ) -> Self {
         let control = Arc::new((
             Mutex::new(WorkerControl {
                 video_path: video_path.clone(),
                 scale_mode,
+                span_slice,
+                dim_percent,
                 desired_state: initial_state,
                 fps_cap,
+                speed_percent: speed_percent.clamp(25, 200),
                 dst_w: dst_w.max(2),
                 dst_h: dst_h.max(2),
                 stop: false,
@@ -94,6 +108,7 @@ impl MonitorPlayer {
         let ctrl_clone = Arc::clone(&control);
         let tele_clone = Arc::clone(&telemetry);
         let hwnd_raw = hwnd.0 as isize;
+        let notify_raw = notify_ctrl_hwnd.0 as isize;
 
         let handle = thread::Builder::new()
             .name("tinyflow-player".to_string())
@@ -104,6 +119,8 @@ impl MonitorPlayer {
                 run_worker_loop(
                     gpu,
                     HWND(hwnd_raw as *mut _),
+                    HWND(notify_raw as *mut _),
+                    gpu_lost_msg,
                     ctrl_clone,
                     tele_clone,
                 );
@@ -120,12 +137,16 @@ impl MonitorPlayer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update(
         &self,
         video_path: String,
         scale_mode: ScaleMode,
+        span_slice: SpanSlice,
+        dim_percent: u8,
         desired_state: PlaybackState,
         fps_cap: u32,
+        speed_percent: u32,
         dst_w: u32,
         dst_h: u32,
     ) {
@@ -133,8 +154,11 @@ impl MonitorPlayer {
         if let Ok(mut guard) = lock.lock() {
             guard.video_path = video_path;
             guard.scale_mode = scale_mode;
+            guard.span_slice = span_slice;
+            guard.dim_percent = dim_percent;
             guard.desired_state = desired_state;
             guard.fps_cap = fps_cap;
+            guard.speed_percent = speed_percent.clamp(25, 200);
             guard.dst_w = dst_w.max(2);
             guard.dst_h = dst_h.max(2);
             cvar.notify_all();
@@ -173,19 +197,30 @@ impl Drop for MonitorPlayer {
     }
 }
 
+fn is_device_lost(err: &windows::core::Error) -> bool {
+    let code = err.code();
+    code == DXGI_ERROR_DEVICE_REMOVED || code == DXGI_ERROR_DEVICE_RESET
+}
+
 fn run_worker_loop(
     gpu: Arc<GpuContext>,
     hwnd: HWND,
+    notify_ctrl_hwnd: HWND,
+    gpu_lost_msg: u32,
     control: Arc<(Mutex<WorkerControl>, Condvar)>,
     telemetry: Arc<RwLock<WorkerTelemetry>>,
 ) {
-    let (init_w, init_h, init_scale) = {
+    let (init_w, init_h, init_scale, init_span, init_dim) = {
         let g = control.0.lock().unwrap();
-        (g.dst_w, g.dst_h, g.scale_mode)
+        (g.dst_w, g.dst_h, g.scale_mode, g.span_slice, g.dim_percent)
     };
 
     let mut presenter = match DirectCompPresenter::new(&gpu, hwnd, init_w, init_h, init_scale) {
-        Ok(p) => p,
+        Ok(mut p) => {
+            p.set_span_slice(init_span);
+            p.set_dim_percent(&gpu, init_dim);
+            p
+        }
         Err(e) => {
             if let Ok(mut t) = telemetry.write() {
                 t.last_error = Some(format!("DirectComposition init failed: {e}"));
@@ -204,7 +239,6 @@ fn run_worker_loop(
     let mut failed_path = String::new();
 
     loop {
-        // Read current desired state; block with zero CPU if inactive.
         let cfg = {
             let (lock, cvar) = &*control;
             let mut guard = lock.lock().unwrap();
@@ -221,8 +255,8 @@ fn run_worker_loop(
 
                 match effective_state {
                     PlaybackState::NoVideo | PlaybackState::Hibernated => {
-                        let had_resources = decoder.is_some()
-                            || presenter.active_path() != RenderPath::Idle;
+                        let had_resources =
+                            decoder.is_some() || presenter.active_path() != RenderPath::Idle;
                         if had_resources {
                             decoder = None;
                             opened_path.clear();
@@ -267,7 +301,6 @@ fn run_worker_loop(
                     }
                     PlaybackState::Active | PlaybackState::EcoThrottled => {
                         if !failed_path.is_empty() && failed_path == guard.video_path {
-                            // Avoid busy-spinning on an unreadable file until user picks another.
                             guard = cvar.wait(guard).unwrap();
                             continue;
                         }
@@ -282,9 +315,10 @@ fn run_worker_loop(
         }
 
         presenter.set_scale_mode(cfg.scale_mode);
-        presenter.resize(cfg.dst_w, cfg.dst_h);
+        presenter.set_span_slice(cfg.span_slice);
+        presenter.resize(&gpu, cfg.dst_w, cfg.dst_h);
+        presenter.set_dim_percent(&gpu, cfg.dim_percent);
 
-        // Open or reopen decoder when video path changes or waking from Hibernated.
         if decoder.is_none() || opened_path != cfg.video_path {
             decoder = None;
             opened_path.clear();
@@ -321,15 +355,15 @@ fn run_worker_loop(
             continue;
         };
 
-        // Compute target cadence (respecting FPS cap and battery throttle) while maintaining 1.0x speed.
-        let native_fps = dec.native_fps.clamp(1.0, 240.0);
+        // Playback speed multiplier (e.g. 0.75x slows motion AND lowers power further!).
+        let speed = (cfg.speed_percent as f32 / 100.0).clamp(0.25, 2.0);
+        let native_fps = (dec.native_fps * speed).clamp(1.0, 240.0);
         let target_fps = if cfg.fps_cap > 0 {
             (cfg.fps_cap as f32).min(native_fps)
         } else {
             native_fps
         };
 
-        // Wait until next frame deadline using Condvar::wait_timeout (never sets timeBeginPeriod(1)).
         let now = Instant::now();
         if next_frame_due > now {
             let wait_dur = next_frame_due - now;
@@ -347,8 +381,6 @@ fn run_worker_loop(
             }
         }
 
-        // If target_fps < native_fps (e.g. 60fps source capped to 30fps or 20fps on battery),
-        // discard surplus frames cleanly so playback remains at natural 1.0x wall-clock speed.
         let ratio = (native_fps / target_fps).max(1.0);
         frame_skip_accum += ratio - 1.0;
         let frames_to_skip = frame_skip_accum.floor() as u32;
@@ -362,6 +394,17 @@ fn run_worker_loop(
         match dec.read_next_frame(&gpu) {
             Ok(Some(frame)) => {
                 if let Err(e) = presenter.present(&gpu, &frame) {
+                    if is_device_lost(&e) && !notify_ctrl_hwnd.0.is_null() {
+                        unsafe {
+                            let _ = PostMessageW(
+                                notify_ctrl_hwnd,
+                                gpu_lost_msg,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                        break;
+                    }
                     update_telemetry(
                         &telemetry,
                         cfg.desired_state,
@@ -395,12 +438,21 @@ fn run_worker_loop(
                 }
             }
             Ok(None) => {
-                // Empty video stream
                 failed_path = opened_path.clone();
                 continue;
             }
-            Err(_) => {
-                // Attempt graceful recovery by reopening once on transient error
+            Err(e) => {
+                if is_device_lost(&e) && !notify_ctrl_hwnd.0.is_null() {
+                    unsafe {
+                        let _ = PostMessageW(
+                            notify_ctrl_hwnd,
+                            gpu_lost_msg,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                    break;
+                }
                 decoder = None;
                 thread::sleep(Duration::from_millis(200));
                 continue;
@@ -409,7 +461,6 @@ fn run_worker_loop(
 
         let frame_interval = Duration::from_secs_f64(1.0 / target_fps as f64);
         next_frame_due += frame_interval;
-        // Clamp drift if we fell behind by > 2 frames
         let after = Instant::now();
         if after > next_frame_due + frame_interval * 2 {
             next_frame_due = after;

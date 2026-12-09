@@ -3,7 +3,8 @@ pub mod theme;
 pub mod thumbnails;
 
 use std::cell::RefCell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -20,19 +21,20 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DispatchMessageW, FindWindowW, GetClientRect,
-    GetMessageW, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassExW, SendMessageW,
-    SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HICON,
-    ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, MINMAXINFO, MSG, SWP_NOACTIVATE, SWP_NOZORDER,
-    SW_RESTORE, SW_SHOW, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETTINGCHANGE,
-    WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_EX_NOREDIRECTIONBITMAP,
-    WS_OVERLAPPEDWINDOW,
+    GetMessageW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
+    TranslateMessage, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, MINMAXINFO, MSG,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, WM_APP, WM_DESTROY, WM_DPICHANGED,
+    WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_ACCEPTFILES,
+    WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::config::{
-    is_supported_video_file, set_autostart_enabled, AppConfig, BatteryPolicy, OcclusionMode,
-    ScaleMode,
+    is_supported_video_file, set_autostart_enabled, AppConfig, BatteryPolicy, MultiMonitorMode,
+    OcclusionMode, ScaleMode,
 };
+use crate::i18n::{tr, Lang, LanguageSetting};
 use crate::icon::create_app_icon;
 use crate::install::{
     detect_install_status, install_self, open_install_folder, open_releases_page, uninstall_self,
@@ -41,15 +43,16 @@ use crate::install::{
 use crate::ipc::{self, DaemonTelemetry};
 use crate::tray::pick_video_file;
 use renderer::D2DRenderer;
-use theme::{apply_win11_mica, rgba, ThemePalette};
+use theme::{apply_win11_mica, is_system_dark_mode, rgba, ThemePalette};
 use thumbnails::{ThumbnailLoader, WM_THUMBNAIL_READY};
 
 const SETTINGS_CLASS: PCWSTR = w!("TinyFlowSettingsWindow");
 const TIMER_TELEMETRY_POLL: usize = 101;
-const DEFAULT_W_DIP: i32 = 760;
-const DEFAULT_H_DIP: i32 = 520;
-const MIN_W_DIP: i32 = 640;
-const MIN_H_DIP: i32 = 440;
+const WM_OPTIMIZE_DONE: u32 = WM_APP + 41;
+const DEFAULT_W_DIP: i32 = 780;
+const DEFAULT_H_DIP: i32 = 560;
+const MIN_W_DIP: i32 = 680;
+const MIN_H_DIP: i32 = 460;
 const HEADER_H: f32 = 46.0;
 const STATUS_BAR_H: f32 = 28.0;
 
@@ -63,20 +66,32 @@ enum Tab {
 #[derive(Debug, Clone)]
 enum Action {
     SelectTab(Tab),
+    CycleLanguage,
+    SetLanguage(LanguageSetting),
     SelectMonitor(usize),
+    SetMultiMonitorMode(MultiMonitorMode),
     ImportVideo,
     ApplyVideo(String),
     RemoveLibraryVideo(String),
-    ToggleSameOnAll,
-    SetOcclusionMode(OcclusionMode),
-    ToggleHibernateFullscreen,
-    SetHibernateDelay(u32),
-    SetBatteryPolicy(BatteryPolicy),
-    TogglePauseBatterySaver,
-    TogglePreferIgpu,
-    ToggleEcoQos,
+    SetLightVideo(String),
+    SetDarkVideo(String),
+    OptimizeActiveVideo(String),
     SetScaleMode(ScaleMode),
     SetFpsCap(u32),
+    SetSpeedPercent(u32),
+    SetDimPercent(u8),
+    SetOcclusionMode(OcclusionMode),
+    SetHibernateDelay(u32),
+    ToggleHibernateFullscreen,
+    TogglePauseBatterySaver,
+    ToggleSyncStatic,
+    ToggleHotkeys,
+    SetBatteryPolicy(BatteryPolicy),
+    SetPlaylistInterval(u32),
+    TogglePreferIgpu,
+    ToggleEcoQos,
+    ToggleThemeAutoSwitch,
+    ToggleForceHibernateApp(String),
     ToggleAutostart,
     ToggleManualPause,
     InstallToMachine,
@@ -99,6 +114,7 @@ struct SettingsApp {
     renderer: D2DRenderer,
     palette: ThemePalette,
     config: AppConfig,
+    lang: Lang,
     telemetry: Option<DaemonTelemetry>,
     install_status: InstallStatus,
     thumbs: ThumbnailLoader,
@@ -112,6 +128,8 @@ struct SettingsApp {
     icon: Option<HICON>,
     toast: Option<String>,
     confirm_uninstall: bool,
+    optimizing: bool,
+    optimize_rx: Option<Receiver<Result<PathBuf, String>>>,
 }
 
 thread_local! {
@@ -161,7 +179,7 @@ pub fn run_settings_window() {
             return;
         };
 
-        // Size exact DPI-scaled client area (760x520 DIP) and center on primary monitor before showing.
+        // Size exact DPI-scaled client area and center on primary monitor before showing.
         let dpi_u32 = GetDpiForWindow(hwnd).max(96);
         let (win_x, win_y, win_w, win_h) =
             compute_centered_window_rect(DEFAULT_W_DIP, DEFAULT_H_DIP, dpi_u32, ex_style);
@@ -200,17 +218,20 @@ pub fn run_settings_window() {
         let _ = GetClientRect(hwnd, &mut cr);
         let dpi = GetDpiForWindow(hwnd).max(96) as f32;
 
+        let config = AppConfig::load();
+        let lang = config.language.resolve();
+
         let Ok(renderer) = D2DRenderer::new(
             hwnd,
             (cr.right - cr.left).max(64) as u32,
             (cr.bottom - cr.top).max(64) as u32,
             dpi,
+            lang,
         ) else {
             CoUninitialize();
             return;
         };
 
-        let config = AppConfig::load();
         let mut thumbs = ThumbnailLoader::new(hwnd);
         for path in &config.library {
             thumbs.request(path);
@@ -223,6 +244,7 @@ pub fn run_settings_window() {
             renderer,
             palette,
             config,
+            lang,
             telemetry,
             install_status,
             thumbs,
@@ -236,6 +258,8 @@ pub fn run_settings_window() {
             icon,
             toast: None,
             confirm_uninstall: false,
+            optimizing: false,
+            optimize_rx: None,
         };
         app.render();
 
@@ -320,10 +344,21 @@ impl SettingsApp {
         if ipc::send_command("RELOAD").is_some() {
             self.toast = Some(toast_msg.to_string());
         } else {
-            self.toast = Some("已保存配置（后台未运行）".to_string());
+            self.toast = Some(tr(self.lang).toast_saved_offline.to_string());
         }
         self.telemetry = ipc::query_telemetry();
         self.request_repaint();
+    }
+
+    fn apply_language(&mut self, setting: LanguageSetting) {
+        self.config.language = setting;
+        let resolved = setting.resolve();
+        if resolved != self.lang {
+            self.lang = resolved;
+            self.renderer.set_language(resolved);
+        }
+        let msg = tr(self.lang).toast_saved;
+        self.save_and_reload(msg);
     }
 
     fn import_paths(&mut self, paths: Vec<String>) {
@@ -340,7 +375,7 @@ impl SettingsApp {
         if let Some(first) = imported_first {
             self.apply_video_to_target(first);
         } else {
-            self.toast = Some("仅支持 MP4 / MOV / MKV / WMV / WebM".to_string());
+            self.toast = Some(tr(self.lang).toast_unsupported.to_string());
             self.request_repaint();
         }
     }
@@ -350,8 +385,16 @@ impl SettingsApp {
         self.thumbs.request(&path);
         self.config.manual_paused = false;
 
-        if self.config.same_on_all_monitors {
-            self.config.video_path = path;
+        if self.config.multi_monitor_mode != MultiMonitorMode::Independent {
+            self.config.video_path = path.clone();
+            // If theme auto-switch is active, update the current theme slot so user selection takes effect immediately.
+            if self.config.theme_auto_switch {
+                if is_system_dark_mode() {
+                    self.config.dark_video_path = path;
+                } else {
+                    self.config.light_video_path = path;
+                }
+            }
         } else if let Some(dev) = self.selected_monitor_device() {
             self.config.set_monitor_video(&dev, path.clone());
             if self.config.video_path.is_empty() {
@@ -360,7 +403,54 @@ impl SettingsApp {
         } else {
             self.config.video_path = path;
         }
-        self.save_and_reload("已切换壁纸并热更新");
+        let msg = tr(self.lang).toast_saved;
+        self.save_and_reload(msg);
+    }
+
+    fn start_eco_optimize(&mut self, path: String) {
+        if self.optimizing || path.is_empty() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.optimize_rx = Some(rx);
+        self.optimizing = true;
+        self.toast = Some(tr(self.lang).toast_optimizing.to_string());
+        self.request_repaint();
+
+        let hwnd_raw = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let result = crate::player::transcode::optimize_video_for_eco(&path);
+            let _ = tx.send(result);
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut _),
+                    WM_OPTIMIZE_DONE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+
+    fn handle_optimize_done(&mut self) {
+        self.optimizing = false;
+        let Some(rx) = self.optimize_rx.take() else {
+            return;
+        };
+        if let Ok(result) = rx.try_recv() {
+            match result {
+                Ok(out_path) => {
+                    let out_str = out_path.to_string_lossy().to_string();
+                    self.apply_video_to_target(out_str);
+                    self.toast = Some(tr(self.lang).toast_optimized_ok.to_string());
+                    self.request_repaint();
+                }
+                Err(e) => {
+                    self.toast = Some(e);
+                    self.request_repaint();
+                }
+            }
+        }
     }
 
     fn selected_monitor_device(&self) -> Option<String> {
@@ -372,10 +462,11 @@ impl SettingsApp {
     }
 
     fn active_video_for_selected(&self) -> &str {
+        let dark = is_system_dark_mode();
         if let Some(dev) = self.selected_monitor_device() {
-            self.config.video_for_monitor(&dev)
+            self.config.video_for_monitor(&dev, dark)
         } else {
-            &self.config.video_path
+            self.config.effective_global_video(dark)
         }
     }
 
@@ -401,6 +492,7 @@ impl SettingsApp {
             self.confirm_uninstall = false;
         }
 
+        let s = tr(self.lang);
         match action {
             Action::SelectTab(tab) => {
                 if self.tab != tab {
@@ -410,78 +502,132 @@ impl SettingsApp {
                     self.request_repaint();
                 }
             }
+            Action::CycleLanguage => {
+                let next = match self.lang {
+                    Lang::Zh => LanguageSetting::Ja,
+                    Lang::Ja => LanguageSetting::En,
+                    Lang::En => LanguageSetting::Es,
+                    Lang::Es => LanguageSetting::Fr,
+                    Lang::Fr => LanguageSetting::Zh,
+                };
+                self.apply_language(next);
+            }
+            Action::SetLanguage(setting) => self.apply_language(setting),
             Action::SelectMonitor(idx) => {
                 self.selected_monitor = idx;
                 self.request_repaint();
             }
+            Action::SetMultiMonitorMode(mode) => {
+                self.config.multi_monitor_mode = mode;
+                self.save_and_reload(s.toast_saved);
+            }
             Action::ImportVideo => {
-                if let Some(path) = pick_video_file(self.hwnd) {
+                if let Some(path) = pick_video_file(self.hwnd, self.lang) {
                     self.apply_video_to_target(path);
                 }
             }
             Action::ApplyVideo(path) => self.apply_video_to_target(path),
             Action::RemoveLibraryVideo(path) => {
                 self.config.remove_from_library(&path);
-                self.save_and_reload("已移除壁纸");
+                self.save_and_reload(s.toast_saved);
             }
-            Action::ToggleSameOnAll => {
-                self.config.same_on_all_monitors = !self.config.same_on_all_monitors;
-                self.save_and_reload("已更新多屏策略");
+            Action::SetLightVideo(path) => {
+                self.config.light_video_path = path;
+                self.config.theme_auto_switch = true;
+                self.save_and_reload(s.toast_saved);
             }
-            Action::SetOcclusionMode(m) => {
-                self.config.occlusion_mode = m;
-                self.save_and_reload("已更新遮挡检测");
+            Action::SetDarkVideo(path) => {
+                self.config.dark_video_path = path;
+                self.config.theme_auto_switch = true;
+                self.save_and_reload(s.toast_saved);
             }
-            Action::ToggleHibernateFullscreen => {
-                self.config.hibernate_on_fullscreen = !self.config.hibernate_on_fullscreen;
-                self.save_and_reload("已更新全屏显存回收");
-            }
-            Action::SetHibernateDelay(secs) => {
-                self.config.hibernate_delay_secs = secs;
-                self.save_and_reload("已更新休眠延迟");
-            }
-            Action::SetBatteryPolicy(p) => {
-                self.config.battery_policy = p;
-                self.save_and_reload("已更新电池策略");
-            }
-            Action::TogglePauseBatterySaver => {
-                self.config.pause_on_battery_saver = !self.config.pause_on_battery_saver;
-                self.save_and_reload("已更新节电联动");
-            }
-            Action::TogglePreferIgpu => {
-                self.config.prefer_igpu = !self.config.prefer_igpu;
-                self.save_and_reload("已切换核显偏好");
-            }
-            Action::ToggleEcoQos => {
-                self.config.eco_qos = !self.config.eco_qos;
-                self.save_and_reload("已更新 EcoQoS 调度");
-            }
+            Action::OptimizeActiveVideo(path) => self.start_eco_optimize(path),
             Action::SetScaleMode(m) => {
                 self.config.scale_mode = m;
-                self.save_and_reload("已更新画面填充");
+                self.save_and_reload(s.toast_saved);
             }
             Action::SetFpsCap(fps) => {
                 self.config.fps_cap = fps;
-                self.save_and_reload("已更新帧率上限");
+                self.save_and_reload(s.toast_saved);
+            }
+            Action::SetSpeedPercent(spd) => {
+                self.config.speed_percent = spd;
+                self.save_and_reload(s.toast_saved);
+            }
+            Action::SetDimPercent(dim) => {
+                self.config.dim_percent = dim;
+                self.save_and_reload(s.toast_saved);
+            }
+            Action::SetOcclusionMode(m) => {
+                self.config.occlusion_mode = m;
+                self.save_and_reload(s.toast_saved);
+            }
+            Action::SetHibernateDelay(secs) => {
+                self.config.hibernate_delay_secs = secs;
+                self.save_and_reload(s.toast_saved);
+            }
+            Action::ToggleHibernateFullscreen => {
+                self.config.hibernate_on_fullscreen = !self.config.hibernate_on_fullscreen;
+                self.save_and_reload(s.toast_saved);
+            }
+            Action::TogglePauseBatterySaver => {
+                self.config.pause_on_battery_saver = !self.config.pause_on_battery_saver;
+                self.save_and_reload(s.toast_saved);
+            }
+            Action::ToggleSyncStatic => {
+                self.config.sync_static_wallpaper = !self.config.sync_static_wallpaper;
+                self.save_and_reload(s.toast_saved);
+            }
+            Action::ToggleHotkeys => {
+                self.config.hotkeys_enabled = !self.config.hotkeys_enabled;
+                self.save_and_reload(s.toast_saved);
+            }
+            Action::SetBatteryPolicy(p) => {
+                self.config.battery_policy = p;
+                self.save_and_reload(s.toast_saved);
+            }
+            Action::SetPlaylistInterval(mins) => {
+                self.config.playlist_interval_mins = mins;
+                self.save_and_reload(s.toast_saved);
+            }
+            Action::TogglePreferIgpu => {
+                self.config.prefer_igpu = !self.config.prefer_igpu;
+                self.save_and_reload(s.toast_saved);
+            }
+            Action::ToggleEcoQos => {
+                self.config.eco_qos = !self.config.eco_qos;
+                self.save_and_reload(s.toast_saved);
+            }
+            Action::ToggleThemeAutoSwitch => {
+                self.config.theme_auto_switch = !self.config.theme_auto_switch;
+                self.save_and_reload(s.toast_saved);
+            }
+            Action::ToggleForceHibernateApp(proc_name) => {
+                let lower = proc_name.to_ascii_lowercase();
+                if self
+                    .config
+                    .force_hibernate_apps
+                    .iter()
+                    .any(|x| x.eq_ignore_ascii_case(&lower))
+                {
+                    self.config
+                        .force_hibernate_apps
+                        .retain(|x| !x.eq_ignore_ascii_case(&lower));
+                } else {
+                    self.config.force_hibernate_apps.push(lower);
+                }
+                self.save_and_reload(s.toast_saved);
             }
             Action::ToggleAutostart => {
                 let target = !self.config.autostart;
                 if set_autostart_enabled(target) {
                     self.config.autostart = target;
-                    self.save_and_reload(if target {
-                        "已开启开机自启"
-                    } else {
-                        "已关闭开机自启"
-                    });
+                    self.save_and_reload(s.toast_saved);
                 }
             }
             Action::ToggleManualPause => {
                 self.config.manual_paused = !self.config.manual_paused;
-                self.save_and_reload(if self.config.manual_paused {
-                    "已暂停壁纸"
-                } else {
-                    "已恢复播放"
-                });
+                self.save_and_reload(s.toast_saved);
             }
             Action::InstallToMachine => {
                 let relaunch = self.telemetry.is_some();
@@ -491,7 +637,7 @@ impl SettingsApp {
                         self.config.dismiss_install_banner = true;
                         let _ = self.config.save();
                         self.telemetry = ipc::query_telemetry();
-                        self.toast = Some("已安装到本机并创建开始菜单图标".to_string());
+                        self.toast = Some(s.toast_installed.to_string());
                     }
                     Err(e) => {
                         self.toast = Some(e);
@@ -509,19 +655,19 @@ impl SettingsApp {
             Action::ReattachDesktop => {
                 let _ = ipc::send_command("REATTACH");
                 self.telemetry = ipc::query_telemetry();
-                self.toast = Some("已重建桌面挂载层".to_string());
+                self.toast = Some(s.toast_reattached.to_string());
                 self.request_repaint();
             }
             Action::TrimVram => {
                 let _ = ipc::send_command("TRIM");
                 self.telemetry = ipc::query_telemetry();
-                self.toast = Some("已回收显存与工作集".to_string());
+                self.toast = Some(s.toast_trimmed.to_string());
                 self.request_repaint();
             }
             Action::UninstallApp => {
                 if !self.confirm_uninstall {
                     self.confirm_uninstall = true;
-                    self.toast = Some("再次点击「确认卸载」将清理程序与快捷方式".to_string());
+                    self.toast = Some(s.toast_confirm_uninstall.to_string());
                     self.request_repaint();
                 } else {
                     let _ = uninstall_self(false, true);
@@ -607,20 +753,21 @@ impl SettingsApp {
 
     fn draw_header(&mut self, w: f32) {
         let p = self.palette;
+        let s = tr(self.lang);
 
         // Left: compact brand mark + version pill
         self.renderer
             .fill_circle(24.0, HEADER_H * 0.5, 5.5, p.accent);
         self.renderer.draw_text(
             "TinyFlow",
-            rect(35.0, 0.0, 118.0, HEADER_H),
+            rect(35.0, 0.0, 114.0, HEADER_H),
             &self.renderer.font_title,
             p.text_primary,
             false,
             false,
             true,
         );
-        let ver_rc = rect(112.0, 15.0, 154.0, 31.0);
+        let ver_rc = rect(110.0, 15.0, 152.0, 31.0);
         self.renderer.fill_round_rect(ver_rc, 5.0, p.control_bg);
         self.renderer.draw_text(
             &format!("v{}", APP_VERSION),
@@ -634,13 +781,13 @@ impl SettingsApp {
 
         // Center: compact 3-tab Fluent pill switcher
         let tabs = [
-            (Tab::Wallpapers, "壁纸"),
-            (Tab::EcoPlayback, "播放与节能"),
-            (Tab::SystemDiag, "系统与诊断"),
+            (Tab::Wallpapers, s.tab_wallpapers),
+            (Tab::EcoPlayback, s.tab_eco),
+            (Tab::SystemDiag, s.tab_system),
         ];
-        let tab_w = 96.0;
+        let tab_w = 104.0;
         let rail_w = tab_w * 3.0 + 6.0;
-        let rail_x = ((w - rail_w) * 0.5).max(164.0);
+        let rail_x = ((w - rail_w) * 0.5).clamp(160.0, (w - rail_w - 190.0).max(160.0));
         let rail_rc = rect(rail_x, 8.0, rail_x + rail_w, HEADER_H - 8.0);
         self.renderer.fill_round_rect(rail_rc, 8.0, p.control_bg);
         self.renderer
@@ -683,13 +830,24 @@ impl SettingsApp {
             });
         }
 
-        // Right: compact Pause/Resume + Quit daemon buttons
-        let quit_rc = rect(w - 64.0, 10.0, w - 16.0, HEADER_H - 10.0);
-        let pause_rc = rect(w - 134.0, 10.0, w - 70.0, HEADER_H - 10.0);
+        // Right: quick Language pill + Pause/Resume + Quit daemon
+        let quit_rc = rect(w - 60.0, 10.0, w - 14.0, HEADER_H - 10.0);
+        let pause_rc = rect(w - 138.0, 10.0, w - 66.0, HEADER_H - 10.0);
+        let lang_rc = rect(w - 186.0, 10.0, w - 144.0, HEADER_H - 10.0);
+
+        let lang_code = match self.lang {
+            Lang::Zh => "中文",
+            Lang::Ja => "日本",
+            Lang::En => "EN",
+            Lang::Es => "ES",
+            Lang::Fr => "FR",
+        };
+        self.draw_button(lang_rc, lang_code, false, Action::CycleLanguage);
+
         let pause_lbl = if self.config.manual_paused {
-            "▶ 恢复"
+            s.btn_resume
         } else {
-            "⏸ 暂停"
+            s.btn_pause
         };
         self.draw_button(pause_rc, pause_lbl, false, Action::ToggleManualPause);
 
@@ -699,7 +857,7 @@ impl SettingsApp {
                 .fill_round_rect(quit_rc, 6.0, rgba(248, 113, 113, 0.16));
         }
         self.renderer.draw_text(
-            "退出",
+            s.btn_quit,
             quit_rc,
             &self.renderer.font_small,
             if quit_hov { p.danger } else { p.text_secondary },
@@ -715,6 +873,7 @@ impl SettingsApp {
 
     fn draw_wallpapers_page(&mut self, x: f32, mut y: f32, w: f32) -> f32 {
         let p = self.palette;
+        let s = tr(self.lang);
 
         // Compact portable-mode installation prompt banner (dismissible, hidden once installed).
         let show_install_banner = !self.config.dismiss_install_banner
@@ -734,13 +893,13 @@ impl SettingsApp {
             self.renderer.stroke_round_rect(brc, 8.0, p.accent, 0.9);
 
             let tip = if self.install_status == InstallStatus::PortableInDownloads {
-                "当前在下载/临时目录运行 · 建议一键安装到本机固定路径并创建开始菜单图标"
+                s.banner_downloads
             } else {
-                "当前为绿色便携模式 · 可一键安装到本机（开始菜单 + 系统卸载列表，免管理员权限）"
+                s.banner_portable
             };
             self.renderer.draw_text(
                 tip,
-                rect(x + 12.0, y, x + w - 122.0, y + 34.0),
+                rect(x + 12.0, y, x + w - 126.0, y + 34.0),
                 &self.renderer.font_small,
                 p.text_primary,
                 false,
@@ -748,8 +907,8 @@ impl SettingsApp {
                 true,
             );
             self.draw_button(
-                rect(x + w - 114.0, y + 5.0, x + w - 34.0, y + 29.0),
-                "一键安装",
+                rect(x + w - 118.0, y + 5.0, x + w - 34.0, y + 29.0),
+                s.btn_quick_install,
                 true,
                 Action::InstallToMachine,
             );
@@ -770,12 +929,13 @@ impl SettingsApp {
             y += 42.0;
         }
 
-        // Compact 1-row monitor strip + sync toggle + import button
+        // Row 1: Monitor selector + 3-mode MultiMonitor selector (Clone / Independent / Span) + Import
         let bar_rc = rect(x, y, x + w, y + 42.0);
         self.renderer.fill_round_rect(bar_rc, 8.0, p.card_bg);
         self.renderer
             .stroke_round_rect(bar_rc, 8.0, p.card_border, 1.0);
 
+        let right_reserved = 310.0;
         let mons = self
             .telemetry
             .as_ref()
@@ -784,8 +944,8 @@ impl SettingsApp {
 
         if mons.is_empty() {
             self.renderer.draw_text(
-                "未连接后台守护进程（请启动 tinyflow.exe）",
-                rect(x + 12.0, y, x + w - 210.0, y + 42.0),
+                s.daemon_offline_short,
+                rect(x + 12.0, y, x + w - right_reserved, y + 42.0),
                 &self.renderer.font_small,
                 p.text_secondary,
                 false,
@@ -794,10 +954,10 @@ impl SettingsApp {
             );
         } else {
             let mut mx = x + 8.0;
-            let avail = (w - 220.0).max(160.0);
+            let avail = (w - right_reserved - 8.0).max(140.0);
             let chip_w = ((avail - (mons.len().saturating_sub(1) as f32 * 6.0))
                 / mons.len().max(1) as f32)
-                .clamp(120.0, 210.0);
+                .clamp(112.0, 210.0);
             for (idx, m) in mons.iter().enumerate() {
                 let mrc = rect(mx, y + 6.0, mx + chip_w, y + 36.0);
                 let sel = self.selected_monitor == idx;
@@ -812,9 +972,9 @@ impl SettingsApp {
                 self.renderer
                     .fill_circle(mx + 12.0, y + 21.0, 3.8, state_color(&p, &m.state));
                 let lbl = if m.is_primary {
-                    format!("屏{}主 · {}×{} · {:.0}f", idx + 1, m.width, m.height, m.fps)
+                    format!("#{}* · {}×{} · {:.0}f", idx + 1, m.width, m.height, m.fps)
                 } else {
-                    format!("屏{} · {}×{} · {:.0}f", idx + 1, m.width, m.height, m.fps)
+                    format!("#{} · {}×{} · {:.0}f", idx + 1, m.width, m.height, m.fps)
                 };
                 self.renderer.draw_text(
                     &lbl,
@@ -833,53 +993,127 @@ impl SettingsApp {
             }
         }
 
-        // Compact "全屏同步" pill + "+ 导入视频" primary CTA
-        let sync_rc = rect(x + w - 196.0, y + 7.0, x + w - 114.0, y + 35.0);
-        let sync_on = self.config.same_on_all_monitors;
-        self.renderer.fill_round_rect(
-            sync_rc,
-            6.0,
-            if sync_on { p.nav_selected } else { p.control_bg },
-        );
-        self.renderer.stroke_round_rect(
-            sync_rc,
-            6.0,
-            if sync_on { p.accent } else { p.control_border },
-            1.0,
-        );
-        self.renderer.draw_text(
-            if sync_on { "✓ 全屏同步" } else { "独立分屏" },
-            sync_rc,
-            &self.renderer.font_small,
-            p.text_primary,
-            true,
-            false,
-            true,
-        );
-        self.hits.push(HitRegion {
-            rect: sync_rc,
-            action: Action::ToggleSameOnAll,
-        });
+        // Compact 3-mode Multi-Monitor mini-segmented selector: Clone | Per-Screen | Span
+        let modes = [
+            (s.mode_clone, MultiMonitorMode::Clone),
+            (s.mode_indep, MultiMonitorMode::Independent),
+            (s.mode_span, MultiMonitorMode::Span),
+        ];
+        let mode_w = 64.0;
+        let mode_gap = 3.0;
+        let mode_start = x + w - 104.0 - (mode_w * 3.0 + mode_gap * 2.0) - 6.0;
+        for (i, (mlbl, mval)) in modes.iter().enumerate() {
+            let bx = mode_start + i as f32 * (mode_w + mode_gap);
+            let brc = rect(bx, y + 7.0, bx + mode_w, y + 35.0);
+            let active = self.config.multi_monitor_mode == *mval;
+            let hov = pt_in_rect(self.mouse_x, self.mouse_y, brc);
+            if active {
+                self.renderer.fill_round_rect(brc, 6.0, p.accent);
+                self.renderer.draw_text(
+                    mlbl,
+                    brc,
+                    &self.renderer.font_caption,
+                    p.accent_text,
+                    true,
+                    false,
+                    true,
+                );
+            } else {
+                self.renderer.fill_round_rect(
+                    brc,
+                    6.0,
+                    if hov { p.card_hover } else { p.control_bg },
+                );
+                self.renderer
+                    .stroke_round_rect(brc, 6.0, p.control_border, 0.9);
+                self.renderer.draw_text(
+                    mlbl,
+                    brc,
+                    &self.renderer.font_caption,
+                    p.text_primary,
+                    true,
+                    false,
+                    true,
+                );
+            }
+            self.hits.push(HitRegion {
+                rect: brc,
+                action: Action::SetMultiMonitorMode(*mval),
+            });
+        }
 
         self.draw_button(
-            rect(x + w - 106.0, y + 7.0, x + w - 8.0, y + 35.0),
-            "+ 导入视频",
+            rect(x + w - 104.0, y + 7.0, x + w - 8.0, y + 35.0),
+            s.btn_import,
             true,
             Action::ImportVideo,
         );
-        y += 52.0;
+        y += 50.0;
 
         let active_path = self.active_video_for_selected().to_string();
         let lib = self.config.library.clone();
 
+        // Compact Active Wallpaper Actions Bar (Set Light / Set Dark / Eco Optimize) when a video is active
+        if !active_path.is_empty() && !lib.is_empty() {
+            let act_rc = rect(x, y, x + w, y + 34.0);
+            self.renderer.fill_round_rect(act_rc, 7.0, p.card_bg);
+            self.renderer
+                .stroke_round_rect(act_rc, 7.0, p.card_border, 1.0);
+
+            let active_name = Path::new(&active_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&active_path);
+            let meta = self
+                .telemetry
+                .as_ref()
+                .and_then(|t| t.monitors.get(self.selected_monitor).or(t.monitors.first()))
+                .map(|m| format!("{}  ({}×{} · {})", active_name, m.video_w, m.video_h, m.render_path))
+                .unwrap_or_else(|| active_name.to_string());
+            self.renderer.draw_text(
+                &meta,
+                rect(x + 12.0, y, x + w - 278.0, y + 34.0),
+                &self.renderer.font_small,
+                p.text_primary,
+                false,
+                false,
+                true,
+            );
+
+            let is_day = !self.config.light_video_path.is_empty()
+                && self.config.light_video_path.eq_ignore_ascii_case(&active_path);
+            let is_night = !self.config.dark_video_path.is_empty()
+                && self.config.dark_video_path.eq_ignore_ascii_case(&active_path);
+
+            self.draw_button(
+                rect(x + w - 270.0, y + 5.0, x + w - 190.0, y + 29.0),
+                s.btn_set_day,
+                is_day,
+                Action::SetLightVideo(active_path.clone()),
+            );
+            self.draw_button(
+                rect(x + w - 184.0, y + 5.0, x + w - 104.0, y + 29.0),
+                s.btn_set_night,
+                is_night,
+                Action::SetDarkVideo(active_path.clone()),
+            );
+            self.draw_button(
+                rect(x + w - 98.0, y + 5.0, x + w - 8.0, y + 29.0),
+                if self.optimizing { "..." } else { s.btn_optimize_eco },
+                false,
+                Action::OptimizeActiveVideo(active_path.clone()),
+            );
+            y += 42.0;
+        }
+
         if lib.is_empty() {
             // First-run 3-step onboarding dropzone
-            let card = rect(x, y, x + w, y + 210.0);
+            let card = rect(x, y, x + w, y + 216.0);
             self.renderer.fill_round_rect(card, 10.0, p.card_bg);
             self.renderer
                 .stroke_round_rect(card, 10.0, p.control_border, 1.2);
             self.renderer.draw_text(
-                "3 步上手 TinyFlow 极致省电视频壁纸",
+                s.onboard_title,
                 rect(x + 20.0, y + 20.0, x + w - 20.0, y + 46.0),
                 &self.renderer.font_title,
                 p.text_primary,
@@ -888,7 +1122,7 @@ impl SettingsApp {
                 true,
             );
             self.renderer.draw_text(
-                "直接将任意 MP4 / MOV / MKV / WebM 文件拖入此窗口，或点击下方按钮选择",
+                s.onboard_subtitle,
                 rect(x + 20.0, y + 48.0, x + w - 20.0, y + 70.0),
                 &self.renderer.font_body,
                 p.text_secondary,
@@ -898,15 +1132,15 @@ impl SettingsApp {
             );
 
             let steps = [
-                ("1. 导入循环视频", "支持本地 1080p/4K MP4"),
-                ("2. 核显 MPO 直扫", "零 3D 着色器 · 遮挡自动休眠"),
-                ("3. 关窗即 0 内存", "随时点右下角托盘唤出设置"),
+                (s.onboard_step1_t, s.onboard_step1_d),
+                (s.onboard_step2_t, s.onboard_step2_d),
+                (s.onboard_step3_t, s.onboard_step3_d),
             ];
             let sg = 10.0;
             let sw = (w - 40.0 - sg * 2.0) / 3.0;
             for (i, (st, sd)) in steps.iter().enumerate() {
                 let sx = x + 20.0 + i as f32 * (sw + sg);
-                let src = rect(sx, y + 84.0, sx + sw, y + 142.0);
+                let src = rect(sx, y + 84.0, sx + sw, y + 144.0);
                 self.renderer.fill_round_rect(src, 8.0, p.control_bg);
                 self.renderer.draw_text(
                     st,
@@ -919,7 +1153,7 @@ impl SettingsApp {
                 );
                 self.renderer.draw_text(
                     sd,
-                    rect(sx + 10.0, y + 114.0, sx + sw - 10.0, y + 134.0),
+                    rect(sx + 10.0, y + 116.0, sx + sw - 10.0, y + 136.0),
                     &self.renderer.font_small,
                     p.text_secondary,
                     true,
@@ -928,21 +1162,21 @@ impl SettingsApp {
                 );
             }
 
-            let cta_w = 160.0;
+            let cta_w = 186.0;
             self.draw_button(
                 rect(
                     x + (w - cta_w) * 0.5,
-                    y + 160.0,
+                    y + 162.0,
                     x + (w + cta_w) * 0.5,
-                    y + 194.0,
+                    y + 196.0,
                 ),
-                "+ 选择首个视频壁纸",
+                s.btn_pick_first,
                 true,
                 Action::ImportVideo,
             );
-            y += 222.0;
+            y += 226.0;
         } else {
-            // Compact 3-column 16:9 gallery with bottom dark scrim overlay (zero wasted vertical bar)
+            // Compact 3-column 16:9 gallery with bottom dark scrim + Active / Day / Night badges
             let cols = if w >= 540.0 { 3 } else { 2 };
             let gap = 10.0;
             let card_w = (w - gap * (cols - 1) as f32) / cols as f32;
@@ -955,13 +1189,17 @@ impl SettingsApp {
                 let cy = y + row as f32 * (card_h + gap);
                 let crc = rect(cx, cy, cx + card_w, cy + card_h);
                 let is_active = !active_path.is_empty() && active_path.eq_ignore_ascii_case(path);
+                let is_day = !self.config.light_video_path.is_empty()
+                    && self.config.light_video_path.eq_ignore_ascii_case(path);
+                let is_night = !self.config.dark_video_path.is_empty()
+                    && self.config.dark_video_path.eq_ignore_ascii_case(path);
                 let hovered = pt_in_rect(self.mouse_x, self.mouse_y, crc);
 
                 let inner = rect(cx + 2.0, cy + 2.0, cx + card_w - 2.0, cy + card_h - 2.0);
                 if !self.renderer.draw_thumbnail(path, inner) {
                     self.renderer.fill_round_rect(inner, 6.0, p.control_bg);
                     self.renderer.draw_text(
-                        "提取封面...",
+                        s.loading_thumb,
                         inner,
                         &self.renderer.font_small,
                         p.text_secondary,
@@ -973,8 +1211,11 @@ impl SettingsApp {
 
                 // Bottom frosted dark scrim for crisp filename legibility
                 let scrim = rect(cx + 2.0, cy + card_h - 28.0, cx + card_w - 2.0, cy + card_h - 2.0);
-                self.renderer
-                    .fill_round_rect(scrim, 4.0, rgba(8, 12, 18, if hovered { 0.80 } else { 0.66 }));
+                self.renderer.fill_round_rect(
+                    scrim,
+                    4.0,
+                    rgba(8, 12, 18, if hovered { 0.80 } else { 0.66 }),
+                );
 
                 let fname = Path::new(path)
                     .file_name()
@@ -990,14 +1231,49 @@ impl SettingsApp {
                     true,
                 );
 
+                // Top-left status & Day/Night badges
+                let mut bx = cx + 8.0;
                 if is_active {
-                    let badge = rect(cx + 8.0, cy + 8.0, cx + 54.0, cy + 25.0);
+                    let bw = 48.0;
+                    let badge = rect(bx, cy + 8.0, bx + bw, cy + 25.0);
                     self.renderer.fill_round_rect(badge, 4.0, p.accent);
                     self.renderer.draw_text(
-                        "使用中",
+                        s.badge_active,
                         badge,
                         &self.renderer.font_caption,
                         p.accent_text,
+                        true,
+                        false,
+                        true,
+                    );
+                    bx += bw + 4.0;
+                }
+                if is_day {
+                    let bw = 34.0;
+                    let badge = rect(bx, cy + 8.0, bx + bw, cy + 25.0);
+                    self.renderer
+                        .fill_round_rect(badge, 4.0, rgba(245, 158, 11, 0.92));
+                    self.renderer.draw_text(
+                        s.badge_day,
+                        badge,
+                        &self.renderer.font_caption,
+                        rgba(15, 23, 42, 1.0),
+                        true,
+                        false,
+                        true,
+                    );
+                    bx += bw + 4.0;
+                }
+                if is_night {
+                    let bw = 38.0;
+                    let badge = rect(bx, cy + 8.0, bx + bw, cy + 25.0);
+                    self.renderer
+                        .fill_round_rect(badge, 4.0, rgba(99, 102, 241, 0.92));
+                    self.renderer.draw_text(
+                        s.badge_night,
+                        badge,
+                        &self.renderer.font_caption,
+                        rgba(248, 250, 252, 1.0),
                         true,
                         false,
                         true,
@@ -1053,7 +1329,7 @@ impl SettingsApp {
             let rows = (lib.len() + cols - 1) / cols;
             y += rows as f32 * (card_h + gap) + 4.0;
             self.renderer.draw_text(
-                "提示：可直接拖拽本地 MP4 文件到窗口导入；关闭设置窗口后后台 0 UI 内存占用",
+                s.tip_drag_drop,
                 rect(x, y, x + w, y + 20.0),
                 &self.renderer.font_small,
                 p.text_secondary,
@@ -1067,11 +1343,14 @@ impl SettingsApp {
         y
     }
 
-    /// Compact single-screen Playback & Eco settings (zero scrolling on default 760x520!).
+    /// Playback, Color, Pacing, Occlusion, Anti-Flash, Battery, Day/Night, Playlist & App Rules.
     fn draw_eco_playback_page(&mut self, x: f32, mut y: f32, w: f32) -> f32 {
-        // Section 1: 画面与帧率
-        y = self.draw_section_label(x, y, w, "画面与帧率");
-        let grp1 = rect(x, y, x + w, y + 84.0);
+        let s = tr(self.lang);
+        let row_h = 40.0;
+
+        // Section 1: Display, Color & Pacing (4 rows)
+        y = self.draw_section_label(x, y, w, s.sec_playback);
+        let grp1 = rect(x, y, x + w, y + row_h * 4.0);
         self.renderer.fill_round_rect(grp1, 9.0, self.palette.card_bg);
         self.renderer
             .stroke_round_rect(grp1, 9.0, self.palette.card_border, 1.0);
@@ -1080,44 +1359,73 @@ impl SettingsApp {
             x,
             y,
             w,
-            "画面填充",
-            "硬件叠加层直接裁切缩放",
+            s.lbl_scale,
+            s.sub_scale,
             &[
-                ("铺满裁切", ScaleMode::Cover),
-                ("完整居中", ScaleMode::Contain),
-                ("拉伸", ScaleMode::Stretch),
+                (s.opt_cover, ScaleMode::Cover),
+                (s.opt_contain, ScaleMode::Contain),
+                (s.opt_stretch, ScaleMode::Stretch),
             ],
             self.config.scale_mode,
             Action::SetScaleMode,
         );
-        self.renderer.draw_line(
-            x + 12.0,
-            y + 42.0,
-            x + w - 12.0,
-            y + 42.0,
-            self.palette.divider,
-            1.0,
-        );
+        self.draw_divider(x, y + row_h, w);
+
         self.draw_inline_segmented(
             x,
-            y + 42.0,
+            y + row_h,
             w,
-            "帧率上限",
-            "超帧视频保持 1.0x 原速抽帧",
+            s.lbl_fps,
+            s.sub_fps,
             &[
-                ("24 fps", 24u32),
-                ("30 推荐", 30u32),
-                ("60 fps", 60u32),
-                ("原帧", 0u32),
+                ("24", 24u32),
+                (s.opt_fps_rec, 30u32),
+                ("60", 60u32),
+                (s.opt_fps_native, 0u32),
             ],
             self.config.fps_cap,
             Action::SetFpsCap,
         );
-        y += 94.0;
+        self.draw_divider(x, y + row_h * 2.0, w);
 
-        // Section 2: 遮挡与显存回收
-        y = self.draw_section_label(x, y, w, "遮挡暂停与显存回收");
-        let grp2 = rect(x, y, x + w, y + 126.0);
+        self.draw_inline_segmented(
+            x,
+            y + row_h * 2.0,
+            w,
+            s.lbl_speed,
+            s.sub_speed,
+            &[
+                ("0.5x", 50u32),
+                ("0.75x", 75u32),
+                ("1.0x", 100u32),
+                ("1.25x", 125u32),
+            ],
+            self.config.speed_percent,
+            Action::SetSpeedPercent,
+        );
+        self.draw_divider(x, y + row_h * 3.0, w);
+
+        self.draw_inline_segmented(
+            x,
+            y + row_h * 3.0,
+            w,
+            s.lbl_dim,
+            s.sub_dim,
+            &[
+                ("0%", 0u8),
+                ("15%", 15u8),
+                ("30%", 30u8),
+                ("45%", 45u8),
+                ("60%", 60u8),
+            ],
+            self.config.dim_percent,
+            Action::SetDimPercent,
+        );
+        y += row_h * 4.0 + 10.0;
+
+        // Section 2: Occlusion Hibernate, Anti-Flash & Hotkeys (4 rows)
+        y = self.draw_section_label(x, y, w, s.sec_occlusion);
+        let grp2 = rect(x, y, x + w, y + row_h * 4.0);
         self.renderer.fill_round_rect(grp2, 9.0, self.palette.card_bg);
         self.renderer
             .stroke_round_rect(grp2, 9.0, self.palette.card_border, 1.0);
@@ -1126,60 +1434,73 @@ impl SettingsApp {
             x,
             y,
             w,
-            "遮挡检测",
-            "支持多窗口拼贴与虚拟桌面过滤",
+            s.lbl_occ,
+            s.sub_occ,
             &[
-                ("智能单屏", OcclusionMode::SmartPerMonitor),
-                ("仅最大化", OcclusionMode::MaximizedOnly),
-                ("关闭", OcclusionMode::Never),
+                (s.opt_occ_smart, OcclusionMode::SmartPerMonitor),
+                (s.opt_occ_max, OcclusionMode::MaximizedOnly),
+                (s.opt_off, OcclusionMode::Never),
             ],
             self.config.occlusion_mode,
             Action::SetOcclusionMode,
         );
-        self.renderer.draw_line(
-            x + 12.0,
-            y + 42.0,
-            x + w - 12.0,
-            y + 42.0,
-            self.palette.divider,
-            1.0,
-        );
+        self.draw_divider(x, y + row_h, w);
+
         self.draw_inline_segmented(
             x,
-            y + 42.0,
+            y + row_h,
             w,
-            "深度休眠",
-            "遮挡超时释放解码器与显存",
+            s.lbl_hib_delay,
+            s.sub_hib_delay,
             &[
                 ("5s", 5u32),
                 ("15s", 15u32),
                 ("30s", 30u32),
                 ("60s", 60u32),
-                ("关", 0u32),
+                (s.opt_off, 0u32),
             ],
             self.config.hibernate_delay_secs,
             Action::SetHibernateDelay,
         );
-        self.renderer.draw_line(
-            x + 12.0,
-            y + 84.0,
-            x + w - 12.0,
-            y + 84.0,
-            self.palette.divider,
-            1.0,
-        );
+        self.draw_divider(x, y + row_h * 2.0, w);
+
         self.draw_paired_toggles(
             x,
-            y + 84.0,
+            y + row_h * 2.0,
             w,
-            ("全屏游戏立刻释放显存", self.config.hibernate_on_fullscreen, Action::ToggleHibernateFullscreen),
-            ("Win11 节电模式自动休眠", self.config.pause_on_battery_saver, Action::TogglePauseBatterySaver),
+            (
+                s.tog_fs_hibernate,
+                self.config.hibernate_on_fullscreen,
+                Action::ToggleHibernateFullscreen,
+            ),
+            (
+                s.tog_battery_saver,
+                self.config.pause_on_battery_saver,
+                Action::TogglePauseBatterySaver,
+            ),
         );
-        y += 136.0;
+        self.draw_divider(x, y + row_h * 3.0, w);
 
-        // Section 3: 笔记本硬件节能
-        y = self.draw_section_label(x, y, w, "笔记本与硬件能效");
-        let grp3 = rect(x, y, x + w, y + 84.0);
+        self.draw_paired_toggles(
+            x,
+            y + row_h * 3.0,
+            w,
+            (
+                s.tog_static_sync,
+                self.config.sync_static_wallpaper,
+                Action::ToggleSyncStatic,
+            ),
+            (
+                s.tog_hotkeys,
+                self.config.hotkeys_enabled,
+                Action::ToggleHotkeys,
+            ),
+        );
+        y += row_h * 4.0 + 10.0;
+
+        // Section 3: Battery, Day/Night, Playlist & Per-App Rules (5 rows)
+        y = self.draw_section_label(x, y, w, s.sec_laptop_auto);
+        let grp3 = rect(x, y, x + w, y + row_h * 5.0);
         self.renderer.fill_round_rect(grp3, 9.0, self.palette.card_bg);
         self.renderer
             .stroke_round_rect(grp3, 9.0, self.palette.card_border, 1.0);
@@ -1188,76 +1509,202 @@ impl SettingsApp {
             x,
             y,
             w,
-            "电池供电",
-            "拔电自动降帧或直接休眠",
+            s.lbl_battery,
+            s.sub_battery,
             &[
-                ("自动休眠", BatteryPolicy::Pause),
+                (s.opt_bat_pause, BatteryPolicy::Pause),
                 ("20 fps", BatteryPolicy::Fps20),
                 ("24 fps", BatteryPolicy::Fps24),
-                ("保持", BatteryPolicy::Normal),
+                (s.opt_bat_keep, BatteryPolicy::Normal),
             ],
             self.config.battery_policy,
             Action::SetBatteryPolicy,
         );
-        self.renderer.draw_line(
-            x + 12.0,
-            y + 42.0,
-            x + w - 12.0,
-            y + 42.0,
-            self.palette.divider,
-            1.0,
+        self.draw_divider(x, y + row_h, w);
+
+        self.draw_inline_segmented(
+            x,
+            y + row_h,
+            w,
+            s.lbl_playlist,
+            s.sub_playlist,
+            &[
+                (s.opt_off, 0u32),
+                ("15m", 15u32),
+                ("30m", 30u32),
+                ("60m", 60u32),
+                (s.opt_on_boot, 1440u32),
+            ],
+            self.config.playlist_interval_mins,
+            Action::SetPlaylistInterval,
         );
+        self.draw_divider(x, y + row_h * 2.0, w);
+
         self.draw_paired_toggles(
             x,
-            y + 42.0,
+            y + row_h * 2.0,
             w,
-            ("优先核显（防唤醒独显）", self.config.prefer_igpu, Action::TogglePreferIgpu),
-            ("Win11 EcoQoS 小核调度", self.config.eco_qos, Action::ToggleEcoQos),
+            (
+                s.tog_prefer_igpu,
+                self.config.prefer_igpu,
+                Action::TogglePreferIgpu,
+            ),
+            (s.tog_eco_qos, self.config.eco_qos, Action::ToggleEcoQos),
         );
-        y += 92.0;
+        self.draw_divider(x, y + row_h * 3.0, w);
 
+        // Row 4: Win11 Light/Dark theme auto-switch toggle (left) + Open config folder (right)
+        let r4y = y + row_h * 3.0;
+        let p = self.palette;
+        let mid = x + w * 0.56;
+        let theme_rc = rect(x + 4.0, r4y + 2.0, mid - 4.0, r4y + row_h - 2.0);
+        if pt_in_rect(self.mouse_x, self.mouse_y, theme_rc) {
+            self.renderer.fill_round_rect(theme_rc, 6.0, p.nav_hover);
+        }
+        self.renderer.draw_text(
+            s.tog_theme_switch,
+            rect(x + 14.0, r4y + 2.0, mid - 56.0, r4y + row_h - 2.0),
+            &self.renderer.font_body,
+            p.text_primary,
+            false,
+            false,
+            true,
+        );
+        self.draw_toggle_pill(mid - 50.0, r4y + 10.0, self.config.theme_auto_switch);
+        self.hits.push(HitRegion {
+            rect: theme_rc,
+            action: Action::ToggleThemeAutoSwitch,
+        });
+
+        let day_ok = !self.config.light_video_path.is_empty();
+        let night_ok = !self.config.dark_video_path.is_empty();
+        let summary = format!(
+            "{}: {}  ·  {}: {}",
+            s.badge_day,
+            if day_ok { "✓" } else { "—" },
+            s.badge_night,
+            if night_ok { "✓" } else { "—" }
+        );
+        self.renderer.draw_text(
+            &summary,
+            rect(mid + 10.0, r4y + 2.0, x + w - 14.0, r4y + row_h - 2.0),
+            &self.renderer.font_small,
+            p.text_secondary,
+            false,
+            true,
+            true,
+        );
+        self.draw_divider(x, y + row_h * 4.0, w);
+
+        // Row 5: Per-App Force-Hibernate quick preset chips + config.ini hint
+        let r5y = y + row_h * 4.0;
+        let presets = ["blender.exe", "obs64.exe", "davinciresolve.exe"];
+        let chip_area_w = 344.0;
+        let left_max = x + w - chip_area_w - 14.0;
+        self.renderer.draw_text(
+            s.lbl_app_rules,
+            rect(x + 14.0, r5y + 4.0, left_max, r5y + 21.0),
+            &self.renderer.font_body_semi,
+            p.text_primary,
+            false,
+            false,
+            true,
+        );
+        self.renderer.draw_text(
+            s.sub_app_rules,
+            rect(x + 14.0, r5y + 21.0, left_max, r5y + 37.0),
+            &self.renderer.font_caption,
+            p.text_secondary,
+            false,
+            false,
+            true,
+        );
+
+        let mut cx = x + w - 12.0 - chip_area_w;
+        for (idx, proc_name) in presets.iter().enumerate() {
+            let cw = if idx == 2 { 114.0 } else { 78.0 };
+            let crc = rect(cx, r5y + 8.0, cx + cw, r5y + 32.0);
+            let on = self
+                .config
+                .force_hibernate_apps
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(proc_name));
+            let label = match idx {
+                0 => "blender",
+                1 => "obs64",
+                _ => "resolve",
+            };
+            self.draw_button(
+                crc,
+                label,
+                on,
+                Action::ToggleForceHibernateApp((*proc_name).to_string()),
+            );
+            cx += cw + 5.0;
+        }
+        self.draw_button(
+            rect(cx, r5y + 8.0, x + w - 12.0, r5y + 32.0),
+            "config.ini",
+            false,
+            Action::OpenInstallFolder,
+        );
+
+        y += row_h * 5.0 + 10.0;
         y
     }
 
-    /// Compact System, Installation Management & Live Hardware Diagnostics tab.
+    /// Compact System, Language Switcher, Installation Management & Live Hardware Diagnostics tab.
     fn draw_system_diag_page(&mut self, x: f32, mut y: f32, w: f32) -> f32 {
         let p = self.palette;
+        let s = tr(self.lang);
 
         // 4-column single-row live telemetry KPI strip
-        y = self.draw_section_label(x, y, w, "实时硬件与功耗遥测");
+        y = self.draw_section_label(x, y, w, s.sec_telemetry);
         if let Some(tele) = self.telemetry.clone() {
             let gap = 8.0;
             let kw = (w - gap * 3.0) / 4.0;
             let kh = 54.0;
             let kpis = [
                 (
-                    "工作集内存",
+                    s.kpi_mem,
                     format!("{:.1} MB", tele.working_set_mb),
-                    if tele.eco_qos_active { "EcoQoS 已开" } else { "常规调度" },
+                    if tele.eco_qos_active {
+                        s.sub_eco_on
+                    } else {
+                        s.sub_eco_off
+                    },
                 ),
                 (
-                    "绑定显卡",
+                    s.kpi_gpu,
                     short_gpu_name(&tele.adapter_name),
-                    if tele.is_low_power_gpu { "核显低功耗" } else { "独立显卡" },
+                    if tele.is_low_power_gpu {
+                        s.sub_igpu
+                    } else {
+                        s.sub_dgpu
+                    },
                 ),
                 (
-                    "桌面拓扑",
+                    s.kpi_topo,
                     if tele.topology.contains("24H2") {
                         "24H2+ Raised".to_string()
                     } else {
                         tele.topology.clone()
                     },
-                    "重启自愈就绪",
+                    s.sub_auto_heal,
                 ),
                 (
-                    "供电与时钟",
+                    s.kpi_power,
                     if tele.on_battery {
-                        if tele.battery_saver { "电池·节电" } else { "电池供电" }
+                        if tele.battery_saver {
+                            s.pwr_bat_saver
+                        } else {
+                            s.pwr_bat
+                        }
                     } else {
-                        "交流供电"
+                        s.pwr_ac
                     }
                     .to_string(),
-                    "零 1ms 时钟污染",
+                    s.sub_no_1ms,
                 ),
             ];
 
@@ -1306,14 +1753,14 @@ impl SettingsApp {
                     .fill_circle(x + 14.0, y + 16.0, 4.0, state_color(&p, &m.state));
 
                 let hw = if m.state == "Hibernated" || m.state == "NoVideo" {
-                    "已休眠"
+                    s.state_sleeping
                 } else if m.hw_decode {
-                    "D3D11VA 硬解"
+                    s.hw_decode_ok
                 } else {
-                    "软件解码"
+                    s.sw_decode_warn
                 };
                 let l1 = format!(
-                    "显示器 {} ({}×{})  ·  {}  ·  {}  ·  {}  ·  {:.1} fps",
+                    "#{} ({}×{})  ·  {}  ·  {}  ·  {}  ·  {:.1} fps",
                     i + 1,
                     m.width,
                     m.height,
@@ -1332,9 +1779,9 @@ impl SettingsApp {
                     true,
                 );
                 let src_line = if m.video_path.is_empty() {
-                    "未选择视频".to_string()
+                    s.no_video_selected.to_string()
                 } else {
-                    format!("片源 ({}×{}): {}", m.video_w, m.video_h, m.video_path)
+                    format!("{}×{}  ·  {}", m.video_w, m.video_h, m.video_path)
                 };
                 self.renderer.draw_text(
                     &src_line,
@@ -1353,7 +1800,7 @@ impl SettingsApp {
             self.renderer
                 .stroke_round_rect(empty, 8.0, p.card_border, 1.0);
             self.renderer.draw_text(
-                "守护进程未运行（双击 tinyflow.exe 启动后此处将实时显示 MPO / 显卡 / 内存）",
+                s.daemon_offline_diag,
                 empty,
                 &self.renderer.font_small,
                 p.text_secondary,
@@ -1364,107 +1811,119 @@ impl SettingsApp {
             y += 52.0;
         }
 
-        // Installation, Autostart & Maintenance card
+        // Language, Installation, Autostart & Maintenance card
         y += 4.0;
-        y = self.draw_section_label(x, y, w, "本机安装与系统维护");
-        let card = rect(x, y, x + w, y + 132.0);
+        y = self.draw_section_label(x, y, w, s.sec_install);
+        let card = rect(x, y, x + w, y + 178.0);
         self.renderer.fill_round_rect(card, 9.0, p.card_bg);
         self.renderer
             .stroke_round_rect(card, 9.0, p.card_border, 1.0);
 
+        // Row 1: 5-Language Selector (Auto | 中文 | 日本語 | EN | ES | FR)
+        self.draw_inline_segmented(
+            x,
+            y + 2.0,
+            w,
+            s.lbl_language,
+            s.sub_language,
+            &[
+                (s.opt_lang_auto, LanguageSetting::Auto),
+                ("中文", LanguageSetting::Zh),
+                ("日本語", LanguageSetting::Ja),
+                ("EN", LanguageSetting::En),
+                ("ES", LanguageSetting::Es),
+                ("FR", LanguageSetting::Fr),
+            ],
+            self.config.language,
+            Action::SetLanguage,
+        );
+        self.draw_divider(x, y + 44.0, w);
+
+        // Row 2: Install Status
+        let r2y = y + 46.0;
         let (status_dot, status_text, is_installed) = match &self.install_status {
             InstallStatus::InstalledAndRunningFromInstallDir => (
                 p.status_active,
                 format!(
-                    "已规范安装  ·  {}",
+                    "{}  ·  {}",
+                    s.st_installed,
                     crate::install::installed_exe_path().display()
                 ),
                 true,
             ),
             InstallStatus::InstalledElsewhere(p_exe) => (
                 p.status_eco,
-                format!("本机已安装于 {}（当前为外部副本运行）", p_exe.display()),
+                format!("{}  ·  {}", s.st_installed_elsewhere, p_exe.display()),
                 false,
             ),
-            InstallStatus::PortableInDownloads => (
-                p.status_eco,
-                "便携运行于下载/临时目录 · 建议一键安装至 %LOCALAPPDATA%\\TinyFlow".to_string(),
-                false,
-            ),
-            InstallStatus::Portable => (
-                p.status_paused,
-                "绿色便携模式 · 可选安装到本机（注册开始菜单与系统应用卸载列表）".to_string(),
-                false,
-            ),
+            InstallStatus::PortableInDownloads => (p.status_eco, s.st_portable_dl.to_string(), false),
+            InstallStatus::Portable => (p.status_paused, s.st_portable.to_string(), false),
         };
 
         self.renderer
-            .fill_circle(x + 15.0, y + 20.0, 4.0, status_dot);
+            .fill_circle(x + 15.0, r2y + 18.0, 4.0, status_dot);
         self.renderer.draw_text(
             &status_text,
-            rect(x + 26.0, y + 8.0, x + w - 12.0, y + 32.0),
+            rect(x + 26.0, r2y + 4.0, x + w - 12.0, r2y + 32.0),
             &self.renderer.font_body_semi,
             p.text_primary,
             false,
             false,
             true,
         );
+        self.draw_divider(x, r2y + 36.0, w);
 
-        self.renderer
-            .draw_line(x + 12.0, y + 38.0, x + w - 12.0, y + 38.0, p.divider, 1.0);
-
-        // Row 2: Autostart toggle + Open folder + GitHub Releases
-        let auto_rc = rect(x + 12.0, y + 42.0, x + 235.0, y + 76.0);
+        // Row 3: Autostart toggle + Open folder + GitHub Releases
+        let r3y = r2y + 38.0;
+        let auto_rc = rect(x + 12.0, r3y + 2.0, x + w - 232.0, r3y + 36.0);
         self.renderer.draw_text(
-            "随 Windows 开机自启动",
-            rect(x + 14.0, y + 42.0, x + 178.0, y + 76.0),
+            s.tog_autostart,
+            rect(x + 14.0, r3y + 2.0, x + w - 290.0, r3y + 36.0),
             &self.renderer.font_body,
             p.text_primary,
             false,
             false,
             true,
         );
-        self.draw_toggle_pill(x + 186.0, y + 49.0, self.config.autostart);
+        self.draw_toggle_pill(x + w - 282.0, r3y + 9.0, self.config.autostart);
         self.hits.push(HitRegion {
             rect: auto_rc,
             action: Action::ToggleAutostart,
         });
 
         self.draw_button(
-            rect(x + w - 212.0, y + 46.0, x + w - 114.0, y + 72.0),
-            "打开数据目录",
+            rect(x + w - 222.0, r3y + 6.0, x + w - 120.0, r3y + 32.0),
+            s.btn_open_folder,
             false,
             Action::OpenInstallFolder,
         );
         self.draw_button(
-            rect(x + w - 106.0, y + 46.0, x + w - 12.0, y + 72.0),
-            "检查新版本",
+            rect(x + w - 112.0, r3y + 6.0, x + w - 12.0, r3y + 32.0),
+            s.btn_check_update,
             false,
             Action::OpenReleases,
         );
+        self.draw_divider(x, r3y + 40.0, w);
 
-        self.renderer
-            .draw_line(x + 12.0, y + 82.0, x + w - 12.0, y + 82.0, p.divider, 1.0);
-
-        // Row 3: 4 compact maintenance action buttons
+        // Row 4: 4 compact maintenance action buttons
         let bg = 8.0;
         let bw = (w - 24.0 - bg * 3.0) / 4.0;
-        let by1 = y + 90.0;
-        let by2 = y + 122.0;
+        let by1 = r3y + 48.0;
+        let by2 = r3y + 80.0;
 
         self.draw_button(
             rect(x + 12.0, by1, x + 12.0 + bw, by2),
             if is_installed {
-                "修复快捷方式"
+                s.btn_repair_shortcuts
             } else {
-                "一键安装到本机"
+                s.btn_install_now
             },
             !is_installed,
             Action::InstallToMachine,
         );
         self.draw_button(
             rect(x + 12.0 + (bw + bg), by1, x + 12.0 + bw * 2.0 + bg, by2),
-            "重建桌面层",
+            s.btn_reattach,
             false,
             Action::ReattachDesktop,
         );
@@ -1475,7 +1934,7 @@ impl SettingsApp {
                 x + 12.0 + bw * 3.0 + bg * 2.0,
                 by2,
             ),
-            "回收显存/内存",
+            s.btn_trim,
             false,
             Action::TrimVram,
         );
@@ -1510,9 +1969,9 @@ impl SettingsApp {
         );
         self.renderer.draw_text(
             if self.confirm_uninstall {
-                "确认卸载？"
+                s.btn_confirm_uninstall
             } else {
-                "卸载 TinyFlow"
+                s.btn_uninstall
             },
             un_rc,
             &self.renderer.font_small,
@@ -1530,7 +1989,12 @@ impl SettingsApp {
             action: Action::UninstallApp,
         });
 
-        y + 140.0
+        y + 186.0
+    }
+
+    fn draw_divider(&self, x: f32, y: f32, w: f32) {
+        self.renderer
+            .draw_line(x + 12.0, y, x + w - 12.0, y, self.palette.divider, 1.0);
     }
 
     fn draw_section_label(&self, x: f32, y: f32, w: f32, title: &str) -> f32 {
@@ -1559,12 +2023,12 @@ impl SettingsApp {
         make_action: fn(T) -> Action,
     ) {
         let p = self.palette;
-        let seg_area_w = (w * 0.56).clamp(240.0, 390.0);
+        let seg_area_w = (w * 0.56).clamp(260.0, 410.0);
         let left_max = x + w - seg_area_w - 16.0;
 
         self.renderer.draw_text(
             title,
-            rect(x + 14.0, y + 4.0, left_max, y + 23.0),
+            rect(x + 14.0, y + 4.0, left_max, y + 22.0),
             &self.renderer.font_body_semi,
             p.text_primary,
             false,
@@ -1573,7 +2037,7 @@ impl SettingsApp {
         );
         self.renderer.draw_text(
             sub,
-            rect(x + 14.0, y + 22.0, left_max, y + 38.0),
+            rect(x + 14.0, y + 21.0, left_max, y + 37.0),
             &self.renderer.font_caption,
             p.text_secondary,
             false,
@@ -1581,14 +2045,14 @@ impl SettingsApp {
             true,
         );
 
-        let gap = 5.0;
+        let gap = 4.0;
         let n = options.len().max(1);
         let bw = (seg_area_w - gap * (n - 1) as f32) / n as f32;
         let start_x = x + w - 12.0 - seg_area_w;
 
         for (i, (lbl, val)) in options.iter().enumerate() {
             let bx = start_x + i as f32 * (bw + gap);
-            let brc = rect(bx, y + 8.0, bx + bw, y + 34.0);
+            let brc = rect(bx, y + 7.0, bx + bw, y + 33.0);
             let active = *val == current;
             let hov = pt_in_rect(self.mouse_x, self.mouse_y, brc);
 
@@ -1639,41 +2103,41 @@ impl SettingsApp {
         let p = self.palette;
         let mid = x + w * 0.5;
         self.renderer
-            .draw_line(mid, y + 8.0, mid, y + 34.0, p.divider, 1.0);
+            .draw_line(mid, y + 7.0, mid, y + 33.0, p.divider, 1.0);
 
-        let lrc = rect(x + 4.0, y + 2.0, mid - 4.0, y + 40.0);
+        let lrc = rect(x + 4.0, y + 2.0, mid - 4.0, y + 38.0);
         if pt_in_rect(self.mouse_x, self.mouse_y, lrc) {
             self.renderer.fill_round_rect(lrc, 6.0, p.nav_hover);
         }
         self.renderer.draw_text(
             left.0,
-            rect(x + 14.0, y + 2.0, mid - 58.0, y + 40.0),
-            &self.renderer.font_body,
+            rect(x + 14.0, y + 2.0, mid - 58.0, y + 38.0),
+            &self.renderer.font_small,
             p.text_primary,
             false,
             false,
             true,
         );
-        self.draw_toggle_pill(mid - 52.0, y + 11.0, left.1);
+        self.draw_toggle_pill(mid - 52.0, y + 10.0, left.1);
         self.hits.push(HitRegion {
             rect: lrc,
             action: left.2,
         });
 
-        let rrc = rect(mid + 4.0, y + 2.0, x + w - 4.0, y + 40.0);
+        let rrc = rect(mid + 4.0, y + 2.0, x + w - 4.0, y + 38.0);
         if pt_in_rect(self.mouse_x, self.mouse_y, rrc) {
             self.renderer.fill_round_rect(rrc, 6.0, p.nav_hover);
         }
         self.renderer.draw_text(
             right.0,
-            rect(mid + 14.0, y + 2.0, x + w - 58.0, y + 40.0),
-            &self.renderer.font_body,
+            rect(mid + 14.0, y + 2.0, x + w - 58.0, y + 38.0),
+            &self.renderer.font_small,
             p.text_primary,
             false,
             false,
             true,
         );
-        self.draw_toggle_pill(x + w - 52.0, y + 11.0, right.1);
+        self.draw_toggle_pill(x + w - 52.0, y + 10.0, right.1);
         self.hits.push(HitRegion {
             rect: rrc,
             action: right.2,
@@ -1708,7 +2172,7 @@ impl SettingsApp {
             self.renderer.draw_text(
                 label,
                 brc,
-                &self.renderer.font_body_semi,
+                &self.renderer.font_caption,
                 p.accent_text,
                 true,
                 false,
@@ -1737,6 +2201,7 @@ impl SettingsApp {
 
     fn draw_status_bar(&self, w: f32, h: f32) {
         let p = self.palette;
+        let s = tr(self.lang);
         let top = h - STATUS_BAR_H;
         self.renderer.draw_line(0.0, top, w, top, p.divider, 1.0);
 
@@ -1749,7 +2214,7 @@ impl SettingsApp {
             (
                 state_color(&p, st),
                 format!(
-                    "{} · {} · {} · {:.0}fps · 内存 {:.1} MB",
+                    "{} · {} · {} · {:.0}fps · {:.1} MB",
                     st,
                     short_gpu_name(&t.adapter_name),
                     path,
@@ -1758,17 +2223,14 @@ impl SettingsApp {
                 ),
             )
         } else {
-            (
-                p.text_secondary,
-                "守护进程未运行 · 关闭本窗自动释放 100% UI 内存".to_string(),
-            )
+            (p.text_secondary, s.status_offline_bar.to_string())
         };
 
         self.renderer
             .fill_circle(16.0, top + STATUS_BAR_H * 0.5, 3.6, dot_color);
         self.renderer.draw_text(
             &left_text,
-            rect(26.0, top, w - 210.0, h),
+            rect(26.0, top, w - 230.0, h),
             &self.renderer.font_caption,
             p.text_secondary,
             false,
@@ -1779,7 +2241,7 @@ impl SettingsApp {
         if let Some(ref toast) = self.toast {
             self.renderer.draw_text(
                 toast,
-                rect(w - 220.0, top, w - 14.0, h),
+                rect(w - 236.0, top, w - 14.0, h),
                 &self.renderer.font_caption,
                 p.accent,
                 false,
@@ -1942,6 +2404,10 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             WM_THUMBNAIL_READY => {
                 app.request_repaint();
+                true
+            }
+            WM_OPTIMIZE_DONE => {
+                app.handle_optimize_done();
                 true
             }
             WM_TIMER => {

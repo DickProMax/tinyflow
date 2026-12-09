@@ -106,7 +106,10 @@ pub fn evaluate_eco_state(
     }
 
     // Deepest power-saving triggers -> immediate Hibernate (0% CPU/GPU, ~0 MB VRAM).
-    if power.display_off || power.session_locked || power.remote_session {
+    if power.display_off || power.session_locked || power.remote_session || power.system_suspended {
+        return (PlaybackState::Hibernated, 0);
+    }
+    if occ.force_hibernate {
         return (PlaybackState::Hibernated, 0);
     }
     if occ.any_fullscreen && config.hibernate_on_fullscreen {
@@ -176,12 +179,31 @@ mod tests {
             OcclusionResult {
                 occluded: true,
                 any_fullscreen: true,
+                force_hibernate: false,
             },
             None,
             Instant::now(),
         );
         assert_eq!(st, PlaybackState::Hibernated);
         assert_eq!(fps, 0);
+    }
+
+    #[test]
+    fn blacklist_app_triggers_immediate_hibernate() {
+        let cfg = AppConfig::default();
+        let (st, _) = evaluate_eco_state(
+            &cfg,
+            true,
+            PowerSessionState::default(),
+            OcclusionResult {
+                occluded: true,
+                any_fullscreen: false,
+                force_hibernate: true,
+            },
+            None,
+            Instant::now(),
+        );
+        assert_eq!(st, PlaybackState::Hibernated);
     }
 
     #[test]
@@ -192,6 +214,7 @@ mod tests {
         let occ = OcclusionResult {
             occluded: true,
             any_fullscreen: false,
+            force_hibernate: false,
         };
         let (st1, _) = evaluate_eco_state(
             &cfg,
@@ -229,6 +252,7 @@ mod tests {
             OcclusionResult {
                 occluded: false,
                 any_fullscreen: false,
+                force_hibernate: false,
             },
             None,
             Instant::now(),

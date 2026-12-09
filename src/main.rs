@@ -2,6 +2,7 @@
 
 mod config;
 mod desktop;
+mod i18n;
 mod icon;
 mod install;
 mod ipc;
@@ -23,33 +24,47 @@ use windows::Win32::Media::MediaFoundation::{MFShutdown, MFStartup, MFSTARTUP_LI
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+    MOD_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, PostQuitMessage,
     RegisterClassExW, RegisterWindowMessageW, SetTimer, TranslateMessage, MSG, WM_APP, WM_COMMAND,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP,
-    WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_OVERLAPPED,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_POWERBROADCAST,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_OVERLAPPED,
 };
 
-use config::AppConfig;
+use config::{AppConfig, MultiMonitorMode};
 use desktop::host::{probe_desktop_anchor, DesktopTopology, WallpaperHostWindow};
+use desktop::static_wall::sync_first_frame_async;
 use desktop::{enumerate_monitors, MonitorDescriptor};
 use ipc::{DaemonTelemetry, IpcCommand, MonitorStatusSnapshot};
-use monitor::occlusion::compute_per_monitor_occlusion;
-use monitor::power::PowerWatcher;
+use monitor::occlusion::{compute_per_monitor_occlusion, AppRules, OcclusionResult};
+use monitor::power::{PowerEvent, PowerWatcher};
 use monitor::{evaluate_eco_state, WinEventWatcher, WM_OCCLUSION_DIRTY};
 use player::gpu::GpuContext;
+use player::presenter::SpanSlice;
 use player::worker::MonitorPlayer;
 use player::{current_working_set_mb, set_eco_qos, PlaybackState};
 use tray::{
-    pick_video_file, TrayIcon, CMD_OPEN_SETTINGS, CMD_PICK_VIDEO, CMD_QUIT, CMD_REATTACH,
-    CMD_TOGGLE_PAUSE, CMD_TRIM_VRAM, WM_TRAY_ICON,
+    pick_video_file, TrayIcon, CMD_NEXT_WALL, CMD_OPEN_SETTINGS, CMD_PICK_VIDEO, CMD_QUIT,
+    CMD_REATTACH, CMD_RECENT_BASE, CMD_RECENT_MAX, CMD_TOGGLE_PAUSE, CMD_TRIM_VRAM, WM_TRAY_ICON,
 };
+use ui::theme::is_system_dark_mode;
 
 const CTRL_CLASS: PCWSTR = w!("TinyFlowControllerWindow");
 const WM_IPC_WAKE: u32 = WM_APP + 20;
+const WM_GPU_LOST: u32 = WM_APP + 21;
+
 const TIMER_TELEMETRY: usize = 1;
 const TIMER_OCCLUSION_DEBOUNCE: usize = 2;
 const TIMER_HIBERNATE_CHECK: usize = 3;
+const TIMER_RESUME_HEAL: usize = 4;
+const TIMER_PLAYLIST: usize = 5;
+
+const HOTKEY_PAUSE_ID: i32 = 1;
+const HOTKEY_NEXT_ID: i32 = 2;
 
 struct MonitorSlot {
     desc: MonitorDescriptor,
@@ -72,6 +87,10 @@ struct DaemonState {
     taskbar_created_msg: u32,
     debounce_armed: bool,
     hibernate_timer_armed: bool,
+    playlist_timer_mins: u32,
+    hotkeys_registered: bool,
+    system_dark: bool,
+    last_static_synced: String,
 }
 
 thread_local! {
@@ -109,6 +128,16 @@ fn main() {
         let silent = args.iter().any(|a| a == "--silent");
         let keep_cfg = args.iter().any(|a| a == "--keep-config");
         let _ = install::uninstall_self(!keep_cfg, !silent);
+        return;
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--optimize") {
+        if let Some(path) = args.get(pos + 1) {
+            match player::transcode::optimize_video_for_eco(path) {
+                Ok(out) => println!("OPTIMIZED: {}", out.display()),
+                Err(e) => eprintln!("OPTIMIZE_ERR: {e}"),
+            }
+        }
         return;
     }
 
@@ -152,6 +181,7 @@ fn run_self_test(video_path: &str) {
     let anchor = probe_desktop_anchor();
     let monitors = enumerate_monitors();
     println!("=== TinyFlow Self-Test ===");
+    println!("System Lang    : {:?}", i18n::detect_system_language());
     println!("EcoQoS applied : {eco_ok}");
     println!("Desktop topo   : {}", anchor.topology.label());
     println!("Monitors found : {}", monitors.len());
@@ -188,8 +218,8 @@ fn run_self_test(video_path: &str) {
         match player::decoder::VideoDecoder::open(video_path, &gpu) {
             Ok(mut dec) => {
                 println!(
-                    "Video opened   : {}x{} @ {:.2} fps",
-                    dec.width, dec.height, dec.native_fps
+                    "Video opened   : {}x{} @ {:.2} fps ({:?})",
+                    dec.width, dec.height, dec.native_fps, dec.color_space
                 );
                 unsafe {
                     let hinst = GetModuleHandleW(None).unwrap_or_default();
@@ -215,6 +245,7 @@ fn run_self_test(video_path: &str) {
                             180,
                             config::ScaleMode::Cover,
                         ) {
+                            pres.set_dim_percent(&gpu, 20);
                             let mut hw_frames = 0u32;
                             let mut sw_frames = 0u32;
                             for _ in 0..15 {
@@ -269,7 +300,15 @@ fn run_daemon() {
             return;
         }
 
-        let config = AppConfig::load();
+        let mut config = AppConfig::load();
+        // Playlist "On Boot" rotation (1440 sentinel) advances to next video on each startup.
+        if config.playlist_interval_mins == 1440 && config.library.len() > 1 {
+            if let Some(next) = config.next_library_video(&config.video_path) {
+                config.video_path = next;
+                let _ = config.save();
+            }
+        }
+
         if config.eco_qos {
             set_eco_qos(true);
         }
@@ -311,7 +350,8 @@ fn run_daemon() {
         };
 
         let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
-        let tray = TrayIcon::new(ctrl_hwnd);
+        let lang = config.language.resolve();
+        let tray = TrayIcon::new(ctrl_hwnd, lang);
         let power_watcher = PowerWatcher::register(ctrl_hwnd);
         let event_watcher = WinEventWatcher::install(ctrl_hwnd);
 
@@ -325,7 +365,8 @@ fn run_daemon() {
         );
 
         let is_first_run = config.video_path.is_empty() && config.library.is_empty();
-        let (topology, slots) = build_monitor_slots(&gpu, &config);
+        let system_dark = is_system_dark_mode();
+        let (topology, slots) = build_monitor_slots(&gpu, &config, ctrl_hwnd, system_dark);
 
         let mut state = DaemonState {
             ctrl_hwnd,
@@ -341,7 +382,14 @@ fn run_daemon() {
             taskbar_created_msg,
             debounce_armed: false,
             hibernate_timer_armed: false,
+            playlist_timer_mins: 0,
+            hotkeys_registered: false,
+            system_dark,
+            last_static_synced: String::new(),
         };
+        state.sync_hotkeys();
+        state.sync_playlist_timer();
+        state.maybe_sync_static_wallpaper();
         state.evaluate_all_monitors();
         state.refresh_telemetry();
 
@@ -349,7 +397,6 @@ fn run_daemon() {
             *cell.borrow_mut() = Some(state);
         });
 
-        // First-run onboarding: automatically open visual settings when no wallpaper is configured yet.
         if is_first_run {
             launch_settings_process();
         }
@@ -365,8 +412,12 @@ fn run_daemon() {
         let _ = KillTimer(ctrl_hwnd, TIMER_TELEMETRY);
         let _ = KillTimer(ctrl_hwnd, TIMER_OCCLUSION_DEBOUNCE);
         let _ = KillTimer(ctrl_hwnd, TIMER_HIBERNATE_CHECK);
+        let _ = KillTimer(ctrl_hwnd, TIMER_RESUME_HEAL);
+        let _ = KillTimer(ctrl_hwnd, TIMER_PLAYLIST);
         DAEMON.with(|cell| {
-            *cell.borrow_mut() = None;
+            if let Some(mut st) = cell.borrow_mut().take() {
+                st.unregister_hotkeys();
+            }
         });
 
         let _ = MFShutdown();
@@ -377,12 +428,40 @@ fn run_daemon() {
     }
 }
 
+fn compute_span_slices(
+    monitors: &[MonitorDescriptor],
+    mode: MultiMonitorMode,
+) -> Vec<SpanSlice> {
+    if mode != MultiMonitorMode::Span || monitors.len() <= 1 {
+        return vec![SpanSlice::default(); monitors.len()];
+    }
+    let min_l = monitors.iter().map(|m| m.rect.left).min().unwrap_or(0);
+    let min_t = monitors.iter().map(|m| m.rect.top).min().unwrap_or(0);
+    let max_r = monitors.iter().map(|m| m.rect.right).max().unwrap_or(1);
+    let max_b = monitors.iter().map(|m| m.rect.bottom).max().unwrap_or(1);
+    let total_w = (max_r - min_l).max(1) as f32;
+    let total_h = (max_b - min_t).max(1) as f32;
+
+    monitors
+        .iter()
+        .map(|m| SpanSlice {
+            u0: ((m.rect.left - min_l) as f32 / total_w).clamp(0.0, 1.0),
+            v0: ((m.rect.top - min_t) as f32 / total_h).clamp(0.0, 1.0),
+            u1: ((m.rect.right - min_l) as f32 / total_w).clamp(0.0, 1.0),
+            v1: ((m.rect.bottom - min_t) as f32 / total_h).clamp(0.0, 1.0),
+        })
+        .collect()
+}
+
 fn build_monitor_slots(
     gpu: &Arc<GpuContext>,
     config: &AppConfig,
+    ctrl_hwnd: HWND,
+    system_dark: bool,
 ) -> (DesktopTopology, Vec<MonitorSlot>) {
     let anchor = probe_desktop_anchor();
     let monitors = enumerate_monitors();
+    let slices = compute_span_slices(&monitors, config.multi_monitor_mode);
     let mut slots = Vec::with_capacity(monitors.len());
 
     let initial_state = if config.manual_paused {
@@ -391,18 +470,26 @@ fn build_monitor_slots(
         PlaybackState::Active
     };
 
-    for desc in monitors {
+    for (i, desc) in monitors.into_iter().enumerate() {
         if let Ok(host) = WallpaperHostWindow::create(&anchor, &desc) {
-            let video = config.video_for_monitor(&desc.device_name).to_string();
+            let video = config
+                .video_for_monitor(&desc.device_name, system_dark)
+                .to_string();
+            let slice = slices.get(i).copied().unwrap_or_default();
             let player = MonitorPlayer::spawn(
                 Arc::clone(gpu),
                 host.hwnd,
+                ctrl_hwnd,
+                WM_GPU_LOST,
                 desc.width() as u32,
                 desc.height() as u32,
                 video,
                 config.scale_mode,
+                slice,
+                config.dim_percent,
                 initial_state,
                 config.fps_cap,
+                config.speed_percent,
             );
             slots.push(MonitorSlot {
                 desc,
@@ -417,6 +504,66 @@ fn build_monitor_slots(
 }
 
 impl DaemonState {
+    fn sync_hotkeys(&mut self) {
+        if self.config.hotkeys_enabled && !self.hotkeys_registered {
+            let mods = HOT_KEY_MODIFIERS(
+                MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0 | MOD_NOREPEAT.0,
+            );
+            unsafe {
+                let _ = RegisterHotKey(self.ctrl_hwnd, HOTKEY_PAUSE_ID, mods, 'P' as u32);
+                let _ = RegisterHotKey(self.ctrl_hwnd, HOTKEY_NEXT_ID, mods, 'N' as u32);
+            }
+            self.hotkeys_registered = true;
+        } else if !self.config.hotkeys_enabled && self.hotkeys_registered {
+            self.unregister_hotkeys();
+        }
+    }
+
+    fn unregister_hotkeys(&mut self) {
+        if self.hotkeys_registered {
+            unsafe {
+                let _ = UnregisterHotKey(self.ctrl_hwnd, HOTKEY_PAUSE_ID);
+                let _ = UnregisterHotKey(self.ctrl_hwnd, HOTKEY_NEXT_ID);
+            }
+            self.hotkeys_registered = false;
+        }
+    }
+
+    fn sync_playlist_timer(&mut self) {
+        let desired = if self.config.playlist_interval_mins > 0
+            && self.config.playlist_interval_mins < 1440
+            && self.config.library.len() > 1
+        {
+            self.config.playlist_interval_mins
+        } else {
+            0
+        };
+        if desired != self.playlist_timer_mins {
+            unsafe {
+                let _ = KillTimer(self.ctrl_hwnd, TIMER_PLAYLIST);
+                if desired > 0 {
+                    let ms = (desired as u32).saturating_mul(60_000);
+                    let _ = SetTimer(self.ctrl_hwnd, TIMER_PLAYLIST, ms, None);
+                }
+            }
+            self.playlist_timer_mins = desired;
+        }
+    }
+
+    fn maybe_sync_static_wallpaper(&mut self) {
+        if !self.config.sync_static_wallpaper {
+            return;
+        }
+        let target = self
+            .config
+            .effective_global_video(self.system_dark)
+            .to_string();
+        if !target.is_empty() && !self.last_static_synced.eq_ignore_ascii_case(&target) {
+            self.last_static_synced = target.clone();
+            sync_first_frame_async(target, self.config.scale_mode, self.config.multi_monitor_mode);
+        }
+    }
+
     fn schedule_occlusion_eval(&mut self) {
         if !self.debounce_armed {
             self.debounce_armed = true;
@@ -432,20 +579,26 @@ impl DaemonState {
         let mut ignore: Vec<HWND> = self.slots.iter().map(|s| s.host.hwnd).collect();
         ignore.push(self.ctrl_hwnd);
 
-        let occlusions =
-            compute_per_monitor_occlusion(&descs, self.config.occlusion_mode, &ignore);
+        let rules = AppRules {
+            force_hibernate: &self.config.force_hibernate_apps,
+            ignore_occlusion: &self.config.ignore_occlusion_apps,
+        };
+        let occlusions = compute_per_monitor_occlusion(
+            &descs,
+            self.config.occlusion_mode,
+            &ignore,
+            &rules,
+        );
 
         let mut any_waiting_hibernate = false;
         let power = self.power_watcher.state;
 
         for (i, slot) in self.slots.iter_mut().enumerate() {
-            let occ = occlusions
-                .get(i)
-                .copied()
-                .unwrap_or(monitor::occlusion::OcclusionResult {
-                    occluded: false,
-                    any_fullscreen: false,
-                });
+            let occ = occlusions.get(i).copied().unwrap_or(OcclusionResult {
+                occluded: false,
+                any_fullscreen: false,
+                force_hibernate: false,
+            });
 
             if occ.occluded {
                 if slot.occluded_since.is_none() {
@@ -455,7 +608,10 @@ impl DaemonState {
                 slot.occluded_since = None;
             }
 
-            let has_video = !self.config.video_for_monitor(&slot.desc.device_name).is_empty();
+            let has_video = !self
+                .config
+                .video_for_monitor(&slot.desc.device_name, self.system_dark)
+                .is_empty();
             let (desired, fps_cap) = evaluate_eco_state(
                 &self.config,
                 has_video,
@@ -476,7 +632,6 @@ impl DaemonState {
             slot.player.set_state(desired, fps_cap);
         }
 
-        // Only keep the 1s hibernate countdown timer alive when at least one monitor is waiting.
         if any_waiting_hibernate && !self.hibernate_timer_armed {
             self.hibernate_timer_armed = true;
             unsafe {
@@ -498,60 +653,100 @@ impl DaemonState {
         if eco_changed {
             set_eco_qos(self.config.eco_qos);
         }
+        self.sync_hotkeys();
+        self.sync_playlist_timer();
 
         if gpu_pref_changed {
-            if let Ok(new_gpu) = GpuContext::new(self.config.prefer_igpu) {
-                self.slots.clear();
-                self.gpu = Arc::new(new_gpu);
-                let (topology, slots) = build_monitor_slots(&self.gpu, &self.config);
-                self.topology = topology;
-                self.slots = slots;
-                self.evaluate_all_monitors();
-                self.refresh_telemetry();
-                return;
-            }
+            self.recover_gpu_and_hosts();
+            return;
         }
 
-        for slot in &self.slots {
+        let descs: Vec<MonitorDescriptor> = self.slots.iter().map(|s| s.desc.clone()).collect();
+        let slices = compute_span_slices(&descs, self.config.multi_monitor_mode);
+        let state = if self.config.manual_paused {
+            PlaybackState::Paused
+        } else {
+            PlaybackState::Active
+        };
+
+        for (i, slot) in self.slots.iter().enumerate() {
             let video = self
                 .config
-                .video_for_monitor(&slot.desc.device_name)
+                .video_for_monitor(&slot.desc.device_name, self.system_dark)
                 .to_string();
-            let state = if self.config.manual_paused {
-                PlaybackState::Paused
-            } else {
-                PlaybackState::Active
-            };
+            let slice = slices.get(i).copied().unwrap_or_default();
             slot.player.update(
                 video,
                 self.config.scale_mode,
+                slice,
+                self.config.dim_percent,
                 state,
                 self.config.fps_cap,
+                self.config.speed_percent,
                 slot.desc.width() as u32,
                 slot.desc.height() as u32,
             );
         }
+        self.maybe_sync_static_wallpaper();
         self.evaluate_all_monitors();
         self.refresh_telemetry();
     }
 
     fn rebuild_hosts(&mut self) {
         self.slots.clear();
-        let (topology, slots) = build_monitor_slots(&self.gpu, &self.config);
+        let (topology, slots) =
+            build_monitor_slots(&self.gpu, &self.config, self.ctrl_hwnd, self.system_dark);
         self.topology = topology;
         self.slots = slots;
         self.evaluate_all_monitors();
         self.refresh_telemetry();
     }
 
+    /// Full GPU device-lost / driver-reset recovery (rebuilds D3D11 + MF DXGI Manager + DComp + Hosts).
+    fn recover_gpu_and_hosts(&mut self) {
+        self.slots.clear();
+        if let Ok(new_gpu) = GpuContext::new(self.config.prefer_igpu) {
+            self.gpu = Arc::new(new_gpu);
+        }
+        let (topology, slots) =
+            build_monitor_slots(&self.gpu, &self.config, self.ctrl_hwnd, self.system_dark);
+        self.topology = topology;
+        self.slots = slots;
+        self.maybe_sync_static_wallpaper();
+        self.evaluate_all_monitors();
+        self.refresh_telemetry();
+    }
+
     fn handle_pick_video(&mut self) {
-        if let Some(path) = pick_video_file(self.ctrl_hwnd) {
-            self.config.video_path = path.clone();
-            self.config.add_to_library(&path);
-            self.config.manual_paused = false;
-            let _ = self.config.save();
-            let cfg = self.config.clone();
-            self.apply_config(cfg);
+        let lang = self.config.language.resolve();
+        if let Some(path) = pick_video_file(self.ctrl_hwnd, lang) {
+            self.switch_global_video(path);
+        }
+    }
+
+    fn switch_global_video(&mut self, path: String) {
+        self.config.video_path = path.clone();
+        if self.config.theme_auto_switch {
+            if self.system_dark {
+                self.config.dark_video_path = path.clone();
+            } else {
+                self.config.light_video_path = path.clone();
+            }
+        }
+        self.config.add_to_library(&path);
+        self.config.manual_paused = false;
+        let _ = self.config.save();
+        let cfg = self.config.clone();
+        self.apply_config(cfg);
+    }
+
+    fn next_wallpaper(&mut self) {
+        let cur = self
+            .config
+            .effective_global_video(self.system_dark)
+            .to_string();
+        if let Some(next) = self.config.next_library_video(&cur) {
+            self.switch_global_video(next);
         }
     }
 
@@ -562,6 +757,17 @@ impl DaemonState {
         self.apply_config(cfg);
     }
 
+    fn handle_system_theme_change(&mut self) {
+        let dark = is_system_dark_mode();
+        if dark != self.system_dark {
+            self.system_dark = dark;
+            if self.config.theme_auto_switch {
+                let cfg = self.config.clone();
+                self.apply_config(cfg);
+            }
+        }
+    }
+
     fn drain_ipc(&mut self) {
         let mut quit = false;
         while let Ok(cmd) = self.ipc_rx.try_recv() {
@@ -570,10 +776,9 @@ impl DaemonState {
                     let cfg = AppConfig::load();
                     self.apply_config(cfg);
                 }
-                IpcCommand::OpenSettings => {
-                    launch_settings_process();
-                }
+                IpcCommand::OpenSettings => launch_settings_process(),
                 IpcCommand::TogglePause => self.toggle_pause(),
+                IpcCommand::NextWallpaper => self.next_wallpaper(),
                 IpcCommand::ReattachDesktop => self.rebuild_hosts(),
                 IpcCommand::TrimVram => self.gpu.trim_vram(),
                 IpcCommand::Quit => quit = true,
@@ -610,7 +815,7 @@ impl DaemonState {
 
         let mem_mb = current_working_set_mb();
         let tip = if self.config.manual_paused {
-            format!("TinyFlow — 已暂停 ({:.1} MB)", mem_mb)
+            format!("TinyFlow — Paused ({:.1} MB)", mem_mb)
         } else if let Some(first) = mons.first() {
             format!(
                 "TinyFlow — {} · {:.0}fps ({:.1} MB)",
@@ -648,7 +853,8 @@ unsafe extern "system" fn ctrl_wnd_proc(
         };
 
         if msg == state.taskbar_created_msg && state.taskbar_created_msg != 0 {
-            state.tray.re_add();
+            let lang = state.config.language.resolve();
+            state.tray.re_add(lang);
             state.rebuild_hosts();
             return true;
         }
@@ -657,7 +863,17 @@ unsafe extern "system" fn ctrl_wnd_proc(
             WM_TRAY_ICON => {
                 let ev = (lparam.0 & 0xFFFF) as u32;
                 if ev == WM_RBUTTONUP {
-                    state.tray.show_context_menu(state.config.manual_paused);
+                    let lang = state.config.language.resolve();
+                    let active = state
+                        .config
+                        .effective_global_video(state.system_dark)
+                        .to_string();
+                    state.tray.show_context_menu(
+                        lang,
+                        state.config.manual_paused,
+                        &state.config.library,
+                        &active,
+                    );
                 } else if ev == WM_LBUTTONDBLCLK || ev == WM_LBUTTONUP {
                     launch_settings_process();
                 }
@@ -665,9 +881,17 @@ unsafe extern "system" fn ctrl_wnd_proc(
             }
             WM_COMMAND => {
                 let id = wparam.0 & 0xFFFF;
+                if id >= CMD_RECENT_BASE && id < CMD_RECENT_BASE + CMD_RECENT_MAX {
+                    let idx = id - CMD_RECENT_BASE;
+                    if let Some(path) = state.config.library.get(idx).cloned() {
+                        state.switch_global_video(path);
+                    }
+                    return true;
+                }
                 match id {
                     CMD_OPEN_SETTINGS => launch_settings_process(),
                     CMD_PICK_VIDEO => state.handle_pick_video(),
+                    CMD_NEXT_WALL => state.next_wallpaper(),
                     CMD_TOGGLE_PAUSE => state.toggle_pause(),
                     CMD_REATTACH => state.rebuild_hosts(),
                     CMD_TRIM_VRAM => state.gpu.trim_vram(),
@@ -676,18 +900,46 @@ unsafe extern "system" fn ctrl_wnd_proc(
                 }
                 true
             }
+            WM_HOTKEY => {
+                match wparam.0 as i32 {
+                    HOTKEY_PAUSE_ID => state.toggle_pause(),
+                    HOTKEY_NEXT_ID => state.next_wallpaper(),
+                    _ => {}
+                }
+                true
+            }
             WM_IPC_WAKE => {
                 state.drain_ipc();
+                true
+            }
+            WM_GPU_LOST => {
+                state.recover_gpu_and_hosts();
                 true
             }
             WM_OCCLUSION_DIRTY => {
                 state.schedule_occlusion_eval();
                 true
             }
+            WM_SETTINGCHANGE => {
+                state.handle_system_theme_change();
+                true
+            }
             WM_POWERBROADCAST | WM_WTSSESSION_CHANGE => {
-                if state.power_watcher.handle_message(msg, wparam, lparam) {
-                    state.evaluate_all_monitors();
-                    state.refresh_telemetry();
+                match state.power_watcher.handle_message(msg, wparam, lparam) {
+                    PowerEvent::SystemSuspend => {
+                        state.evaluate_all_monitors();
+                        state.gpu.trim_vram();
+                        state.refresh_telemetry();
+                    }
+                    PowerEvent::SystemResume => {
+                        // Delay 1.2s after wake so Explorer & display adapters settle before reattaching.
+                        let _ = SetTimer(hwnd, TIMER_RESUME_HEAL, 1200, None);
+                    }
+                    PowerEvent::StateChanged => {
+                        state.evaluate_all_monitors();
+                        state.refresh_telemetry();
+                    }
+                    PowerEvent::None => {}
                 }
                 true
             }
@@ -706,6 +958,13 @@ unsafe extern "system" fn ctrl_wnd_proc(
                     TIMER_HIBERNATE_CHECK => {
                         state.evaluate_all_monitors();
                         state.refresh_telemetry();
+                    }
+                    TIMER_RESUME_HEAL => {
+                        let _ = KillTimer(hwnd, TIMER_RESUME_HEAL);
+                        state.recover_gpu_and_hosts();
+                    }
+                    TIMER_PLAYLIST => {
+                        state.next_wallpaper();
                     }
                     TIMER_TELEMETRY => {
                         state.refresh_telemetry();

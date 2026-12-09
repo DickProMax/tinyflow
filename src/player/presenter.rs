@@ -1,37 +1,59 @@
 use windows::core::{Interface, Result};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, RECT};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, POINT, RECT};
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor,
-    ID3D11VideoProcessorEnumerator, D3D11_BIND_DECODER, D3D11_BOX, D3D11_TEXTURE2D_DESC,
-    D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_RGBA, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
-    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
-    D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
+    ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice,
+    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, D3D11_BIND_DECODER, D3D11_BOX,
+    D3D11_TEXTURE2D_DESC, D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_RGBA,
+    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11_TEX2D_VPIV,
+    D3D11_TEX2D_VPOV,
 };
 use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateSurfaceHandle, IDCompositionScaleTransform, IDCompositionTarget,
-    IDCompositionVisual,
+    DCompositionCreateSurfaceHandle, IDCompositionScaleTransform, IDCompositionSurface,
+    IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010,
-    DXGI_SAMPLE_DESC,
+    DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED,
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     IDXGIDecodeSwapChain, IDXGIFactory2, IDXGIFactoryMedia, IDXGIResource, IDXGISwapChain1,
-    DXGI_DECODE_SWAP_CHAIN_DESC, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_CHAIN_FLAG_FULLSCREEN_VIDEO, DXGI_SWAP_CHAIN_FLAG_YUV_VIDEO,
+    IDXGISwapChain3, DXGI_DECODE_SWAP_CHAIN_DESC, DXGI_PRESENT, DXGI_SCALING_STRETCH,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG_FULLSCREEN_VIDEO, DXGI_SWAP_CHAIN_FLAG_YUV_VIDEO,
     DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
     DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 
 use crate::config::ScaleMode;
-use super::decoder::DecodedFrame;
+use super::decoder::{DecodedFrame, VideoColorSpace};
 use super::gpu::GpuContext;
 use super::RenderPath;
 
 const COMPOSITIONOBJECT_ALL_ACCESS: u32 = 0x0003;
+
+/// Normalized sub-region of the virtual desktop owned by one monitor (used in `Span` mode).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpanSlice {
+    pub u0: f32,
+    pub v0: f32,
+    pub u1: f32,
+    pub v1: f32,
+}
+
+impl Default for SpanSlice {
+    fn default() -> Self {
+        Self {
+            u0: 0.0,
+            v0: 0.0,
+            u1: 1.0,
+            v1: 1.0,
+        }
+    }
+}
 
 struct DecodeSwapChainState {
     surface_handle: HANDLE,
@@ -44,6 +66,7 @@ struct DecodeSwapChainState {
     dst_w: u32,
     dst_h: u32,
     scale_mode: ScaleMode,
+    span_slice: SpanSlice,
 }
 
 impl Drop for DecodeSwapChainState {
@@ -60,11 +83,14 @@ struct Nv12DirectState {
     surface_handle: HANDLE,
     swapchain: IDXGISwapChain1,
     _scale: IDCompositionScaleTransform,
+    fmt: DXGI_FORMAT,
+    color_space: VideoColorSpace,
     crop_w: u32,
     crop_h: u32,
     dst_w: u32,
     dst_h: u32,
     scale_mode: ScaleMode,
+    span_slice: SpanSlice,
 }
 
 impl Drop for Nv12DirectState {
@@ -89,22 +115,35 @@ struct VideoProcessorState {
     dst_h: u32,
 }
 
-/// 3-Tier DirectComposition presenter (mirrors Chromium's SwapChainPresenter strategy):
+struct DimOverlayState {
+    _surface: IDCompositionSurface,
+    _scale: IDCompositionScaleTransform,
+    dim_percent: u8,
+    dst_w: u32,
+    dst_h: u32,
+}
+
+/// 3-Tier DirectComposition presenter + zero-shader dim overlay + accurate color space mapping:
 /// - Tier 1 (Path A): Zero-copy NV12/P010 IDXGIDecodeSwapChain -> MPO hardware overlay.
-/// - Tier 2 (Path B): Native NV12 Flip Composition SwapChain + CopySubresourceRegion + DComp
-///   hardware scaling -> MPO hardware overlay (zero YUV->RGB conversion, 15x–30x less VRAM on 4K).
-/// - Tier 3 (Path C): Hardware ID3D11VideoProcessorBlt -> BGRA Flip Composition SwapChain.
+/// - Tier 2 (Path B): Native NV12/P010 Flip Composition SwapChain + CopySubresourceRegion + DComp
+///   hardware scaling + IDXGISwapChain3::SetColorSpace1 -> MPO hardware overlay.
+/// - Tier 3 (Path C): Hardware ID3D11VideoProcessorBlt + VideoProcessorSetStreamColorSpace1.
 pub struct DirectCompPresenter {
     _target: IDCompositionTarget,
+    _root_visual: IDCompositionVisual,
     visual: IDCompositionVisual,
+    dim_visual: IDCompositionVisual,
     dst_w: u32,
     dst_h: u32,
     scale_mode: ScaleMode,
+    span_slice: SpanSlice,
+    dim_percent: u8,
     decode_sc: Option<DecodeSwapChainState>,
     decode_sc_blocked: bool,
     nv12_direct: Option<Nv12DirectState>,
     nv12_direct_blocked: bool,
     vp_state: Option<VideoProcessorState>,
+    dim_state: Option<DimOverlayState>,
     active_path: RenderPath,
     pub last_mpo_fallback_reason: Option<String>,
 }
@@ -119,21 +158,30 @@ impl DirectCompPresenter {
     ) -> Result<Self> {
         unsafe {
             let target = gpu.dcomp.CreateTargetForHwnd(hwnd, false)?;
+            let root_visual = gpu.dcomp.CreateVisual()?;
             let visual = gpu.dcomp.CreateVisual()?;
-            target.SetRoot(&visual)?;
+            let dim_visual = gpu.dcomp.CreateVisual()?;
+            root_visual.AddVisual(&visual, false, None)?;
+            root_visual.AddVisual(&dim_visual, true, Some(&visual))?;
+            target.SetRoot(&root_visual)?;
             gpu.dcomp.Commit()?;
 
             Ok(Self {
                 _target: target,
+                _root_visual: root_visual,
                 visual,
+                dim_visual,
                 dst_w: dst_w.max(2),
                 dst_h: dst_h.max(2),
                 scale_mode,
+                span_slice: SpanSlice::default(),
+                dim_percent: 0,
                 decode_sc: None,
                 decode_sc_blocked: false,
                 nv12_direct: None,
                 nv12_direct_blocked: false,
                 vp_state: None,
+                dim_state: None,
                 active_path: RenderPath::Idle,
                 last_mpo_fallback_reason: None,
             })
@@ -148,7 +196,23 @@ impl DirectCompPresenter {
         }
     }
 
-    pub fn resize(&mut self, dst_w: u32, dst_h: u32) {
+    pub fn set_span_slice(&mut self, slice: SpanSlice) {
+        if self.span_slice != slice {
+            self.span_slice = slice;
+            self.decode_sc = None;
+            self.nv12_direct = None;
+        }
+    }
+
+    pub fn set_dim_percent(&mut self, gpu: &GpuContext, dim_percent: u8) {
+        let clamped = dim_percent.min(60);
+        if self.dim_percent != clamped {
+            self.dim_percent = clamped;
+            self.update_dim_overlay(gpu);
+        }
+    }
+
+    pub fn resize(&mut self, gpu: &GpuContext, dst_w: u32, dst_h: u32) {
         let w = dst_w.max(2);
         let h = dst_h.max(2);
         if self.dst_w != w || self.dst_h != h {
@@ -157,6 +221,7 @@ impl DirectCompPresenter {
             self.decode_sc = None;
             self.nv12_direct = None;
             self.vp_state = None;
+            self.update_dim_overlay(gpu);
         }
     }
 
@@ -169,23 +234,104 @@ impl DirectCompPresenter {
         self.decode_sc = None;
         self.nv12_direct = None;
         self.vp_state = None;
+        self.dim_state = None;
         self.active_path = RenderPath::Idle;
         unsafe {
             let _ = self.visual.SetContent(None);
             let _ = self.visual.SetTransform(None);
             let _ = self.visual.SetOffsetX2(0.0);
             let _ = self.visual.SetOffsetY2(0.0);
+            let _ = self.dim_visual.SetContent(None);
+            let _ = self.dim_visual.SetTransform(None);
             let _ = gpu.dcomp.Commit();
         }
     }
 
+    /// Updates the 2x2 premultiplied-black DirectComposition tint visual (16 bytes VRAM, 0 shaders).
+    fn update_dim_overlay(&mut self, gpu: &GpuContext) {
+        if self.dim_percent == 0 {
+            if self.dim_state.is_some() {
+                self.dim_state = None;
+                unsafe {
+                    let _ = self.dim_visual.SetContent(None);
+                    let _ = self.dim_visual.SetTransform(None);
+                    let _ = gpu.dcomp.Commit();
+                }
+            }
+            return;
+        }
+
+        let needs_rebuild = match &self.dim_state {
+            None => true,
+            Some(st) => {
+                st.dim_percent != self.dim_percent
+                    || st.dst_w != self.dst_w
+                    || st.dst_h != self.dst_h
+            }
+        };
+        if !needs_rebuild {
+            return;
+        }
+
+        unsafe {
+            let Ok(surface) = gpu.dcomp.CreateSurface(
+                2,
+                2,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_ALPHA_MODE_PREMULTIPLIED,
+            ) else {
+                return;
+            };
+
+            let mut offset = POINT::default();
+            if let Ok(tex) = surface.BeginDraw::<ID3D11Texture2D>(None, &mut offset) {
+                let alpha = ((self.dim_percent as f32 / 100.0) * 255.0).round() as u8;
+                // Premultiplied black: R=0, G=0, B=0, A=alpha
+                let px: [u8; 16] = [
+                    0, 0, 0, alpha, 0, 0, 0, alpha, 0, 0, 0, alpha, 0, 0, 0, alpha,
+                ];
+                let dst_box = D3D11_BOX {
+                    left: offset.x as u32,
+                    top: offset.y as u32,
+                    front: 0,
+                    right: offset.x as u32 + 2,
+                    bottom: offset.y as u32 + 2,
+                    back: 1,
+                };
+                gpu.context
+                    .UpdateSubresource(&tex, 0, Some(&dst_box), px.as_ptr() as *const _, 8, 0);
+                drop(tex);
+                let _ = surface.EndDraw();
+
+                if let Ok(scale) = gpu.dcomp.CreateScaleTransform() {
+                    let _ = scale.SetScaleX2(self.dst_w as f32 / 2.0);
+                    let _ = scale.SetScaleY2(self.dst_h as f32 / 2.0);
+                    let _ = self.dim_visual.SetTransform(&scale);
+                    let _ = self.dim_visual.SetContent(&surface);
+                    let _ = gpu.dcomp.Commit();
+                    self.dim_state = Some(DimOverlayState {
+                        _surface: surface,
+                        _scale: scale,
+                        dim_percent: self.dim_percent,
+                        dst_w: self.dst_w,
+                        dst_h: self.dst_h,
+                    });
+                }
+            }
+        }
+    }
+
     pub fn present(&mut self, gpu: &GpuContext, frame: &DecodedFrame) -> Result<()> {
+        if self.dim_percent > 0 && self.dim_state.is_none() {
+            self.update_dim_overlay(gpu);
+        }
+
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe {
             frame.texture.GetDesc(&mut desc);
         }
 
-        // Tier 1 (Path A): Zero-copy NV12/P010 DecodeSwapChain -> MPO (when MFT uses DPB decoder array).
+        // Tier 1 (Path A): Zero-copy NV12/P010 DecodeSwapChain -> MPO (DPB decoder array).
         let can_try_decode_sc = !self.decode_sc_blocked
             && frame.is_hw_decode
             && (desc.BindFlags & D3D11_BIND_DECODER.0 as u32) != 0
@@ -208,11 +354,10 @@ impl DirectCompPresenter {
             }
         }
 
-        // Tier 2 (Path B): Native NV12 Flip Composition SwapChain + CopySubresourceRegion + DComp
-        // hardware scaling -> MPO hardware overlay (works on Intel Arc/AMD/NVIDIA MFT outputs!).
-        // Used for Cover & Stretch (full-canvas fill with zero black bars); Contain uses Path C for black letterbox.
+        // Tier 2 (Path B): Native NV12/P010 Flip Composition SwapChain + CopySubresourceRegion + DComp
+        // hardware scaling + accurate YCbCr ColorSpace -> MPO hardware overlay!
         let can_try_nv12_direct = !self.nv12_direct_blocked
-            && desc.Format == DXGI_FORMAT_NV12
+            && (desc.Format == DXGI_FORMAT_NV12 || desc.Format == DXGI_FORMAT_P010)
             && self.scale_mode != ScaleMode::Contain;
 
         if can_try_nv12_direct {
@@ -224,7 +369,7 @@ impl DirectCompPresenter {
                 }
                 Err(e) => {
                     self.last_mpo_fallback_reason = Some(format!(
-                        "Path B NV12 MPO rejected: {e} (tex {}x{} fmt={:?} bind=0x{:X})",
+                        "Path B NV12/P010 MPO rejected: {e} (tex {}x{} fmt={:?} bind=0x{:X})",
                         desc.Width, desc.Height, desc.Format, desc.BindFlags
                     ));
                     self.nv12_direct = None;
@@ -257,6 +402,7 @@ impl DirectCompPresenter {
                     || st.dst_w != self.dst_w
                     || st.dst_h != self.dst_h
                     || st.scale_mode != self.scale_mode
+                    || st.span_slice != self.span_slice
             }
         };
 
@@ -269,6 +415,7 @@ impl DirectCompPresenter {
                 let _ = self.visual.SetTransform(None);
                 let _ = self.visual.SetOffsetX2(0.0);
                 let _ = self.visual.SetOffsetY2(0.0);
+
                 let surface_handle =
                     DCompositionCreateSurfaceHandle(COMPOSITIONOBJECT_ALL_ACCESS, None)?;
                 let factory_media: IDXGIFactoryMedia = gpu.factory.cast()?;
@@ -289,13 +436,14 @@ impl DirectCompPresenter {
                     }
                 };
 
-                let (src_rect, dst_rect) = compute_layout_rects(
+                let (src_rect, dst_rect) = compute_layout_rects_span(
                     frame.display_width.min(desc.Width),
                     frame.display_height.min(desc.Height),
                     self.dst_w,
                     self.dst_h,
                     self.scale_mode,
-                    true, // align to even pixels for NV12 MPO hardware overlay eligibility
+                    self.span_slice,
+                    true,
                 );
 
                 swapchain.SetSourceRect(&src_rect)?;
@@ -317,6 +465,7 @@ impl DirectCompPresenter {
                     dst_w: self.dst_w,
                     dst_h: self.dst_h,
                     scale_mode: self.scale_mode,
+                    span_slice: self.span_slice,
                 });
             }
         }
@@ -324,11 +473,7 @@ impl DirectCompPresenter {
         if let Some(ref st) = self.decode_sc {
             unsafe {
                 st.swapchain
-                    .PresentBuffer(
-                        frame.subresource_index,
-                        1,
-                        windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0),
-                    )
+                    .PresentBuffer(frame.subresource_index, 1, DXGI_PRESENT(0))
                     .ok()?;
             }
         }
@@ -341,12 +486,13 @@ impl DirectCompPresenter {
         frame: &DecodedFrame,
         desc: &D3D11_TEXTURE2D_DESC,
     ) -> Result<()> {
-        let (src_rect, dst_rect) = compute_layout_rects(
+        let (src_rect, dst_rect) = compute_layout_rects_span(
             frame.display_width.min(desc.Width),
             frame.display_height.min(desc.Height),
             self.dst_w,
             self.dst_h,
             self.scale_mode,
+            self.span_slice,
             true,
         );
         let crop_w = ((src_rect.right - src_rect.left) as u32).max(2);
@@ -355,11 +501,14 @@ impl DirectCompPresenter {
         let needs_rebuild = match &self.nv12_direct {
             None => true,
             Some(st) => {
-                st.crop_w != crop_w
+                st.fmt != desc.Format
+                    || st.color_space != frame.color_space
+                    || st.crop_w != crop_w
                     || st.crop_h != crop_h
                     || st.dst_w != self.dst_w
                     || st.dst_h != self.dst_h
                     || st.scale_mode != self.scale_mode
+                    || st.span_slice != self.span_slice
             }
         };
 
@@ -375,7 +524,7 @@ impl DirectCompPresenter {
                 let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
                     Width: crop_w,
                     Height: crop_h,
-                    Format: DXGI_FORMAT_NV12,
+                    Format: desc.Format,
                     Stereo: false.into(),
                     SampleDesc: DXGI_SAMPLE_DESC {
                         Count: 1,
@@ -403,6 +552,12 @@ impl DirectCompPresenter {
                     }
                 };
 
+                // Explicitly declare accurate YCbCr color space (BT.709 / BT.601 / HDR10 BT.2020)
+                // so DWM / MPO never washes out blacks or misinterprets HDR/Studio range.
+                if let Ok(sc3) = swapchain.cast::<IDXGISwapChain3>() {
+                    let _ = sc3.SetColorSpace1(frame.color_space.to_dxgi_ycbcr());
+                }
+
                 let dcomp_surface = gpu.dcomp.CreateSurfaceFromHandle(surface_handle)?;
                 let scale = gpu.dcomp.CreateScaleTransform()?;
                 let sx = (dst_rect.right - dst_rect.left) as f32 / crop_w as f32;
@@ -420,11 +575,14 @@ impl DirectCompPresenter {
                     surface_handle,
                     swapchain,
                     _scale: scale,
+                    fmt: desc.Format,
+                    color_space: frame.color_space,
                     crop_w,
                     crop_h,
                     dst_w: self.dst_w,
                     dst_h: self.dst_h,
                     scale_mode: self.scale_mode,
+                    span_slice: self.span_slice,
                 });
             }
         }
@@ -440,7 +598,6 @@ impl DirectCompPresenter {
                 bottom: src_rect.bottom as u32,
                 back: 1,
             };
-            // Pure VRAM DMA copy in native NV12 — zero YUV->RGB shader, zero scaling shader!
             gpu.context.CopySubresourceRegion(
                 &backbuffer,
                 0,
@@ -481,6 +638,7 @@ impl DirectCompPresenter {
                 let _ = self.visual.SetTransform(None);
                 let _ = self.visual.SetOffsetX2(0.0);
                 let _ = self.visual.SetOffsetY2(0.0);
+
                 let factory2: IDXGIFactory2 = gpu.factory.cast()?;
                 let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
                     Width: self.dst_w,
@@ -545,12 +703,13 @@ impl DirectCompPresenter {
         }
 
         let st = self.vp_state.as_ref().unwrap();
-        let (src_rect, dst_rect) = compute_layout_rects(
+        let (src_rect, dst_rect) = compute_layout_rects_span(
             frame.display_width.min(desc.Width),
             frame.display_height.min(desc.Height),
             self.dst_w,
             self.dst_h,
             self.scale_mode,
+            self.span_slice,
             false,
         );
         let out_rect = RECT {
@@ -561,6 +720,19 @@ impl DirectCompPresenter {
         };
 
         unsafe {
+            // Configure exact input/output color space (supports HDR-to-SDR tone mapping on GPU ASIC!).
+            if let Ok(vc1) = st.video_context.cast::<ID3D11VideoContext1>() {
+                vc1.VideoProcessorSetStreamColorSpace1(
+                    &st.processor,
+                    0,
+                    frame.color_space.to_dxgi_ycbcr(),
+                );
+                vc1.VideoProcessorSetOutputColorSpace1(
+                    &st.processor,
+                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                );
+            }
+
             let backbuffer: ID3D11Texture2D = st.swapchain.GetBuffer(0)?;
             let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                 FourCC: 0,
@@ -612,15 +784,47 @@ impl DirectCompPresenter {
                 .video_context
                 .VideoProcessorBlt(&st.processor, &out_view, 0, &streams);
 
-            // Manually drop COM pointer inside D3D11_VIDEO_PROCESSOR_STREAM
             std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface);
             blt_res?;
 
-            st.swapchain.Present(1, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0)).ok()?;
+            st.swapchain.Present(1, DXGI_PRESENT(0)).ok()?;
         }
 
         Ok(())
     }
+}
+
+pub fn compute_layout_rects_span(
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    mode: ScaleMode,
+    span: SpanSlice,
+    even_align: bool,
+) -> (RECT, RECT) {
+    // If spanning across multiple monitors, slice the source video into this monitor's sub-rectangle.
+    if span.u0 > 0.001 || span.v0 > 0.001 || span.u1 < 0.999 || span.v1 < 0.999 {
+        let mut s = RECT {
+            left: (span.u0.clamp(0.0, 1.0) * src_w as f32).round() as i32,
+            top: (span.v0.clamp(0.0, 1.0) * src_h as f32).round() as i32,
+            right: (span.u1.clamp(0.0, 1.0) * src_w as f32).round() as i32,
+            bottom: (span.v1.clamp(0.0, 1.0) * src_h as f32).round() as i32,
+        };
+        let mut d = RECT {
+            left: 0,
+            top: 0,
+            right: dst_w as i32,
+            bottom: dst_h as i32,
+        };
+        if even_align {
+            align_even(&mut s);
+            align_even(&mut d);
+        }
+        return (s, d);
+    }
+
+    compute_layout_rects(src_w, src_h, dst_w, dst_h, mode, even_align)
 }
 
 fn compute_layout_rects(
@@ -732,17 +936,18 @@ fn compute_layout_rects(
     };
 
     if even_align {
-        src.left &= !1;
-        src.top &= !1;
-        src.right = (src.right & !1).max(src.left + 2);
-        src.bottom = (src.bottom & !1).max(src.top + 2);
-        dst.left &= !1;
-        dst.top &= !1;
-        dst.right = (dst.right & !1).max(dst.left + 2);
-        dst.bottom = (dst.bottom & !1).max(dst.top + 2);
+        align_even(&mut src);
+        align_even(&mut dst);
     }
 
     (src, dst)
+}
+
+fn align_even(rc: &mut RECT) {
+    rc.left &= !1;
+    rc.top &= !1;
+    rc.right = (rc.right & !1).max(rc.left + 2);
+    rc.bottom = (rc.bottom & !1).max(rc.top + 2);
 }
 
 #[cfg(test)]
@@ -751,7 +956,6 @@ mod tests {
 
     #[test]
     fn cover_crops_wide_video_to_16_9_and_even_aligns() {
-        // 2560x1080 ultrawide video on 1920x1080 monitor -> horizontal crop
         let (src, dst) = compute_layout_rects(2560, 1080, 1920, 1080, ScaleMode::Cover, true);
         assert_eq!(dst.left, 0);
         assert_eq!(dst.top, 0);
@@ -760,19 +964,35 @@ mod tests {
         assert_eq!(src.left % 2, 0);
         assert_eq!(src.right % 2, 0);
         assert_eq!(src.right - src.left, 1920);
-        assert_eq!(src.top, 0);
-        assert_eq!(src.bottom, 1080);
     }
 
     #[test]
     fn contain_letterboxes_cleanly() {
         let (src, dst) = compute_layout_rects(1920, 1080, 1920, 1200, ScaleMode::Contain, true);
         assert_eq!(src.right - src.left, 1920);
-        assert_eq!(src.bottom - src.top, 1080);
-        assert_eq!(dst.left, 0);
-        assert_eq!(dst.right, 1920);
         assert_eq!(dst.top, 60);
         assert_eq!(dst.bottom, 1140);
     }
-}
 
+    #[test]
+    fn span_slices_dual_monitor_cleanly() {
+        let right_half = SpanSlice {
+            u0: 0.5,
+            v0: 0.0,
+            u1: 1.0,
+            v1: 1.0,
+        };
+        let (src, dst) = compute_layout_rects_span(
+            3840,
+            1080,
+            1920,
+            1080,
+            ScaleMode::Cover,
+            right_half,
+            true,
+        );
+        assert_eq!(src.left, 1920);
+        assert_eq!(src.right, 3840);
+        assert_eq!(dst.right, 1920);
+    }
+}

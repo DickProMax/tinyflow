@@ -20,6 +20,7 @@ pub enum IpcCommand {
     ReloadConfig,
     OpenSettings,
     TogglePause,
+    NextWallpaper,
     ReattachDesktop,
     TrimVram,
     Quit,
@@ -192,6 +193,11 @@ pub fn spawn_ipc_server(
                             }
                             "TOGGLE_PAUSE" => {
                                 let _ = tx.send(IpcCommand::TogglePause);
+                                wake_daemon(notify_hwnd_raw, ipc_msg_id);
+                                "OK\n".to_string()
+                            }
+                            "NEXT" => {
+                                let _ = tx.send(IpcCommand::NextWallpaper);
                                 wake_daemon(notify_hwnd_raw, ipc_msg_id);
                                 "OK\n".to_string()
                             }

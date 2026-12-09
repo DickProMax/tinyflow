@@ -7,6 +7,8 @@ use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ,
 };
 
+use crate::i18n::LanguageSetting;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScaleMode {
     Cover,
@@ -28,6 +30,31 @@ impl ScaleMode {
             "contain" => Self::Contain,
             "stretch" => Self::Stretch,
             _ => Self::Cover,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MultiMonitorMode {
+    Clone,
+    Independent,
+    Span,
+}
+
+impl MultiMonitorMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Clone => "clone",
+            Self::Independent => "independent",
+            Self::Span => "span",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "independent" => Self::Independent,
+            "span" => Self::Span,
+            _ => Self::Clone,
         }
     }
 }
@@ -85,12 +112,14 @@ impl BatteryPolicy {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AppConfig {
-    /// Default video path used when `same_on_all_monitors` is true or a monitor has no override.
+    /// UI & tray language (`Auto` detects system language on startup; user can switch manually anytime).
+    pub language: LanguageSetting,
+    /// Default video path used when `multi_monitor_mode` is Clone/Span or a monitor has no override.
     pub video_path: String,
-    /// When true, all monitors play `video_path`. When false, each monitor can have its own video.
-    pub same_on_all_monitors: bool,
+    /// Multi-monitor layout strategy: Clone, Independent, or Span across virtual desktop.
+    pub multi_monitor_mode: MultiMonitorMode,
     /// Per-monitor overrides: (monitor_device_name, video_path).
     pub monitor_videos: Vec<(String, String)>,
     /// Saved local video wallpaper library paths.
@@ -99,6 +128,10 @@ pub struct AppConfig {
     pub scale_mode: ScaleMode,
     /// Active FPS cap (0 = follow native video FPS, 24, 30, 60).
     pub fps_cap: u32,
+    /// Playback speed multiplier (50 = 0.5x, 75 = 0.75x, 100 = 1.0x, 125 = 1.25x).
+    pub speed_percent: u32,
+    /// Zero-shader dim scrim opacity (0..=60 percent) to improve desktop icon text legibility.
+    pub dim_percent: u8,
     /// Behavior when running on battery power.
     pub battery_policy: BatteryPolicy,
     /// Window occlusion detection mode.
@@ -109,6 +142,20 @@ pub struct AppConfig {
     pub hibernate_on_fullscreen: bool,
     /// Pause wallpaper when Windows 11 Battery Saver (Energy Saver) is active.
     pub pause_on_battery_saver: bool,
+    /// Sync video frame 0 to the underlying Windows static wallpaper to prevent flash on Hibernate/Wake.
+    pub sync_static_wallpaper: bool,
+    /// Register global hotkeys (`Ctrl+Alt+Shift+P` pause, `Ctrl+Alt+Shift+N` next).
+    pub hotkeys_enabled: bool,
+    /// Automatically switch between `light_video_path` and `dark_video_path` based on Win11 Light/Dark theme.
+    pub theme_auto_switch: bool,
+    pub light_video_path: String,
+    pub dark_video_path: String,
+    /// Automatic playlist rotation interval in minutes (0 = off, 15, 30, 60, 1440 = on boot).
+    pub playlist_interval_mins: u32,
+    /// Process basenames that force immediate VRAM hibernate even when windowed (e.g. `blender.exe`).
+    pub force_hibernate_apps: Vec<String>,
+    /// Process basenames ignored by occlusion detection (e.g. `rainmeter.exe`).
+    pub ignore_occlusion_apps: Vec<String>,
     /// Prefer minimum-power adapter (iGPU) to keep dGPU in D3cold.
     pub prefer_igpu: bool,
     /// Enable Windows 11 EcoQoS (Efficiency Mode / E-core scheduling).
@@ -124,17 +171,31 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            language: LanguageSetting::Auto,
             video_path: String::new(),
-            same_on_all_monitors: true,
+            multi_monitor_mode: MultiMonitorMode::Clone,
             monitor_videos: Vec::new(),
             library: Vec::new(),
             scale_mode: ScaleMode::Cover,
             fps_cap: 30,
+            speed_percent: 100,
+            dim_percent: 0,
             battery_policy: BatteryPolicy::Fps20,
             occlusion_mode: OcclusionMode::SmartPerMonitor,
             hibernate_delay_secs: 15,
             hibernate_on_fullscreen: true,
             pause_on_battery_saver: true,
+            sync_static_wallpaper: true,
+            hotkeys_enabled: true,
+            theme_auto_switch: false,
+            light_video_path: String::new(),
+            dark_video_path: String::new(),
+            playlist_interval_mins: 0,
+            force_hibernate_apps: Vec::new(),
+            ignore_occlusion_apps: vec![
+                "rainmeter.exe".to_string(),
+                "translucenttb.exe".to_string(),
+            ],
             prefer_igpu: true,
             eco_qos: true,
             autostart: false,
@@ -162,6 +223,7 @@ impl AppConfig {
 
     pub fn load() -> Self {
         let mut cfg = Self::default();
+        let mut ignore_loaded = false;
         let path = Self::config_path();
         if let Ok(text) = fs::read_to_string(&path) {
             for raw_line in text.lines() {
@@ -175,10 +237,21 @@ impl AppConfig {
                 let key = k.trim();
                 let val = v.trim();
                 match key {
+                    "language" => cfg.language = LanguageSetting::from_str(val),
                     "video_path" => cfg.video_path = val.to_string(),
-                    "same_on_all_monitors" => cfg.same_on_all_monitors = parse_bool(val, true),
+                    "multi_monitor_mode" => cfg.multi_monitor_mode = MultiMonitorMode::from_str(val),
+                    "same_on_all_monitors" => {
+                        // Backwards-compatible migration from v0.1/v0.2 config.ini
+                        cfg.multi_monitor_mode = if parse_bool(val, true) {
+                            MultiMonitorMode::Clone
+                        } else {
+                            MultiMonitorMode::Independent
+                        };
+                    }
                     "scale_mode" => cfg.scale_mode = ScaleMode::from_str(val),
                     "fps_cap" => cfg.fps_cap = val.parse().unwrap_or(30),
+                    "speed_percent" => cfg.speed_percent = val.parse().unwrap_or(100).clamp(25, 200),
+                    "dim_percent" => cfg.dim_percent = val.parse().unwrap_or(0).min(60),
                     "battery_policy" => cfg.battery_policy = BatteryPolicy::from_str(val),
                     "occlusion_mode" => cfg.occlusion_mode = OcclusionMode::from_str(val),
                     "hibernate_delay_secs" => cfg.hibernate_delay_secs = val.parse().unwrap_or(15),
@@ -188,6 +261,21 @@ impl AppConfig {
                     "pause_on_battery_saver" => {
                         cfg.pause_on_battery_saver = parse_bool(val, true)
                     }
+                    "sync_static_wallpaper" => cfg.sync_static_wallpaper = parse_bool(val, true),
+                    "hotkeys_enabled" => cfg.hotkeys_enabled = parse_bool(val, true),
+                    "theme_auto_switch" => cfg.theme_auto_switch = parse_bool(val, false),
+                    "light_video_path" => cfg.light_video_path = val.to_string(),
+                    "dark_video_path" => cfg.dark_video_path = val.to_string(),
+                    "playlist_interval_mins" => {
+                        cfg.playlist_interval_mins = val.parse().unwrap_or(0)
+                    }
+                    "force_hibernate_apps" => {
+                        cfg.force_hibernate_apps = parse_csv(val);
+                    }
+                    "ignore_occlusion_apps" => {
+                        ignore_loaded = true;
+                        cfg.ignore_occlusion_apps = parse_csv(val);
+                    }
                     "prefer_igpu" => cfg.prefer_igpu = parse_bool(val, true),
                     "eco_qos" => cfg.eco_qos = parse_bool(val, true),
                     "autostart" => cfg.autostart = parse_bool(val, false),
@@ -196,7 +284,9 @@ impl AppConfig {
                         cfg.dismiss_install_banner = parse_bool(val, false)
                     }
                     "library" => {
-                        if !val.is_empty() && !cfg.library.iter().any(|x| x.eq_ignore_ascii_case(val)) {
+                        if !val.is_empty()
+                            && !cfg.library.iter().any(|x| x.eq_ignore_ascii_case(val))
+                        {
                             cfg.library.push(val.to_string());
                         }
                     }
@@ -210,7 +300,12 @@ impl AppConfig {
                 }
             }
         }
-        // Sync autostart flag with actual registry value
+        if !ignore_loaded && cfg.ignore_occlusion_apps.is_empty() {
+            cfg.ignore_occlusion_apps = vec![
+                "rainmeter.exe".to_string(),
+                "translucenttb.exe".to_string(),
+            ];
+        }
         cfg.autostart = is_autostart_enabled();
         if !cfg.video_path.is_empty() {
             cfg.add_to_library(&cfg.video_path.clone());
@@ -222,15 +317,18 @@ impl AppConfig {
         let dir = Self::config_dir();
         fs::create_dir_all(&dir)?;
 
-        let mut out = String::with_capacity(1024);
-        out.push_str("# TinyFlow configuration\n");
+        let mut out = String::with_capacity(1536);
+        out.push_str("# TinyFlow configuration (UTF-8 INI)\n");
+        out.push_str(&format!("language={}\n", self.language.as_str()));
         out.push_str(&format!("video_path={}\n", self.video_path));
         out.push_str(&format!(
-            "same_on_all_monitors={}\n",
-            bool_str(self.same_on_all_monitors)
+            "multi_monitor_mode={}\n",
+            self.multi_monitor_mode.as_str()
         ));
         out.push_str(&format!("scale_mode={}\n", self.scale_mode.as_str()));
         out.push_str(&format!("fps_cap={}\n", self.fps_cap));
+        out.push_str(&format!("speed_percent={}\n", self.speed_percent));
+        out.push_str(&format!("dim_percent={}\n", self.dim_percent));
         out.push_str(&format!(
             "battery_policy={}\n",
             self.battery_policy.as_str()
@@ -250,6 +348,32 @@ impl AppConfig {
         out.push_str(&format!(
             "pause_on_battery_saver={}\n",
             bool_str(self.pause_on_battery_saver)
+        ));
+        out.push_str(&format!(
+            "sync_static_wallpaper={}\n",
+            bool_str(self.sync_static_wallpaper)
+        ));
+        out.push_str(&format!(
+            "hotkeys_enabled={}\n",
+            bool_str(self.hotkeys_enabled)
+        ));
+        out.push_str(&format!(
+            "theme_auto_switch={}\n",
+            bool_str(self.theme_auto_switch)
+        ));
+        out.push_str(&format!("light_video_path={}\n", self.light_video_path));
+        out.push_str(&format!("dark_video_path={}\n", self.dark_video_path));
+        out.push_str(&format!(
+            "playlist_interval_mins={}\n",
+            self.playlist_interval_mins
+        ));
+        out.push_str(&format!(
+            "force_hibernate_apps={}\n",
+            self.force_hibernate_apps.join(",")
+        ));
+        out.push_str(&format!(
+            "ignore_occlusion_apps={}\n",
+            self.ignore_occlusion_apps.join(",")
         ));
         out.push_str(&format!("prefer_igpu={}\n", bool_str(self.prefer_igpu)));
         out.push_str(&format!("eco_qos={}\n", bool_str(self.eco_qos)));
@@ -280,9 +404,23 @@ impl AppConfig {
         Ok(())
     }
 
-    pub fn video_for_monitor(&self, device_name: &str) -> &str {
-        if self.same_on_all_monitors {
-            return &self.video_path;
+    pub fn effective_global_video(&self, system_dark: bool) -> &str {
+        if self.theme_auto_switch {
+            let preferred = if system_dark {
+                &self.dark_video_path
+            } else {
+                &self.light_video_path
+            };
+            if !preferred.is_empty() {
+                return preferred;
+            }
+        }
+        &self.video_path
+    }
+
+    pub fn video_for_monitor(&self, device_name: &str, system_dark: bool) -> &str {
+        if self.multi_monitor_mode != MultiMonitorMode::Independent {
+            return self.effective_global_video(system_dark);
         }
         if let Some((_, p)) = self
             .monitor_videos
@@ -293,7 +431,7 @@ impl AppConfig {
                 return p;
             }
         }
-        &self.video_path
+        self.effective_global_video(system_dark)
     }
 
     pub fn set_monitor_video(&mut self, device_name: &str, path: String) {
@@ -323,6 +461,21 @@ impl AppConfig {
     pub fn remove_from_library(&mut self, path: &str) {
         self.library.retain(|x| !x.eq_ignore_ascii_case(path));
     }
+
+    pub fn next_library_video(&self, current: &str) -> Option<String> {
+        if self.library.is_empty() {
+            return None;
+        }
+        if self.library.len() == 1 {
+            return Some(self.library[0].clone());
+        }
+        let pos = self
+            .library
+            .iter()
+            .position(|x| x.eq_ignore_ascii_case(current))
+            .unwrap_or(self.library.len() - 1);
+        Some(self.library[(pos + 1) % self.library.len()].clone())
+    }
 }
 
 pub fn is_supported_video_file(path: &Path) -> bool {
@@ -333,6 +486,13 @@ pub fn is_supported_video_file(path: &Path) -> bool {
         ext.to_ascii_lowercase().as_str(),
         "mp4" | "m4v" | "mov" | "wmv" | "mkv" | "avi" | "webm"
     )
+}
+
+fn parse_csv(s: &str) -> Vec<String> {
+    s.split(',')
+        .map(|x| x.trim().to_ascii_lowercase())
+        .filter(|x| !x.is_empty())
+        .collect()
 }
 
 fn parse_bool(s: &str, default: bool) -> bool {

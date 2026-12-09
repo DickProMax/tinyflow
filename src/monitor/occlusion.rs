@@ -1,4 +1,5 @@
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+use windows::core::PWSTR;
+use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
@@ -6,13 +7,15 @@ use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateRectRgn, DeleteObject, GetMonitorInfoW, GetRgnBox, MonitorFromWindow, HRGN,
     MONITORINFO, MONITOR_DEFAULTTONEAREST, NULLREGION, RGN_DIFF,
 };
-use windows::Win32::UI::Shell::{
-    SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN,
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetForegroundWindow, GetLayeredWindowAttributes, GetWindowLongPtrW,
-    GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, GWL_EXSTYLE, LAYERED_WINDOW_ATTRIBUTES_FLAGS,
-    LWA_ALPHA, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, GWL_EXSTYLE,
+    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
 };
 
 use crate::config::OcclusionMode;
@@ -40,26 +43,33 @@ impl Drop for RgnGuard {
 pub struct OcclusionResult {
     pub occluded: bool,
     pub any_fullscreen: bool,
+    pub force_hibernate: bool,
+}
+
+pub struct AppRules<'a> {
+    pub force_hibernate: &'a [String],
+    pub ignore_occlusion: &'a [String],
 }
 
 /// Evaluates per-monitor occlusion using exact GDI HRGN region subtraction (`CombineRgn`),
-/// respecting Win11 DWM cloaked windows (other virtual desktops / suspended UWP apps) and
-/// invisible window frame shadows (`DWMWA_EXTENDED_FRAME_BOUNDS`).
+/// respecting Win11 DWM cloaked windows, invisible resize shadows, and per-app whitelist/blacklist.
 pub fn compute_per_monitor_occlusion(
     monitors: &[MonitorDescriptor],
     mode: OcclusionMode,
     ignore_hwnds: &[HWND],
+    rules: &AppRules<'_>,
 ) -> Vec<OcclusionResult> {
-    let exclusive_fs = is_exclusive_fullscreen_active(ignore_hwnds);
+    let exclusive_fs = is_exclusive_fullscreen_active(ignore_hwnds, rules.ignore_occlusion);
     if monitors.is_empty() {
         return Vec::new();
     }
 
-    if mode == OcclusionMode::Never {
+    if mode == OcclusionMode::Never && rules.force_hibernate.is_empty() {
         return vec![
             OcclusionResult {
                 occluded: false,
                 any_fullscreen: exclusive_fs,
+                force_hibernate: false,
             };
             monitors.len()
         ];
@@ -70,8 +80,10 @@ pub fn compute_per_monitor_occlusion(
         regions: Vec<RgnGuard>,
         empty: Vec<bool>,
         fullscreen: Vec<bool>,
+        force_hibernate: bool,
         mode: OcclusionMode,
         ignore_hwnds: &'a [HWND],
+        rules: &'a AppRules<'a>,
     }
 
     let regions: Vec<RgnGuard> = monitors
@@ -85,18 +97,43 @@ pub fn compute_per_monitor_occlusion(
         regions,
         empty: vec![false; count],
         fullscreen: vec![exclusive_fs; count],
+        force_hibernate: false,
         mode,
         ignore_hwnds,
+        rules,
     };
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = &mut *(lparam.0 as *mut EvalCtx<'_>);
 
-        if ctx.empty.iter().all(|&e| e) {
+        if ctx.force_hibernate {
+            return BOOL(0);
+        }
+        if ctx.mode != OcclusionMode::Never
+            && ctx.rules.force_hibernate.is_empty()
+            && ctx.empty.iter().all(|&e| e)
+        {
             return BOOL(0);
         }
 
         if !is_valid_occluder(hwnd, ctx.ignore_hwnds) {
+            return BOOL(1);
+        }
+
+        // Per-app whitelist / force-hibernate lookup (only queries process name when rules exist).
+        if !ctx.rules.force_hibernate.is_empty() || !ctx.rules.ignore_occlusion.is_empty() {
+            if let Some(proc_name) = query_process_basename(hwnd) {
+                if matches_rule(&proc_name, ctx.rules.force_hibernate) {
+                    ctx.force_hibernate = true;
+                    return BOOL(0);
+                }
+                if matches_rule(&proc_name, ctx.rules.ignore_occlusion) {
+                    return BOOL(1);
+                }
+            }
+        }
+
+        if ctx.mode == OcclusionMode::Never {
             return BOOL(1);
         }
 
@@ -121,7 +158,6 @@ pub fn compute_per_monitor_occlusion(
                 continue;
             }
 
-            // Detect borderless fullscreen covering the full monitor bounds (e.g. borderless games).
             if wrect.left <= mon.rect.left + 2
                 && wrect.top <= mon.rect.top + 2
                 && wrect.right >= mon.rect.right - 2
@@ -144,12 +180,10 @@ pub fn compute_per_monitor_occlusion(
             if res == NULLREGION {
                 ctx.empty[i] = true;
             } else {
-                // If remaining visible bounding box is < 2.5% of the monitor work area
-                // (e.g., thin rounded corner slivers), treat the monitor as fully occluded.
                 let mut bbox = RECT::default();
                 let _ = GetRgnBox(ctx.regions[i].0, &mut bbox);
-                let rem_area =
-                    ((bbox.right - bbox.left).max(0) as i64) * ((bbox.bottom - bbox.top).max(0) as i64);
+                let rem_area = ((bbox.right - bbox.left).max(0) as i64)
+                    * ((bbox.bottom - bbox.top).max(0) as i64);
                 let work_area = ((mon.work_rect.right - mon.work_rect.left).max(1) as i64)
                     * ((mon.work_rect.bottom - mon.work_rect.top).max(1) as i64);
                 if rem_area * 40 < work_area {
@@ -167,15 +201,15 @@ pub fn compute_per_monitor_occlusion(
 
     (0..count)
         .map(|i| OcclusionResult {
-            occluded: ctx.empty[i] || ctx.fullscreen[i],
+            occluded: ctx.empty[i] || ctx.fullscreen[i] || ctx.force_hibernate,
             any_fullscreen: ctx.fullscreen[i] || exclusive_fs,
+            force_hibernate: ctx.force_hibernate,
         })
         .collect()
 }
 
 /// Checks if Windows reports an active D3D fullscreen game or a borderless fullscreen foreground window.
-/// Intentionally ignores `QUNS_BUSY` because Win11 returns `QUNS_BUSY` in many non-game contexts.
-pub fn is_exclusive_fullscreen_active(ignore_hwnds: &[HWND]) -> bool {
+pub fn is_exclusive_fullscreen_active(ignore_hwnds: &[HWND], ignore_apps: &[String]) -> bool {
     unsafe {
         if let Ok(state) = SHQueryUserNotificationState() {
             if state == QUNS_RUNNING_D3D_FULL_SCREEN {
@@ -187,6 +221,13 @@ pub fn is_exclusive_fullscreen_active(ignore_hwnds: &[HWND]) -> bool {
         if fg.0.is_null() || !is_valid_occluder(fg, ignore_hwnds) {
             return false;
         }
+        if !ignore_apps.is_empty() {
+            if let Some(name) = query_process_basename(fg) {
+                if matches_rule(&name, ignore_apps) {
+                    return false;
+                }
+            }
+        }
         let Some(rc) = visible_window_rect(fg) else {
             return false;
         };
@@ -196,7 +237,6 @@ pub fn is_exclusive_fullscreen_active(ignore_hwnds: &[HWND]) -> bool {
             ..Default::default()
         };
         if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            // Borderless fullscreen matches full monitor rect (covering taskbar too)
             return rc.left <= mi.rcMonitor.left + 1
                 && rc.top <= mi.rcMonitor.top + 1
                 && rc.right >= mi.rcMonitor.right - 1
@@ -204,6 +244,37 @@ pub fn is_exclusive_fullscreen_active(ignore_hwnds: &[HWND]) -> bool {
         }
         false
     }
+}
+
+unsafe fn query_process_basename(hwnd: HWND) -> Option<String> {
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == 0 {
+        return None;
+    }
+    let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+    let mut buf = [0u16; 260];
+    let mut len = buf.len() as u32;
+    let ok = QueryFullProcessImageNameW(
+        handle,
+        PROCESS_NAME_WIN32,
+        PWSTR(buf.as_mut_ptr()),
+        &mut len,
+    )
+    .is_ok();
+    let _ = CloseHandle(handle);
+    if !ok || len == 0 {
+        return None;
+    }
+    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    full.rsplit(['\\', '/']).next().map(|s| s.to_ascii_lowercase())
+}
+
+fn matches_rule(proc_lower: &str, rules: &[String]) -> bool {
+    rules.iter().any(|r| {
+        let rl = r.trim();
+        !rl.is_empty() && (proc_lower == rl || proc_lower.starts_with(rl))
+    })
 }
 
 unsafe fn is_valid_occluder(hwnd: HWND, ignore_hwnds: &[HWND]) -> bool {
@@ -214,7 +285,6 @@ unsafe fn is_valid_occluder(hwnd: HWND, ignore_hwnds: &[HWND]) -> bool {
         return false;
     }
 
-    // Filter Win11 DWM-cloaked windows (suspended UWP apps & other virtual desktops).
     let mut cloaked = 0u32;
     if DwmGetWindowAttribute(
         hwnd,
@@ -242,7 +312,6 @@ unsafe fn is_valid_occluder(hwnd: HWND, ignore_hwnds: &[HWND]) -> bool {
         }
     }
 
-    // Ignore Windows shell desktop/taskbar classes.
     let mut buf = [0u16; 64];
     let len = GetClassNameW(hwnd, &mut buf) as usize;
     if len > 0 {

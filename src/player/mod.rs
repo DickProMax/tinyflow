@@ -1,6 +1,7 @@
 pub mod decoder;
 pub mod gpu;
 pub mod presenter;
+pub mod transcode;
 pub mod worker;
 
 use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
