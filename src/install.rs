@@ -14,6 +14,7 @@ use windows::Win32::System::Registry::{
 use windows::Win32::UI::Shell::{
     IShellLinkW, SHChangeNotify, ShellExecuteW, ShellLink, SHCNE_ASSOCCHANGED, SHCNF_IDLIST,
 };
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, MB_ICONINFORMATION, MB_OK, SW_SHOWNORMAL,
 };
@@ -140,6 +141,14 @@ pub fn install_self(enable_autostart: bool, relaunch_daemon: bool) -> Result<Pat
 /// Cleanly uninstalls TinyFlow: stops daemon, removes autostart, Start Menu shortcuts,
 /// Windows Uninstall registry key, and schedules self-removal of the installed binary.
 pub fn uninstall_self(remove_config: bool, show_dialog: bool) -> Result<(), String> {
+    uninstall_self_with_owner(remove_config, show_dialog, None)
+}
+
+pub fn uninstall_self_with_owner(
+    remove_config: bool,
+    show_dialog: bool,
+    owner: Option<HWND>,
+) -> Result<(), String> {
     let saved_cfg = AppConfig::load();
     let _ = ipc::send_command("QUIT");
     std::thread::sleep(std::time::Duration::from_millis(350));
@@ -193,7 +202,12 @@ pub fn uninstall_self(remove_config: bool, show_dialog: bool) -> Result<(), Stri
         let body = HSTRING::from(s.uninstall_done_body);
         let title = HSTRING::from(s.uninstall_done_title);
         unsafe {
-            MessageBoxW(None, &body, &title, MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(
+                owner.unwrap_or_default(),
+                &body,
+                &title,
+                MB_OK | MB_ICONINFORMATION,
+            );
         }
     }
 

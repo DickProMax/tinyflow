@@ -78,11 +78,23 @@ impl ThumbnailLoader {
     }
 
     pub fn request(&mut self, path: &str) {
-        if path.is_empty() || self.requested.contains(path) {
+        if path.is_empty() {
             return;
         }
-        self.requested.insert(path.to_string());
+        let key = path.to_ascii_lowercase();
+        if self.requested.contains(&key) {
+            return;
+        }
+        self.requested.insert(key);
         let _ = self.req_tx.send(path.to_string());
+    }
+
+    pub fn prune(&mut self, keep_paths: &[String]) {
+        let keep_lower: HashSet<String> = keep_paths
+            .iter()
+            .map(|p| p.to_ascii_lowercase())
+            .collect();
+        self.requested.retain(|k| keep_lower.contains(k));
     }
 
     pub fn poll_ready(&mut self) -> Vec<ThumbnailImage> {
@@ -169,6 +181,25 @@ unsafe fn hbitmap_to_bgra(hbmp: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
         for chunk in data.chunks_exact_mut(4) {
             chunk[3] = 255;
         }
+    }
+
+    // Cap thumbnail dimensions to <= 320x180 even if Shell returned an oversized cached bitmap
+    // (SIIGBF_BIGGERSIZEOK can return 1024x1024 or 1920x1080 -> 4-8 MB per card vs ~230 KB).
+    if w > 320 || h > 180 {
+        let scale = (320.0 / w as f32).min(180.0 / h as f32);
+        let nw = ((w as f32 * scale).round() as u32).clamp(1, 320);
+        let nh = ((h as f32 * scale).round() as u32).clamp(1, 180);
+        let mut small = vec![0u8; (nw * nh * 4) as usize];
+        for dy in 0..nh {
+            let sy = ((dy as u64 * h as u64) / nh as u64).min((h - 1) as u64) as usize;
+            for dx in 0..nw {
+                let sx = ((dx as u64 * w as u64) / nw as u64).min((w - 1) as u64) as usize;
+                let si = (sy * w as usize + sx) * 4;
+                let di = (dy as usize * nw as usize + dx as usize) * 4;
+                small[di..di + 4].copy_from_slice(&data[si..si + 4]);
+            }
+        }
+        return Some((nw, nh, small));
     }
 
     Some((w, h, data))

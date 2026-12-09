@@ -1,9 +1,10 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, RwLock};
 use std::thread;
 
 use windows::core::w;
-use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ,
     FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
@@ -26,7 +27,7 @@ pub enum IpcCommand {
     Quit,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct MonitorStatusSnapshot {
     pub index: usize,
     pub device_name: String,
@@ -44,7 +45,7 @@ pub struct MonitorStatusSnapshot {
     pub video_path: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct DaemonTelemetry {
     pub topology: String,
     pub adapter_name: String,
@@ -139,30 +140,36 @@ fn sanitize(s: &str) -> String {
 }
 
 /// Spawns a lightweight Named Pipe server thread on the daemon process.
-/// Completely idle (blocked in kernel ConnectNamedPipe) until `--settings` connects.
+/// Keeps a single persistent pipe handle open across requests (no teardown/recreate race window)
+/// and stays completely blocked in kernel `ConnectNamedPipe` until `--settings` connects.
 pub fn spawn_ipc_server(
     tx: Sender<IpcCommand>,
     telemetry: Arc<RwLock<DaemonTelemetry>>,
+    status_queried: Arc<AtomicBool>,
+    telemetry_timer_active: Arc<AtomicBool>,
     notify_hwnd_raw: isize,
     ipc_msg_id: u32,
 ) {
     thread::Builder::new()
         .name("tinyflow-ipc".to_string())
-        .spawn(move || loop {
-            unsafe {
-                let pipe: HANDLE = CreateNamedPipeW(
-                    PIPE_NAME,
-                    PIPE_ACCESS_DUPLEX,
-                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                    4,
-                    8192,
-                    4096,
-                    0,
-                    None,
-                );
+        .spawn(move || unsafe {
+            let mut pipe = INVALID_HANDLE_VALUE;
+            loop {
                 if pipe == INVALID_HANDLE_VALUE {
-                    thread::sleep(std::time::Duration::from_millis(500));
-                    continue;
+                    pipe = CreateNamedPipeW(
+                        PIPE_NAME,
+                        PIPE_ACCESS_DUPLEX,
+                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                        4,
+                        8192,
+                        4096,
+                        0,
+                        None,
+                    );
+                    if pipe == INVALID_HANDLE_VALUE {
+                        thread::sleep(std::time::Duration::from_millis(500));
+                        continue;
+                    }
                 }
 
                 let connected = ConnectNamedPipe(pipe, None).is_ok()
@@ -177,10 +184,16 @@ pub fn spawn_ipc_server(
                             .to_string();
 
                         let response = match req.as_str() {
-                            "STATUS" => telemetry
-                                .read()
-                                .map(|t| t.serialize())
-                                .unwrap_or_default(),
+                            "STATUS" => {
+                                status_queried.store(true, Ordering::Relaxed);
+                                if !telemetry_timer_active.load(Ordering::Relaxed) {
+                                    wake_daemon(notify_hwnd_raw, ipc_msg_id);
+                                }
+                                telemetry
+                                    .read()
+                                    .map(|t| t.serialize())
+                                    .unwrap_or_default()
+                            }
                             "RELOAD" => {
                                 let _ = tx.send(IpcCommand::ReloadConfig);
                                 wake_daemon(notify_hwnd_raw, ipc_msg_id);
@@ -223,9 +236,14 @@ pub fn spawn_ipc_server(
                         let _ = WriteFile(pipe, Some(response.as_bytes()), Some(&mut written), None);
                         let _ = FlushFileBuffers(pipe);
                     }
-                    let _ = DisconnectNamedPipe(pipe);
+                    if DisconnectNamedPipe(pipe).is_err() {
+                        let _ = CloseHandle(pipe);
+                        pipe = INVALID_HANDLE_VALUE;
+                    }
+                } else {
+                    let _ = CloseHandle(pipe);
+                    pipe = INVALID_HANDLE_VALUE;
                 }
-                let _ = CloseHandle(pipe);
             }
         })
         .ok();

@@ -142,12 +142,11 @@ impl MonitorPlayer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn update(
+    pub fn update_config(
         &self,
         video_path: String,
         scale_mode: ScaleMode,
         dim_percent: u8,
-        desired_state: PlaybackState,
         fps_cap: u32,
         speed_percent: u32,
         dst_w: u32,
@@ -155,15 +154,31 @@ impl MonitorPlayer {
     ) {
         let (lock, cvar) = &*self.control;
         if let Ok(mut guard) = lock.lock() {
-            guard.video_path = video_path;
-            guard.scale_mode = scale_mode;
-            guard.dim_percent = dim_percent;
-            guard.desired_state = desired_state;
-            guard.fps_cap = fps_cap;
-            guard.speed_percent = speed_percent.clamp(25, 200);
-            guard.dst_w = dst_w.max(2);
-            guard.dst_h = dst_h.max(2);
-            cvar.notify_all();
+            let new_speed = speed_percent.clamp(25, 200);
+            let new_w = dst_w.max(2);
+            let new_h = dst_h.max(2);
+            let changed = guard.video_path != video_path
+                || guard.scale_mode != scale_mode
+                || guard.dim_percent != dim_percent
+                || guard.fps_cap != fps_cap
+                || guard.speed_percent != new_speed
+                || guard.dst_w != new_w
+                || guard.dst_h != new_h;
+            if changed {
+                guard.video_path = video_path;
+                guard.scale_mode = scale_mode;
+                guard.dim_percent = dim_percent;
+                guard.fps_cap = fps_cap;
+                guard.speed_percent = new_speed;
+                guard.dst_w = new_w;
+                guard.dst_h = new_h;
+                // Only wake immediately if the worker is not already sleeping in Hibernate;
+                // if it is hibernated, `evaluate_all_monitors()` will wake it via `set_state`
+                // only if the monitor is actually visible.
+                if guard.desired_state != PlaybackState::Hibernated {
+                    cvar.notify_all();
+                }
+            }
         }
     }
 
@@ -250,6 +265,7 @@ fn run_worker_loop(
     let mut frame_skip_accum = 0.0f32;
     let mut failed_path = String::new();
     let mut consecutive_errors = 0u32;
+    let mut last_tele_sig: Option<(PlaybackState, RenderPath, bool, u32, u32)> = None;
 
     loop {
         let cfg = {
@@ -274,8 +290,11 @@ fn run_worker_loop(
                             decoder = None;
                             opened_path.clear();
                             presenter.release_surfaces(&gpu);
-                            gpu.trim_vram();
+                            // Non-destructive trim so hibernating one monitor never clears
+                            // shared D3D11 immediate context state while another monitor plays.
+                            gpu.trim_caches();
                         }
+                        last_tele_sig = None;
                         measured_fps = 0.0;
                         update_telemetry(
                             &telemetry,
@@ -346,6 +365,9 @@ fn run_worker_loop(
                     opened_path = cfg.video_path.clone();
                     decoder = Some(dec);
                     pending_post_open_trim = true;
+                    last_tele_sig = None;
+                    consecutive_errors = 0;
+                    presenter.reset_mpo_blocks();
                     presenter.request_fade_in();
                     next_frame_due = Instant::now();
                     fps_window_start = Instant::now();
@@ -457,22 +479,34 @@ fn run_worker_loop(
                     consecutive_errors = 0;
                     fps_frames += 1;
                     let elapsed = fps_window_start.elapsed().as_secs_f32();
+                    let mut fps_rolled = false;
                     if elapsed >= 1.0 {
                         measured_fps = fps_frames as f32 / elapsed;
                         fps_frames = 0;
                         fps_window_start = Instant::now();
+                        fps_rolled = true;
                     }
-                    update_telemetry(
-                        &telemetry,
+                    let sig = (
                         cfg.desired_state,
                         presenter.active_path(),
                         frame.is_hw_decode,
-                        measured_fps,
                         frame.display_width,
                         frame.display_height,
-                        &opened_path,
-                        None,
                     );
+                    if fps_rolled || last_tele_sig != Some(sig) {
+                        last_tele_sig = Some(sig);
+                        update_telemetry(
+                            &telemetry,
+                            cfg.desired_state,
+                            presenter.active_path(),
+                            frame.is_hw_decode,
+                            measured_fps,
+                            frame.display_width,
+                            frame.display_height,
+                            &opened_path,
+                            None,
+                        );
+                    }
                 }
             }
             Ok(None) => {
@@ -481,18 +515,38 @@ fn run_worker_loop(
             }
             Err(e) => {
                 consecutive_errors += 1;
-                if (is_device_lost(&e) || gpu.is_device_lost() || consecutive_errors >= 3)
-                    && !notify_ctrl_hwnd.0.is_null()
-                {
-                    unsafe {
-                        let _ = PostMessageW(
-                            notify_ctrl_hwnd,
-                            gpu_lost_msg,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
+                if is_device_lost(&e) || gpu.is_device_lost() {
+                    if !notify_ctrl_hwnd.0.is_null() {
+                        unsafe {
+                            let _ = PostMessageW(
+                                notify_ctrl_hwnd,
+                                gpu_lost_msg,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
                     }
                     break;
+                }
+                if consecutive_errors >= 3 {
+                    // Corrupt or unreadable media file: stop retrying this path instead of
+                    // tearing down & rebuilding the healthy GPU device in an endless loop.
+                    failed_path = opened_path.clone();
+                    decoder = None;
+                    opened_path.clear();
+                    last_tele_sig = None;
+                    update_telemetry(
+                        &telemetry,
+                        PlaybackState::NoVideo,
+                        RenderPath::Idle,
+                        false,
+                        0.0,
+                        0,
+                        0,
+                        &failed_path,
+                        Some(format!("Decode error: {e}")),
+                    );
+                    continue;
                 }
                 decoder = None;
                 thread::sleep(Duration::from_millis(200));

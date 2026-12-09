@@ -1,7 +1,7 @@
 pub mod occlusion;
 pub mod power;
 
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -22,6 +22,12 @@ use power::PowerSessionState;
 pub const WM_OCCLUSION_DIRTY: u32 = WM_APP + 25;
 
 static HOOK_TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
+static OCCLUSION_DIRTY_QUEUED: AtomicBool = AtomicBool::new(false);
+
+/// Resets the WinEvent coalescing flag once the daemon has dequeued `WM_OCCLUSION_DIRTY`.
+pub fn acknowledge_occlusion_dirty() {
+    OCCLUSION_DIRTY_QUEUED.store(false, Ordering::Release);
+}
 
 /// Event-driven WinEvent hook set (zero background polling).
 pub struct WinEventWatcher {
@@ -81,13 +87,21 @@ unsafe extern "system" fn win_event_proc(
         return;
     }
     let target = HOOK_TARGET_HWND.load(Ordering::Relaxed);
-    if target != 0 {
-        let _ = PostMessageW(
+    if target != 0
+        && OCCLUSION_DIRTY_QUEUED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    {
+        if PostMessageW(
             HWND(target as *mut _),
             WM_OCCLUSION_DIRTY,
             WPARAM(0),
             LPARAM(0),
-        );
+        )
+        .is_err()
+        {
+            OCCLUSION_DIRTY_QUEUED.store(false, Ordering::Release);
+        }
     }
 }
 

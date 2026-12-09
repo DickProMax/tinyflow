@@ -12,9 +12,10 @@ mod tray;
 mod ui;
 
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
@@ -48,7 +49,9 @@ use desktop::{enumerate_monitors, MonitorDescriptor};
 use ipc::{DaemonTelemetry, IpcCommand, MonitorStatusSnapshot};
 use monitor::occlusion::{compute_per_monitor_occlusion, AppRules, OcclusionResult};
 use monitor::power::{PowerEvent, PowerWatcher};
-use monitor::{evaluate_eco_state, WinEventWatcher, WM_OCCLUSION_DIRTY};
+use monitor::{
+    acknowledge_occlusion_dirty, evaluate_eco_state, WinEventWatcher, WM_OCCLUSION_DIRTY,
+};
 use player::gpu::GpuContext;
 use player::worker::MonitorPlayer;
 use player::{current_working_set_mb, set_eco_qos, PlaybackState};
@@ -95,6 +98,9 @@ struct DaemonState {
     _event_watcher: WinEventWatcher,
     ipc_rx: Receiver<IpcCommand>,
     telemetry: Arc<RwLock<DaemonTelemetry>>,
+    status_queried: Arc<AtomicBool>,
+    telemetry_timer_active: Arc<AtomicBool>,
+    last_telemetry_query: Option<Instant>,
     taskbar_created_msg: u32,
     debounce_armed: bool,
     hibernate_timer_armed: bool,
@@ -400,9 +406,13 @@ fn run_daemon(silent: bool) {
 
         let (ipc_tx, ipc_rx) = mpsc::channel();
         let telemetry = Arc::new(RwLock::new(DaemonTelemetry::default()));
+        let status_queried = Arc::new(AtomicBool::new(false));
+        let telemetry_timer_active = Arc::new(AtomicBool::new(false));
         ipc::spawn_ipc_server(
             ipc_tx,
             Arc::clone(&telemetry),
+            Arc::clone(&status_queried),
+            Arc::clone(&telemetry_timer_active),
             ctrl_hwnd.0 as isize,
             WM_IPC_WAKE,
         );
@@ -421,6 +431,9 @@ fn run_daemon(silent: bool) {
             _event_watcher: event_watcher,
             ipc_rx,
             telemetry,
+            status_queried,
+            telemetry_timer_active,
+            last_telemetry_query: None,
             taskbar_created_msg,
             debounce_armed: false,
             hibernate_timer_armed: false,
@@ -448,7 +461,8 @@ fn run_daemon(silent: bool) {
             launch_settings_process();
         }
 
-        let _ = SetTimer(ctrl_hwnd, TIMER_TELEMETRY, 2000, None);
+        // Zero-idle-wakeup policy: TIMER_TELEMETRY is NOT armed unconditionally at startup;
+        // it runs on-demand only while `--settings` actively queries `STATUS` via IPC.
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -770,22 +784,17 @@ impl DaemonState {
             return;
         }
 
-        let state = if self.config.manual_paused {
-            PlaybackState::Paused
-        } else {
-            PlaybackState::Active
-        };
-
         for slot in &self.slots {
             let video = self
                 .config
                 .video_for_monitor(&slot.desc.device_name)
                 .to_string();
-            slot.player.update(
+            // Do NOT force `desired_state = Active` here before `evaluate_all_monitors()`,
+            // otherwise changing theme/language while hibernated wakes sleeping decoders briefly!
+            slot.player.update_config(
                 video,
                 self.config.scale_mode,
                 self.config.dim_percent,
-                state,
                 self.config.fps_cap,
                 self.config.speed_percent,
                 slot.desc.width() as u32,
@@ -835,12 +844,6 @@ impl DaemonState {
             return;
         }
 
-        let state = if self.config.manual_paused {
-            PlaybackState::Paused
-        } else {
-            PlaybackState::Active
-        };
-
         let mut any_changed = false;
         for (slot, new_desc) in self.slots.iter_mut().zip(monitors.into_iter()) {
             let geom_changed = slot.desc.rect.left != new_desc.rect.left
@@ -863,11 +866,10 @@ impl DaemonState {
                 .config
                 .video_for_monitor(&slot.desc.device_name)
                 .to_string();
-            slot.player.update(
+            slot.player.update_config(
                 video,
                 self.config.scale_mode,
                 self.config.dim_percent,
-                state,
                 self.config.fps_cap,
                 self.config.speed_percent,
                 slot.desc.width() as u32,
@@ -944,21 +946,15 @@ impl DaemonState {
         }
 
         if any_geom_changed {
-            let state = if self.config.manual_paused {
-                PlaybackState::Paused
-            } else {
-                PlaybackState::Active
-            };
             for slot in &self.slots {
                 let video = self
                     .config
                     .video_for_monitor(&slot.desc.device_name)
                     .to_string();
-                slot.player.update(
+                slot.player.update_config(
                     video,
                     self.config.scale_mode,
                     self.config.dim_percent,
-                    state,
                     self.config.fps_cap,
                     self.config.speed_percent,
                     slot.desc.width() as u32,
@@ -1085,7 +1081,71 @@ impl DaemonState {
         self.apply_config(cfg);
     }
 
+    /// Returns true if any display is actively visible & playing (so auto-playlist rotation
+    /// does not fire mid-game, during lock/sleep, or while all monitors are hibernated).
+    fn should_advance_scheduled_playlist(&self) -> bool {
+        let p = self.power_watcher.state;
+        if self.config.manual_paused
+            || p.display_off
+            || p.session_locked
+            || p.remote_session
+            || p.system_suspended
+        {
+            return false;
+        }
+        self.slots.iter().any(|slot| {
+            matches!(
+                slot.player.snapshot().state,
+                PlaybackState::Active | PlaybackState::EcoThrottled
+            )
+        })
+    }
+
+    /// Trims DXGI/D3D11 driver caches safely: uses `trim_caches()` when any monitor is actively
+    /// rendering (avoids `ClearState()` on shared multi-monitor context) and full `trim_vram()` when idle.
+    fn trim_gpu_safe(&self) {
+        let any_active = self.slots.iter().any(|slot| {
+            matches!(
+                slot.player.snapshot().state,
+                PlaybackState::Active | PlaybackState::EcoThrottled
+            )
+        });
+        if any_active {
+            self.gpu.trim_caches();
+        } else {
+            self.gpu.trim_vram();
+        }
+    }
+
+    fn ensure_telemetry_timer(&mut self) {
+        self.last_telemetry_query = Some(Instant::now());
+        if !self.telemetry_timer_active.swap(true, Ordering::AcqRel) {
+            unsafe {
+                let _ = SetTimer(self.ctrl_hwnd, TIMER_TELEMETRY, 2000, None);
+            }
+        }
+    }
+
+    fn maybe_disarm_telemetry_timer(&mut self) {
+        if self.status_queried.swap(false, Ordering::AcqRel) {
+            self.last_telemetry_query = Some(Instant::now());
+            return;
+        }
+        let stale = self
+            .last_telemetry_query
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(8));
+        if stale && self.telemetry_timer_active.swap(false, Ordering::AcqRel) {
+            unsafe {
+                let _ = KillTimer(self.ctrl_hwnd, TIMER_TELEMETRY);
+            }
+        }
+    }
+
     fn drain_ipc(&mut self) {
+        if self.status_queried.swap(false, Ordering::AcqRel) {
+            self.ensure_telemetry_timer();
+            self.refresh_telemetry();
+        }
         let mut quit = false;
         while let Ok(cmd) = self.ipc_rx.try_recv() {
             match cmd {
@@ -1097,7 +1157,10 @@ impl DaemonState {
                 IpcCommand::TogglePause => self.toggle_pause(),
                 IpcCommand::NextWallpaper => self.next_wallpaper(true),
                 IpcCommand::ReattachDesktop => self.rebuild_hosts(),
-                IpcCommand::TrimVram => self.gpu.trim_vram(),
+                IpcCommand::TrimVram => {
+                    self.trim_gpu_safe();
+                    self.refresh_telemetry();
+                }
                 IpcCommand::Quit => quit = true,
             }
         }
@@ -1133,20 +1196,19 @@ impl DaemonState {
         let mem_mb = current_working_set_mb();
         let lang = self.config.language.resolve();
         let trs = i18n::tr(lang);
+        // State-only tray tooltip (no jittering MB/FPS) so `TrayIcon::set_tooltip` sends zero
+        // redundant cross-process `Shell_NotifyIconW(NIM_MODIFY)` wakeups to `explorer.exe`.
         let tip = if self.config.manual_paused {
-            format!("TinyFlow — {} ({:.1} MB)", trs.btn_pause, mem_mb)
+            format!("TinyFlow — {}", trs.btn_pause)
         } else if let Some(first) = mons.first() {
             let st_label = if first.state == "Hibernated" {
                 trs.state_sleeping
             } else {
                 first.state.as_str()
             };
-            format!(
-                "TinyFlow — {} · {:.0}fps ({:.1} MB)",
-                st_label, first.fps, mem_mb
-            )
+            format!("TinyFlow — {}", st_label)
         } else {
-            format!("TinyFlow ({:.1} MB)", mem_mb)
+            trs.tray_tip_default.to_string()
         };
         self.tray.set_tooltip(&tip);
 
@@ -1272,7 +1334,10 @@ unsafe extern "system" fn ctrl_wnd_proc(
                     CMD_NEXT_WALL => state.next_wallpaper(true),
                     CMD_TOGGLE_PAUSE => state.toggle_pause(),
                     CMD_REATTACH => state.rebuild_hosts(),
-                    CMD_TRIM_VRAM => state.gpu.trim_vram(),
+                    CMD_TRIM_VRAM => {
+                        state.trim_gpu_safe();
+                        state.refresh_telemetry();
+                    }
                     CMD_QUIT => PostQuitMessage(0),
                     _ => {}
                 }
@@ -1299,12 +1364,19 @@ unsafe extern "system" fn ctrl_wnd_proc(
                 true
             }
             WM_OCCLUSION_DIRTY => {
+                acknowledge_occlusion_dirty();
                 state.schedule_occlusion_eval();
                 true
             }
             WM_SETTINGCHANGE => {
-                // Taskbar work-area changes or Display Scaling (DPI %) changes also arrive here.
-                state.schedule_display_sync();
+                // Only sync display geometry on taskbar work-area (SPI_SETWORKAREA = 0x002F)
+                // or DPI override changes (0x009F). Ignore SPI_SETDESKWALLPAPER (0x0014) to
+                // avoid self-triggered feedback loops when syncing frame 0 static wallpaper!
+                const SPI_SETWORKAREA_ID: usize = 0x002F;
+                const SPI_SETLOGICALDPIOVERRIDE_ID: usize = 0x009F;
+                if wparam.0 == SPI_SETWORKAREA_ID || wparam.0 == SPI_SETLOGICALDPIOVERRIDE_ID {
+                    state.schedule_display_sync();
+                }
                 true
             }
             WM_DPICHANGED | WM_DISPLAYCHANGE => {
@@ -1385,10 +1457,13 @@ unsafe extern "system" fn ctrl_wnd_proc(
                         state.sync_display_geometry();
                     }
                     TIMER_PLAYLIST => {
-                        state.next_wallpaper(false);
+                        if state.should_advance_scheduled_playlist() {
+                            state.next_wallpaper(false);
+                        }
                     }
                     TIMER_TELEMETRY => {
                         state.refresh_telemetry();
+                        state.maybe_disarm_telemetry_timer();
                     }
                     _ => {}
                 }

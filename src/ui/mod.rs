@@ -19,17 +19,20 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE,
+};
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyIcon, DispatchMessageW, FindWindowW, GetClientRect,
-    GetMessageW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
-    TranslateMessage, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, MINMAXINFO, MSG,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, WM_APP, WM_CLOSE, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE,
-    WM_TIMER, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, FindWindowW,
+    GetClientRect, GetMessageW, IsIconic, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowPos, ShowWindow, TranslateMessage, HICON, HTCLIENT, ICON_BIG, ICON_SMALL, IDC_ARROW,
+    IDC_HAND, MINMAXINFO, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, WA_INACTIVE,
+    WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+    WS_EX_ACCEPTFILES, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::config::{
@@ -40,8 +43,8 @@ use crate::config::{
 use crate::i18n::{tr, Lang, LanguageSetting};
 use crate::icon::{create_window_icons, render_app_icon_bgra};
 use crate::install::{
-    detect_install_status, install_self, open_install_folder, open_releases_page, uninstall_self,
-    InstallStatus, APP_VERSION,
+    detect_install_status, install_self, open_install_folder, open_releases_page,
+    uninstall_self_with_owner, InstallStatus, APP_VERSION,
 };
 use crate::ipc::{self, DaemonTelemetry};
 use crate::monitor::occlusion::enumerate_running_window_apps;
@@ -54,6 +57,7 @@ const SETTINGS_CLASS: PCWSTR = w!("TinyFlowSettingsWindow");
 const BRAND_ICON_KEY: &str = "__tinyflow_brand_icon__";
 const TIMER_TELEMETRY_POLL: usize = 101;
 const WM_OPTIMIZE_DONE: u32 = WM_APP + 41;
+const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const DEFAULT_W_DIP: i32 = 620;
 const DEFAULT_H_DIP: i32 = 512;
 const MIN_W_DIP: i32 = 580;
@@ -154,6 +158,9 @@ struct SettingsApp {
     running_apps: Vec<String>,
     editing_group: bool,
     active_info: Option<(String, f32, f32)>,
+    tracking_mouse_leave: bool,
+    last_hover_idx: Option<usize>,
+    body_bounds: (f32, f32),
 }
 
 /// Modal dialogs and OS-blocking tasks MUST execute outside `SETTINGS_APP`'s `RefCell` borrow,
@@ -163,7 +170,7 @@ enum DeferredUiTask {
     PickVideo { hwnd: HWND, lang: Lang },
     PickBlacklistExe { hwnd: HWND, lang: Lang },
     PickWhitelistExe { hwnd: HWND, lang: Lang },
-    Uninstall,
+    Uninstall { hwnd: HWND },
 }
 
 thread_local! {
@@ -287,6 +294,7 @@ pub fn run_settings_window(auto_start_daemon: bool) {
             if let Some(ic) = icon_small {
                 let _ = DestroyIcon(ic);
             }
+            let _ = DestroyWindow(hwnd);
             CoUninitialize();
             return;
         };
@@ -334,6 +342,9 @@ pub fn run_settings_window(auto_start_daemon: bool) {
             running_apps,
             editing_group: false,
             active_info: None,
+            tracking_mouse_leave: false,
+            last_hover_idx: None,
+            body_bounds: (HEADER_H, DEFAULT_H_DIP as f32 - STATUS_BAR_H),
         };
         app.render();
 
@@ -342,7 +353,8 @@ pub fn run_settings_window(auto_start_daemon: bool) {
         });
 
         let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetTimer(hwnd, TIMER_TELEMETRY_POLL, 1000, None);
+        // Matches daemon's 2s telemetry cadence; skipped automatically when minimized or unchanged.
+        let _ = SetTimer(hwnd, TIMER_TELEMETRY_POLL, 2000, None);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -494,11 +506,15 @@ impl SettingsApp {
         let mut valid = Vec::new();
         for p in paths {
             if is_supported_video_file(Path::new(&p)) {
+                self.missing_paths.retain(|m| !m.eq_ignore_ascii_case(&p));
                 self.config.add_to_library(&p);
                 self.thumbs.request(&p);
                 valid.push(p);
             }
         }
+        self.renderer
+            .prune_thumbnails(&self.config.library, BRAND_ICON_KEY);
+        self.thumbs.prune(&self.config.library);
         if valid.is_empty() {
             self.toast = Some(tr(self.lang).toast_unsupported.to_string());
             self.request_repaint();
@@ -821,12 +837,18 @@ impl SettingsApp {
             }
             Action::RemoveLibraryVideo(path) => {
                 self.config.remove_from_library(&path);
-                self.missing_paths.remove(&path);
+                self.missing_paths.retain(|m| !m.eq_ignore_ascii_case(&path));
+                self.renderer
+                    .prune_thumbnails(&self.config.library, BRAND_ICON_KEY);
+                self.thumbs.prune(&self.config.library);
                 self.save_and_reload(s.toast_saved);
             }
             Action::CleanMissingVideos => {
                 let removed = self.config.prune_missing_library();
                 self.refresh_missing_paths();
+                self.renderer
+                    .prune_thumbnails(&self.config.library, BRAND_ICON_KEY);
+                self.thumbs.prune(&self.config.library);
                 if removed > 0 {
                     self.save_and_reload(s.toast_cleaned_missing);
                 } else {
@@ -1002,7 +1024,8 @@ impl SettingsApp {
                     self.toast = Some(s.toast_confirm_uninstall.to_string());
                     self.request_repaint();
                 } else {
-                    return Some(DeferredUiTask::Uninstall);
+                    self.confirm_uninstall = false;
+                    return Some(DeferredUiTask::Uninstall { hwnd: self.hwnd });
                 }
             }
             Action::QuitDaemon => {
@@ -1027,6 +1050,29 @@ impl SettingsApp {
         None
     }
 
+    fn recover_renderer(&mut self) {
+        let mut cr = RECT::default();
+        let dpi = unsafe {
+            let _ = GetClientRect(self.hwnd, &mut cr);
+            GetDpiForWindow(self.hwnd).max(96) as f32
+        };
+        let w_px = (cr.right - cr.left).max(64) as u32;
+        let h_px = (cr.bottom - cr.top).max(64) as u32;
+        if let Ok(mut fresh) = D2DRenderer::new(self.hwnd, w_px, h_px, dpi, self.lang) {
+            if let Some(bgra) = render_app_icon_bgra(64) {
+                fresh.upload_thumbnail(BRAND_ICON_KEY, 64, 64, &bgra);
+            }
+            self.renderer = fresh;
+            self.thumbs.prune(&[]);
+            for path in &self.config.library {
+                if !self.missing_paths.contains(path) {
+                    self.thumbs.request(path);
+                }
+            }
+            self.request_repaint();
+        }
+    }
+
     fn render(&mut self) {
         for img in self.thumbs.poll_ready() {
             self.renderer
@@ -1038,6 +1084,7 @@ impl SettingsApp {
         let body_top = HEADER_H;
         let body_bottom = (h - STATUS_BAR_H).max(body_top + 80.0);
         let body_h = body_bottom - body_top;
+        self.body_bounds = (body_top, body_bottom);
 
         self.hits.clear();
         self.renderer.begin_frame();
@@ -1045,6 +1092,7 @@ impl SettingsApp {
             .draw_ambient_flow_backdrop(w, h, HEADER_H, &self.palette);
 
         self.draw_header(w);
+        let header_hit_count = self.hits.len();
 
         let clip = D2D_RECT_F {
             left: 0.0,
@@ -1068,10 +1116,16 @@ impl SettingsApp {
             Tab::SystemDiag => self.draw_system_diag_page(pad_x, y_start, content_w),
         };
 
+        // Clip all scrolled-body hit regions strictly to `[body_top + 1, body_bottom]` so invisible
+        // controls scrolled under the header or status bar can NEVER hijack clicks or hover state!
+        clip_hit_regions_to_viewport(&mut self.hits, header_hit_count, body_top + 1.0, body_bottom);
+
         let total_h = (end_y - y_start) + 20.0;
         self.max_scroll = (total_h - body_h).max(0.0);
+        let mut scroll_clamped = false;
         if self.scroll_y > self.max_scroll {
             self.scroll_y = self.max_scroll;
+            scroll_clamped = true;
         }
 
         if self.max_scroll > 4.0 {
@@ -1091,7 +1145,13 @@ impl SettingsApp {
 
         self.draw_status_bar(w, h);
         self.draw_info_popover(w, h);
-        self.renderer.end_frame();
+        let device_lost = self.renderer.end_frame();
+        if device_lost {
+            self.recover_renderer();
+        } else if scroll_clamped {
+            // Re-render once with the newly clamped scroll_y so content, hits, and thumb stay aligned.
+            self.request_repaint();
+        }
     }
 
     fn draw_header(&mut self, w: f32) {
@@ -1323,13 +1383,21 @@ impl SettingsApp {
                 true,
             );
         } else {
+            if self.selected_monitor >= mons.len() {
+                self.selected_monitor = 0;
+            }
             let mut mx = x + 8.0;
-            let avail = (w - right_reserved - 8.0).max(140.0);
-            let chip_w = ((avail - (mons.len().saturating_sub(1) as f32 * 6.0))
+            let avail = (w - right_reserved - 8.0).max(120.0);
+            let gap = 5.0;
+            let chip_w = ((avail - (mons.len().saturating_sub(1) as f32 * gap))
                 / mons.len().max(1) as f32)
-                .clamp(112.0, 210.0);
+                .clamp(68.0, 210.0);
             for (idx, m) in mons.iter().enumerate() {
-                let mrc = rect(mx, y + 6.0, mx + chip_w, y + 36.0);
+                if mx + 44.0 > x + 8.0 + avail {
+                    break;
+                }
+                let eff_w = chip_w.min((x + 8.0 + avail) - mx);
+                let mrc = rect(mx, y + 6.0, mx + eff_w, y + 36.0);
                 let sel = self.selected_monitor == idx;
                 self.renderer.fill_round_rect(
                     mrc,
@@ -1340,15 +1408,21 @@ impl SettingsApp {
                     self.renderer.stroke_round_rect(mrc, 6.0, p.accent, 1.3);
                 }
                 self.renderer
-                    .fill_circle(mx + 12.0, y + 21.0, 3.8, state_color(&p, &m.state));
-                let lbl = if m.is_primary {
-                    format!("#{}* · {}×{} · {:.0}f", idx + 1, m.width, m.height, m.fps)
+                    .fill_circle(mx + 11.0, y + 21.0, 3.6, state_color(&p, &m.state));
+                let lbl = if eff_w >= 115.0 {
+                    if m.is_primary {
+                        format!("#{}* · {}×{} · {:.0}f", idx + 1, m.width, m.height, m.fps)
+                    } else {
+                        format!("#{} · {}×{} · {:.0}f", idx + 1, m.width, m.height, m.fps)
+                    }
+                } else if m.is_primary {
+                    format!("#{}* {:.0}f", idx + 1, m.fps)
                 } else {
-                    format!("#{} · {}×{} · {:.0}f", idx + 1, m.width, m.height, m.fps)
+                    format!("#{} {:.0}f", idx + 1, m.fps)
                 };
                 self.renderer.draw_text(
                     &lbl,
-                    rect(mx + 21.0, y + 6.0, mx + chip_w - 6.0, y + 36.0),
+                    rect(mx + 19.0, y + 6.0, mx + eff_w - 5.0, y + 36.0),
                     &self.renderer.font_small,
                     p.text_primary,
                     false,
@@ -1359,7 +1433,7 @@ impl SettingsApp {
                     rect: mrc,
                     action: Action::SelectMonitor(idx),
                 });
-                mx += chip_w + 6.0;
+                mx += eff_w + gap;
             }
         }
 
@@ -1558,11 +1632,7 @@ impl SettingsApp {
                     self.renderer.fill_round_rect(
                         brc,
                         6.0,
-                        if hov {
-                            p.mint_soft
-                        } else {
-                            p.mint_soft
-                        },
+                        if hov { p.card_hover } else { p.mint_soft },
                     );
                     self.renderer
                         .stroke_round_rect(brc, 6.0, p.mint_border, 1.0);
@@ -1962,11 +2032,17 @@ impl SettingsApp {
             let card_w = (w - gap * (cols - 1) as f32) / cols as f32;
             let card_h = (card_w * 9.0 / 16.0).round();
 
+            let (vp_top, vp_bottom) = self.body_bounds;
             for (i, path) in lib.iter().enumerate() {
                 let col = i % cols;
                 let row = i / cols;
                 let cx = x + col as f32 * (card_w + gap);
                 let cy = y + row as f32 * (card_h + gap);
+                // Vertical viewport culling: skip offscreen cards so large libraries (up to 64
+                // videos) never allocate D2D rounded-rect geometries & offscreen PushLayers offscreen.
+                if cy + card_h < vp_top - 4.0 || cy > vp_bottom + 4.0 {
+                    continue;
+                }
                 let crc = rect(cx, cy, cx + card_w, cy + card_h);
                 let is_active = !active_path.is_empty() && active_path.eq_ignore_ascii_case(path);
                 let has_active_group = !self.config.active_group.is_empty()
@@ -1977,7 +2053,8 @@ impl SettingsApp {
                     None
                 };
                 let is_missing = self.missing_paths.contains(path);
-                let hovered = pt_in_rect(self.mouse_x, self.mouse_y, crc);
+                let in_vp = self.mouse_y >= vp_top && self.mouse_y <= vp_bottom;
+                let hovered = in_vp && pt_in_rect(self.mouse_x, self.mouse_y, crc);
 
                 let inner = rect(cx + 1.5, cy + 1.5, cx + card_w - 1.5, cy + card_h - 1.5);
                 let mut drew_thumb = false;
@@ -3116,10 +3193,7 @@ impl SettingsApp {
             8.0,
             rgba(0, 0, 0, if p.dark { 0.36 } else { 0.14 }),
         );
-        let bg = D2D1_COLOR_F {
-            a: if p.dark { 0.96 } else { 0.98 },
-            ..p.card_bg
-        };
+        let bg = popover_bg_color(&p);
         self.renderer.fill_round_rect(pop_rc, 8.0, bg);
         self.renderer
             .stroke_round_rect(pop_rc, 8.0, p.accent, 1.1);
@@ -3297,7 +3371,7 @@ impl SettingsApp {
             .fill_circle(17.0, top + STATUS_BAR_H * 0.5, 3.6, dot_color);
         self.renderer.draw_text(
             &left_text,
-            rect(28.0, top, w - 230.0, h),
+            rect(28.0, top, (w - 242.0).max(120.0), h),
             &self.renderer.font_caption,
             p.text_secondary,
             false,
@@ -3308,7 +3382,7 @@ impl SettingsApp {
         if let Some(ref toast) = self.toast {
             self.renderer.draw_text(
                 toast,
-                rect(w - 236.0, top, w - 14.0, h),
+                rect((w - 234.0).max(128.0), top, w - 14.0, h),
                 &self.renderer.font_caption,
                 p.mint_text,
                 false,
@@ -3395,6 +3469,42 @@ fn pt_in_rect(x: f32, y: f32, r: D2D_RECT_F) -> bool {
     x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
 }
 
+/// Computes an opaque, WCAG-AA-legible popover background for any theme & light/dark mode.
+/// Fixes Win11 Dark Mode where `card_bg` is a translucent white tint (`rgba(255,255,255,0.055)`).
+pub(crate) fn popover_bg_color(p: &ThemePalette) -> D2D1_COLOR_F {
+    let is_light_tint = p.card_bg.r > 0.5 && p.card_bg.g > 0.5 && p.card_bg.b > 0.5;
+    if p.dark && is_light_tint {
+        rgba(32, 32, 38, 0.97)
+    } else {
+        D2D1_COLOR_F {
+            a: if p.dark { 0.96 } else { 0.98 },
+            ..p.card_bg
+        }
+    }
+}
+
+/// Clips scrolled-body hit regions (`start_idx..`) strictly to `[vp_top, vp_bottom]` and removes
+/// any region scrolled completely outside the viewport so hidden controls cannot hijack header
+/// or status bar clicks.
+fn clip_hit_regions_to_viewport(
+    hits: &mut Vec<HitRegion>,
+    start_idx: usize,
+    vp_top: f32,
+    vp_bottom: f32,
+) {
+    let mut i = start_idx;
+    while i < hits.len() {
+        let r = &mut hits[i].rect;
+        r.top = r.top.max(vp_top);
+        r.bottom = r.bottom.min(vp_bottom);
+        if r.bottom <= r.top {
+            hits.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
 unsafe fn run_deferred_ui_task(task: DeferredUiTask) {
     let already_open = SETTINGS_MODAL_OPEN.with(|flag| {
         if flag.get() {
@@ -3468,8 +3578,8 @@ unsafe fn run_deferred_ui_task(task: DeferredUiTask) {
                 });
             }
         }
-        DeferredUiTask::Uninstall => {
-            let _ = uninstall_self(false, true);
+        DeferredUiTask::Uninstall { hwnd } => {
+            let _ = uninstall_self_with_owner(false, true, Some(hwnd));
             PostQuitMessage(0);
         }
     }
@@ -3541,7 +3651,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 if w > 0 && h > 0 {
                     let dpi = GetDpiForWindow(hwnd).max(96) as f32;
                     let _ = app.renderer.resize(w, h, dpi);
-                    app.render();
+                    app.request_repaint();
                 }
                 true
             }
@@ -3554,7 +3664,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     (cr.bottom - cr.top).max(64) as u32,
                     dpi,
                 );
-                app.render();
+                app.request_repaint();
                 true
             }
             WM_DISPLAYCHANGE => {
@@ -3566,7 +3676,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     (cr.bottom - cr.top).max(64) as u32,
                     dpi,
                 );
-                app.render();
+                app.request_repaint();
                 true
             }
             WM_SETTINGCHANGE => {
@@ -3575,29 +3685,83 @@ unsafe extern "system" fn settings_wnd_proc(
                 app.request_repaint();
                 true
             }
+            WM_SETCURSOR => {
+                if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                    let cursor_id = if app.last_hover_idx.is_some() {
+                        IDC_HAND
+                    } else {
+                        IDC_ARROW
+                    };
+                    if let Ok(cur) = LoadCursorW(None, cursor_id) {
+                        SetCursor(cur);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
             WM_MOUSEMOVE => {
+                if !app.tracking_mouse_leave {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    if TrackMouseEvent(&mut tme).is_ok() {
+                        app.tracking_mouse_leave = true;
+                    }
+                }
                 let px = (lparam.0 & 0xFFFF) as i16 as f32;
                 let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
                 let scale = 96.0 / app.renderer.dpi;
                 app.mouse_x = px * scale;
                 app.mouse_y = py * scale;
+                let mut info_dismissed = false;
                 if let Some((_, cx, cy)) = app.active_info {
-                    let dx = app.mouse_x - cx;
-                    let dy = app.mouse_y - cy;
-                    if dx * dx + dy * dy > 11.0 * 11.0 {
+                    // Matches the ±10 DIP click hitbox with a small comfort margin.
+                    if (app.mouse_x - cx).abs() > 11.5 || (app.mouse_y - cy).abs() > 11.5 {
                         app.active_info = None;
+                        info_dismissed = true;
                     }
                 }
-                let hovering_hit = app
+                let hover_idx = app
                     .hits
                     .iter()
-                    .any(|h| pt_in_rect(app.mouse_x, app.mouse_y, h.rect));
-                let cursor_id = if hovering_hit { IDC_HAND } else { IDC_ARROW };
-                if let Ok(cur) = LoadCursorW(None, cursor_id) {
-                    SetCursor(cur);
+                    .rposition(|h| pt_in_rect(app.mouse_x, app.mouse_y, h.rect));
+                let hover_changed = hover_idx != app.last_hover_idx;
+                app.last_hover_idx = hover_idx;
+                if hover_changed || info_dismissed {
+                    app.request_repaint();
                 }
-                app.request_repaint();
                 true
+            }
+            WM_MOUSELEAVE_MSG => {
+                app.tracking_mouse_leave = false;
+                let had_state =
+                    app.last_hover_idx.is_some() || app.active_info.is_some() || app.mouse_x >= 0.0;
+                app.mouse_x = -1.0;
+                app.mouse_y = -1.0;
+                app.last_hover_idx = None;
+                app.active_info = None;
+                if had_state {
+                    app.request_repaint();
+                }
+                true
+            }
+            WM_ACTIVATE => {
+                if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                    let had_state = app.active_info.is_some() || app.last_hover_idx.is_some();
+                    app.active_info = None;
+                    app.last_hover_idx = None;
+                    app.mouse_x = -1.0;
+                    app.mouse_y = -1.0;
+                    app.tracking_mouse_leave = false;
+                    if had_state {
+                        app.request_repaint();
+                    }
+                }
+                false
             }
             WM_LBUTTONDOWN => {
                 let px = (lparam.0 & 0xFFFF) as i16 as f32;
@@ -3625,6 +3789,9 @@ unsafe extern "system" fn settings_wnd_proc(
                         if app.tab != t {
                             app.tab = t;
                             app.scroll_y = 0.0;
+                            app.active_info = None;
+                            app.confirm_uninstall = false;
+                            app.toast = None;
                             if t == Tab::EcoPlayback {
                                 app.running_apps = enumerate_running_window_apps();
                             }
@@ -3672,9 +3839,15 @@ unsafe extern "system" fn settings_wnd_proc(
                 true
             }
             WM_TIMER => {
-                if wparam.0 == TIMER_TELEMETRY_POLL {
-                    app.telemetry = ipc::query_telemetry();
-                    app.request_repaint();
+                if wparam.0 == TIMER_TELEMETRY_POLL
+                    && IsWindowVisible(hwnd).as_bool()
+                    && !IsIconic(hwnd).as_bool()
+                {
+                    let fresh = ipc::query_telemetry();
+                    if fresh != app.telemetry {
+                        app.telemetry = fresh;
+                        app.request_repaint();
+                    }
                 }
                 true
             }
@@ -3692,7 +3865,11 @@ unsafe extern "system" fn settings_wnd_proc(
     }
 
     if handled {
-        LRESULT(if msg == WM_ERASEBKGND { 1 } else { 0 })
+        LRESULT(if msg == WM_ERASEBKGND || msg == WM_SETCURSOR {
+            1
+        } else {
+            0
+        })
     } else {
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
@@ -3719,5 +3896,104 @@ mod tests {
                 let _ = settings_wnd_proc(HWND::default(), 0x000A, WPARAM(0), LPARAM(0));
             }
         });
+    }
+
+    #[test]
+    fn clipped_body_hits_never_hijack_header_or_status_bar() {
+        let mut hits = vec![
+            // Header tab at y = 8..36
+            HitRegion {
+                rect: rect(180.0, 8.0, 270.0, 36.0),
+                action: Action::SelectTab(Tab::Wallpapers),
+            },
+            // Body card scrolled completely above header (y = -80..-10)
+            HitRegion {
+                rect: rect(160.0, -80.0, 290.0, 38.0),
+                action: Action::RemoveLibraryVideo("a.mp4".to_string()),
+            },
+            // Body card partially overlapping header (y = 20..120)
+            HitRegion {
+                rect: rect(160.0, 20.0, 290.0, 120.0),
+                action: Action::ApplyVideo("b.mp4".to_string()),
+            },
+            // Body control scrolled below status bar (y = 490..540)
+            HitRegion {
+                rect: rect(100.0, 490.0, 300.0, 540.0),
+                action: Action::ApplyVideo("c.mp4".to_string()),
+            },
+        ];
+
+        clip_hit_regions_to_viewport(&mut hits, 1, HEADER_H + 1.0, 486.0);
+
+        // Clicking header at (200, 24) must hit the header tab, NOT the scrolled body items!
+        let header_hit = hits
+            .iter()
+            .rev()
+            .find(|h| pt_in_rect(200.0, 24.0, h.rect))
+            .map(|h| &h.action);
+        assert!(matches!(header_hit, Some(Action::SelectTab(Tab::Wallpapers))));
+
+        // Clicking visible portion of card b at (200, 60) still hits card b.
+        let body_hit = hits
+            .iter()
+            .rev()
+            .find(|h| pt_in_rect(200.0, 60.0, h.rect))
+            .map(|h| &h.action);
+        assert!(matches!(body_hit, Some(Action::ApplyVideo(ref p)) if p == "b.mp4"));
+
+        // Clicking inside the status bar at (200, 500) must hit nothing.
+        assert!(hits.iter().rev().find(|h| pt_in_rect(200.0, 500.0, h.rect)).is_none());
+    }
+
+    #[test]
+    fn info_popover_meets_wcag_aa_contrast_on_all_themes_including_win11_dark() {
+        fn lum(c: D2D1_COLOR_F) -> f32 {
+            let lin = |v: f32| {
+                if v <= 0.03928 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+        }
+        for style in [UiThemeStyle::Warm, UiThemeStyle::Ocean, UiThemeStyle::Win11] {
+            for dark in [false, true] {
+                let p = match style {
+                    UiThemeStyle::Warm => {
+                        if dark {
+                            ThemePalette::warm_dark_palette()
+                        } else {
+                            ThemePalette::warm_light_palette()
+                        }
+                    }
+                    UiThemeStyle::Ocean => {
+                        if dark {
+                            ThemePalette::ocean_dark_palette()
+                        } else {
+                            ThemePalette::ocean_light_palette()
+                        }
+                    }
+                    UiThemeStyle::Win11 => {
+                        if dark {
+                            ThemePalette::win11_dark_palette()
+                        } else {
+                            ThemePalette::win11_light_palette()
+                        }
+                    }
+                };
+                let bg = popover_bg_color(&p);
+                let l1 = lum(bg);
+                let l2 = lum(p.text_primary);
+                let ratio = (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05);
+                assert!(
+                    ratio >= 4.5,
+                    "popover contrast too low for {:?} dark={}: {:.2}:1",
+                    style,
+                    dark,
+                    ratio
+                );
+            }
+        }
     }
 }

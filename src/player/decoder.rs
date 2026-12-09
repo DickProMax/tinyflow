@@ -170,6 +170,7 @@ impl VideoDecoder {
     pub fn read_next_frame(&mut self, gpu: &GpuContext) -> Result<Option<DecodedFrame>> {
         let mut looped_once = false;
         let mut format_changed = false;
+        let mut empty_reads = 0u32;
 
         loop {
             let mut flags = 0u32;
@@ -211,6 +212,10 @@ impl VideoDecoder {
             }
 
             let Some(sample) = sample else {
+                empty_reads += 1;
+                if empty_reads >= 64 {
+                    return Ok(None);
+                }
                 continue;
             };
 

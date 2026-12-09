@@ -34,11 +34,13 @@ pub struct TrayIcon {
     hwnd: HWND,
     uid: u32,
     icon: Option<HICON>,
+    last_tooltip: String,
 }
 
 impl TrayIcon {
     pub fn new(hwnd: HWND, lang: Lang) -> Self {
         let icon = create_app_icon();
+        let default_tip = tr(lang).tray_tip_default;
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
@@ -54,7 +56,7 @@ impl TrayIcon {
             hIcon: icon.unwrap_or_default(),
             ..Default::default()
         };
-        write_tip(&mut nid.szTip, tr(lang).tray_tip_default);
+        write_tip(&mut nid.szTip, default_tip);
         unsafe {
             let _ = Shell_NotifyIconW(NIM_ADD, &nid);
         }
@@ -62,10 +64,16 @@ impl TrayIcon {
             hwnd,
             uid: 1,
             icon,
+            last_tooltip: default_tip.to_string(),
         }
     }
 
-    pub fn re_add(&self, lang: Lang) {
+    pub fn re_add(&mut self, lang: Lang) {
+        let tip = if self.last_tooltip.is_empty() {
+            tr(lang).tray_tip_default
+        } else {
+            self.last_tooltip.as_str()
+        };
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.hwnd,
@@ -81,13 +89,20 @@ impl TrayIcon {
             hIcon: self.icon.unwrap_or_default(),
             ..Default::default()
         };
-        write_tip(&mut nid.szTip, tr(lang).tray_tip_default);
+        write_tip(&mut nid.szTip, tip);
         unsafe {
             let _ = Shell_NotifyIconW(NIM_ADD, &nid);
         }
     }
 
-    pub fn set_tooltip(&self, text: &str) {
+    /// Updates the tray tooltip ONLY when the text actually changed, avoiding redundant
+    /// cross-process `Shell_NotifyIconW(NIM_MODIFY)` RPC wakeups to `explorer.exe`.
+    pub fn set_tooltip(&mut self, text: &str) {
+        if self.last_tooltip == text {
+            return;
+        }
+        self.last_tooltip.clear();
+        self.last_tooltip.push_str(text);
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.hwnd,

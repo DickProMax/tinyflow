@@ -1,7 +1,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use windows::core::{w, PCWSTR};
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Storage::FileSystem::{
+    MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ,
@@ -538,12 +541,9 @@ impl AppConfig {
         }
 
         let path = Self::config_path();
-        let tmp = dir.join("config.ini.tmp");
+        let tmp = dir.join(format!("config.ini.{}.tmp", std::process::id()));
         fs::write(&tmp, out)?;
-        if path.exists() {
-            let _ = fs::remove_file(&path);
-        }
-        fs::rename(&tmp, &path)?;
+        atomic_replace_file(&tmp, &path)?;
         Ok(())
     }
 
@@ -825,6 +825,28 @@ impl PlaylistScheduler {
                 Some(picked)
             }
         }
+    }
+}
+
+/// Atomically replaces `dst` with `src` using Windows `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`,
+/// eliminating the zero-file window of `remove_file + rename` across concurrent processes.
+pub fn atomic_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let src_h = HSTRING::from(src.as_os_str());
+    let dst_h = HSTRING::from(dst.as_os_str());
+    let ok = unsafe {
+        MoveFileExW(
+            &src_h,
+            &dst_h,
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+        .is_ok()
+    };
+    if ok {
+        Ok(())
+    } else {
+        let err = std::io::Error::last_os_error();
+        let _ = fs::remove_file(src);
+        Err(err)
     }
 }
 

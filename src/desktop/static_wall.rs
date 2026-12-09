@@ -1,6 +1,8 @@
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::thread;
 
 use windows::core::{HSTRING, Interface, PCWSTR, PWSTR};
@@ -109,9 +111,13 @@ pub fn restore_original_wallpaper_blocking(original_path: &str, original_pos: i3
     }
 }
 
+static SYNC_GEN: AtomicU64 = AtomicU64::new(0);
+static SYNC_LOCK: Mutex<()> = Mutex::new(());
+
 /// Asynchronously extracts frame 0 of each target video into a standard 24-bit BMP and sets it
 /// as the underlying Windows static desktop wallpaper (global for Clone, or per-monitor
 /// via `IDesktopWallpaper` in Independent mode) so Hibernate / sleep-wake / exit never flashes.
+/// Serialized with a generation counter so rapid wallpaper switching skips stale jobs cleanly.
 pub fn sync_first_frames_async(
     targets: Vec<StaticSyncTarget>,
     scale_mode: ScaleMode,
@@ -120,9 +126,16 @@ pub fn sync_first_frames_async(
     if targets.is_empty() {
         return;
     }
+    let my_gen = SYNC_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     thread::Builder::new()
         .name("tinyflow-static-sync".to_string())
         .spawn(move || {
+            let Ok(_guard) = SYNC_LOCK.lock() else {
+                return;
+            };
+            if SYNC_GEN.load(Ordering::Acquire) != my_gen {
+                return;
+            }
             let _ = sync_first_frames_blocking(&targets, scale_mode, multi_mode);
         })
         .ok();
@@ -390,9 +403,10 @@ unsafe fn write_bgra_bmp(
     header[28..30].copy_from_slice(&24u16.to_le_bytes());
     header[34..38].copy_from_slice(&(img_size as u32).to_le_bytes());
 
-    let tmp = path.with_extension("bmp.tmp");
-    let mut f = File::create(&tmp)?;
-    f.write_all(&header)?;
+    let tmp = path.with_extension(format!("bmp.{}.tmp", std::process::id()));
+    let f = File::create(&tmp)?;
+    let mut writer = BufWriter::with_capacity(256 * 1024, f);
+    writer.write_all(&header)?;
 
     let mut row = vec![0u8; row_bytes];
     for y in (0..height as isize).rev() {
@@ -403,13 +417,11 @@ unsafe fn write_bgra_bmp(
             row[x * 3 + 1] = *p.add(1);
             row[x * 3 + 2] = *p.add(2);
         }
-        f.write_all(&row)?;
+        writer.write_all(&row)?;
     }
-    drop(f);
-    if path.exists() {
-        let _ = std::fs::remove_file(path);
-    }
-    std::fs::rename(&tmp, path)?;
+    writer.flush()?;
+    drop(writer);
+    crate::config::atomic_replace_file(&tmp, path)?;
     Ok(())
 }
 

@@ -259,8 +259,17 @@ impl D2DRenderer {
             if w != self.width_px || h != self.height_px {
                 self.dc.SetTarget(None);
                 self.target_bmp = None;
-                self.swapchain
-                    .ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Default::default())?;
+                if let Err(e) = self.swapchain.ResizeBuffers(
+                    2,
+                    w,
+                    h,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    Default::default(),
+                ) {
+                    // Try rebinding existing backbuffer so `dc` is not left targetless.
+                    let _ = self.bind_backbuffer();
+                    return Err(e);
+                }
                 self.width_px = w;
                 self.height_px = h;
                 self.bind_backbuffer()?;
@@ -325,9 +334,20 @@ impl D2DRenderer {
                 width * 4,
                 &props,
             ) {
-                self.bitmaps.insert(path.to_string(), bmp);
+                self.bitmaps.insert(path.to_ascii_lowercase(), bmp);
             }
         }
+    }
+
+    /// Releases GPU `ID2D1Bitmap1` textures for library videos that were removed or evicted.
+    pub fn prune_thumbnails(&mut self, keep_paths: &[String], preserve_key: &str) {
+        let keep_lower: std::collections::HashSet<String> = keep_paths
+            .iter()
+            .map(|p| p.to_ascii_lowercase())
+            .collect();
+        let preserve_lower = preserve_key.to_ascii_lowercase();
+        self.bitmaps
+            .retain(|k, _| k == &preserve_lower || keep_lower.contains(k));
     }
 
     pub fn begin_frame(&self) {
@@ -343,11 +363,26 @@ impl D2DRenderer {
         }
     }
 
-    pub fn end_frame(&self) {
+    /// Ends the D2D frame and presents to DComp. Returns `true` if GPU device loss was detected
+    /// (`D2DERR_RECREATE_TARGET` / `DXGI_ERROR_DEVICE_REMOVED` / `DXGI_ERROR_DEVICE_RESET`)
+    /// so the caller can recreate the renderer cleanly.
+    pub fn end_frame(&self) -> bool {
+        const D2DERR_RECREATE_TARGET: i32 = 0x8899000Cu32 as i32;
+        const DXGI_DEVICE_REMOVED: i32 = 0x887A0005u32 as i32;
+        const DXGI_DEVICE_RESET: i32 = 0x887A0007u32 as i32;
         unsafe {
-            let _ = self.dc.EndDraw(None, None);
-            let _ = self.swapchain.Present(1, DXGI_PRESENT(0));
+            let end_res = self.dc.EndDraw(None, None);
+            let pres_hr = self.swapchain.Present(1, DXGI_PRESENT(0));
             let _ = self.dcomp.Commit();
+
+            let end_lost = matches!(
+                end_res,
+                Err(ref e) if e.code().0 == D2DERR_RECREATE_TARGET
+                    || e.code().0 == DXGI_DEVICE_REMOVED
+                    || e.code().0 == DXGI_DEVICE_RESET
+            );
+            let pres_lost = pres_hr.0 == DXGI_DEVICE_REMOVED || pres_hr.0 == DXGI_DEVICE_RESET;
+            end_lost || pres_lost
         }
     }
 
@@ -797,7 +832,8 @@ impl D2DRenderer {
 
     /// Draws an uncropped square/logo bitmap with crisp high-quality cubic filtering.
     pub fn draw_bitmap_fit(&self, key: &str, dst: D2D_RECT_F) -> bool {
-        let Some(bmp) = self.bitmaps.get(key) else {
+        let key_lower = key.to_ascii_lowercase();
+        let Some(bmp) = self.bitmaps.get(&key_lower) else {
             return false;
         };
         unsafe {
@@ -822,7 +858,8 @@ impl D2DRenderer {
         radius: f32,
         hovered: bool,
     ) -> bool {
-        let Some(bmp) = self.bitmaps.get(path) else {
+        let key_lower = path.to_ascii_lowercase();
+        let Some(bmp) = self.bitmaps.get(&key_lower) else {
             return false;
         };
         unsafe {

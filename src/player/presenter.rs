@@ -37,6 +37,28 @@ use super::RenderPath;
 
 const COMPOSITIONOBJECT_ALL_ACCESS: u32 = 0x0003;
 
+/// RAII guard for a Win32 DirectComposition surface kernel handle so any early `?` error
+/// during swapchain creation or visual attachment never leaks the handle.
+struct SurfaceHandleGuard(HANDLE);
+
+impl SurfaceHandleGuard {
+    fn into_raw(mut self) -> HANDLE {
+        let h = self.0;
+        self.0 = HANDLE::default();
+        h
+    }
+}
+
+impl Drop for SurfaceHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 struct DecodeSwapChainState {
     surface_handle: HANDLE,
     swapchain: IDXGIDecodeSwapChain,
@@ -89,6 +111,11 @@ struct VideoProcessorState {
     video_context: ID3D11VideoContext,
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
+    /// Cached `ID3D11VideoProcessorOutputView` per flip-chain backbuffer pointer (BufferCount = 2).
+    out_views: Vec<(usize, windows::Win32::Graphics::Direct3D11::ID3D11VideoProcessorOutputView)>,
+    last_cs: Option<VideoColorSpace>,
+    last_src: Option<RECT>,
+    last_dst: Option<RECT>,
     in_w: u32,
     in_h: u32,
     dst_w: u32,
@@ -177,7 +204,17 @@ impl DirectCompPresenter {
             self.scale_mode = mode;
             self.decode_sc = None;
             self.nv12_direct = None;
+            if mode != ScaleMode::Contain {
+                self.nv12_direct_blocked = false;
+            }
         }
+    }
+
+    /// Re-enables Path A / Path B zero-copy MPO probing when switching to a new video so a
+    /// single unsupported clip cannot permanently downgrade subsequent H.264/HEVC clips to Path C.
+    pub fn reset_mpo_blocks(&mut self) {
+        self.decode_sc_blocked = false;
+        self.nv12_direct_blocked = false;
     }
 
     pub fn set_dim_percent(&mut self, gpu: &GpuContext, dim_percent: u8) {
@@ -445,25 +482,21 @@ impl DirectCompPresenter {
                 let _ = self.visual.SetOffsetX2(0.0);
                 let _ = self.visual.SetOffsetY2(0.0);
 
-                let surface_handle =
-                    DCompositionCreateSurfaceHandle(COMPOSITIONOBJECT_ALL_ACCESS, None)?;
+                let surface_guard = SurfaceHandleGuard(
+                    DCompositionCreateSurfaceHandle(COMPOSITIONOBJECT_ALL_ACCESS, None)?,
+                );
+                let surface_handle = surface_guard.0;
                 let factory_media: IDXGIFactoryMedia = gpu.factory.cast()?;
                 let yuv_resource: IDXGIResource = frame.texture.cast()?;
                 let sc_desc = DXGI_DECODE_SWAP_CHAIN_DESC { Flags: 0 };
 
-                let swapchain = match factory_media.CreateDecodeSwapChainForCompositionSurfaceHandle(
+                let swapchain = factory_media.CreateDecodeSwapChainForCompositionSurfaceHandle(
                     &gpu.device,
                     surface_handle,
                     &sc_desc,
                     &yuv_resource,
                     None,
-                ) {
-                    Ok(sc) => sc,
-                    Err(e) => {
-                        let _ = CloseHandle(surface_handle);
-                        return Err(e);
-                    }
-                };
+                )?;
 
                 let (src_rect, dst_rect) = compute_frame_layout(
                     frame,
@@ -489,7 +522,7 @@ impl DirectCompPresenter {
                 gpu.dcomp.Commit()?;
 
                 self.decode_sc = Some(DecodeSwapChainState {
-                    surface_handle,
+                    surface_handle: surface_guard.into_raw(),
                     swapchain,
                     bound_tex_ptr: raw_ptr,
                     tex_w: desc.Width,
@@ -550,8 +583,10 @@ impl DirectCompPresenter {
             self.vp_state = None;
 
             unsafe {
-                let surface_handle =
-                    DCompositionCreateSurfaceHandle(COMPOSITIONOBJECT_ALL_ACCESS, None)?;
+                let surface_guard = SurfaceHandleGuard(
+                    DCompositionCreateSurfaceHandle(COMPOSITIONOBJECT_ALL_ACCESS, None)?,
+                );
+                let surface_handle = surface_guard.0;
                 let factory_media: IDXGIFactoryMedia = gpu.factory.cast()?;
                 let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
                     Width: crop_w,
@@ -571,18 +606,12 @@ impl DirectCompPresenter {
                         | DXGI_SWAP_CHAIN_FLAG_FULLSCREEN_VIDEO.0)
                         as u32,
                 };
-                let swapchain = match factory_media.CreateSwapChainForCompositionSurfaceHandle(
+                let swapchain = factory_media.CreateSwapChainForCompositionSurfaceHandle(
                     &gpu.device,
                     surface_handle,
                     &sc_desc,
                     None,
-                ) {
-                    Ok(sc) => sc,
-                    Err(e) => {
-                        let _ = CloseHandle(surface_handle);
-                        return Err(e);
-                    }
-                };
+                )?;
 
                 // Explicitly declare accurate YCbCr color space (BT.709 / BT.601 / HDR10 BT.2020)
                 // so DWM / MPO never washes out blacks or misinterprets HDR/Studio range.
@@ -627,7 +656,7 @@ impl DirectCompPresenter {
                 gpu.dcomp.Commit()?;
 
                 self.nv12_direct = Some(Nv12DirectState {
-                    surface_handle,
+                    surface_handle: surface_guard.into_raw(),
                     swapchain,
                     _scale: scale,
                     fmt: desc.Format,
@@ -747,6 +776,10 @@ impl DirectCompPresenter {
                     video_context,
                     enumerator,
                     processor,
+                    out_views: Vec::with_capacity(2),
+                    last_cs: None,
+                    last_src: None,
+                    last_dst: None,
                     in_w: desc.Width,
                     in_h: desc.Height,
                     dst_w: self.dst_w,
@@ -755,7 +788,7 @@ impl DirectCompPresenter {
             }
         }
 
-        let st = self.vp_state.as_ref().unwrap();
+        let st = self.vp_state.as_mut().unwrap();
         let (src_rect, dst_rect) = compute_frame_layout(
             frame,
             desc,
@@ -772,20 +805,48 @@ impl DirectCompPresenter {
         };
 
         unsafe {
-            // Configure exact input/output color space (supports HDR-to-SDR tone mapping on GPU ASIC!).
-            if let Ok(vc1) = st.video_context.cast::<ID3D11VideoContext1>() {
-                vc1.VideoProcessorSetStreamColorSpace1(
-                    &st.processor,
-                    0,
-                    frame.color_space.to_dxgi_ycbcr(),
-                );
-                vc1.VideoProcessorSetOutputColorSpace1(
-                    &st.processor,
-                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
-                );
+            // Configure exact input/output color space only when changed (HDR-to-SDR tone mapping).
+            if st.last_cs != Some(frame.color_space) {
+                if let Ok(vc1) = st.video_context.cast::<ID3D11VideoContext1>() {
+                    vc1.VideoProcessorSetStreamColorSpace1(
+                        &st.processor,
+                        0,
+                        frame.color_space.to_dxgi_ycbcr(),
+                    );
+                    vc1.VideoProcessorSetOutputColorSpace1(
+                        &st.processor,
+                        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                    );
+                }
+                st.last_cs = Some(frame.color_space);
             }
 
             let backbuffer: ID3D11Texture2D = st.swapchain.GetBuffer(0)?;
+            let bb_ptr = backbuffer.as_raw() as usize;
+            let out_view = if let Some((_, existing)) = st.out_views.iter().find(|(p, _)| *p == bb_ptr) {
+                existing.clone()
+            } else {
+                let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                    ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                    },
+                };
+                let mut created = None;
+                st.video_device.CreateVideoProcessorOutputView(
+                    &backbuffer,
+                    &st.enumerator,
+                    &out_desc,
+                    Some(&mut created),
+                )?;
+                let view = created.unwrap();
+                if st.out_views.len() >= 4 {
+                    st.out_views.clear();
+                }
+                st.out_views.push((bb_ptr, view.clone()));
+                view
+            };
+
             let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                 FourCC: 0,
                 ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
@@ -805,27 +866,16 @@ impl DirectCompPresenter {
             )?;
             let in_view = in_view.unwrap();
 
-            let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
-                },
-            };
-            let mut out_view = None;
-            st.video_device.CreateVideoProcessorOutputView(
-                &backbuffer,
-                &st.enumerator,
-                &out_desc,
-                Some(&mut out_view),
-            )?;
-            let out_view = out_view.unwrap();
-
-            st.video_context
-                .VideoProcessorSetStreamSourceRect(&st.processor, 0, true, Some(&src_rect));
-            st.video_context
-                .VideoProcessorSetStreamDestRect(&st.processor, 0, true, Some(&dst_rect));
-            st.video_context
-                .VideoProcessorSetOutputTargetRect(&st.processor, true, Some(&out_rect));
+            if st.last_src != Some(src_rect) || st.last_dst != Some(dst_rect) {
+                st.video_context
+                    .VideoProcessorSetStreamSourceRect(&st.processor, 0, true, Some(&src_rect));
+                st.video_context
+                    .VideoProcessorSetStreamDestRect(&st.processor, 0, true, Some(&dst_rect));
+                st.video_context
+                    .VideoProcessorSetOutputTargetRect(&st.processor, true, Some(&out_rect));
+                st.last_src = Some(src_rect);
+                st.last_dst = Some(dst_rect);
+            }
 
             let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
