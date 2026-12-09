@@ -14,9 +14,12 @@ use crate::i18n::LanguageSetting;
 
 /// Cumulative active usage threshold (1 hour) before gently prompting for a GitHub Star.
 pub const STAR_PROMPT_USAGE_THRESHOLD_SECS: u64 = 3600;
-/// Built-in 2K seamless-loop default wallpaper (Sunset Ocean Waves, 2560x1440 @ 30fps, H.264, no audio).
-pub const DEFAULT_WALLPAPER_BYTES: &[u8] = include_bytes!("../assets/default_sunset_waves_2k.mp4");
+/// Filename for the extracted 2K seamless-loop default wallpaper in `%LOCALAPPDATA%\TinyFlow`.
 pub const DEFAULT_WALLPAPER_FILENAME: &str = "TinyFlow_Sunset_Waves_2K.mp4";
+/// 8-byte magic at the end of a self-extracting TinyFlow PE overlay trailer (`[MP4][u64 len][MAGIC]`).
+/// Kept outside PE sections so Windows `SEC_IMAGE` loader never maps the 26.9 MB payload into RAM!
+pub const TRAILER_MAGIC: &[u8; 8] = b"TFLWMP4\x01";
+pub const TRAILER_FOOTER_LEN: u64 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScaleMode {
@@ -39,28 +42,6 @@ impl ScaleMode {
             "contain" => Self::Contain,
             "stretch" => Self::Stretch,
             _ => Self::Cover,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MultiMonitorMode {
-    Clone,
-    Independent,
-}
-
-impl MultiMonitorMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Clone => "clone",
-            Self::Independent => "independent",
-        }
-    }
-
-    pub fn from_str(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "independent" => Self::Independent,
-            _ => Self::Clone,
         }
     }
 }
@@ -271,12 +252,8 @@ pub struct AppConfig {
     pub ui_theme: UiThemeStyle,
     /// Layout style for Wallpapers & System diagnostics (`Grid` cards or `List` rows).
     pub ui_layout: UiLayout,
-    /// Default video path used when `multi_monitor_mode` is Clone or a monitor has no override.
+    /// Active wallpaper video path rendered on the primary monitor.
     pub video_path: String,
-    /// Multi-monitor layout strategy: Clone or Independent per screen.
-    pub multi_monitor_mode: MultiMonitorMode,
-    /// Per-monitor overrides: (monitor_device_name, video_path).
-    pub monitor_videos: Vec<(String, String)>,
     /// Saved local video wallpaper library paths.
     pub library: Vec<String>,
     /// Aspect ratio scaling mode.
@@ -346,8 +323,6 @@ impl Default for AppConfig {
             ui_theme: UiThemeStyle::Warm,
             ui_layout: UiLayout::Grid,
             video_path: String::new(),
-            multi_monitor_mode: MultiMonitorMode::Clone,
-            monitor_videos: Vec::new(),
             library: Vec::new(),
             scale_mode: ScaleMode::Cover,
             fps_cap: 30,
@@ -406,22 +381,47 @@ impl AppConfig {
         Self::config_dir().join(DEFAULT_WALLPAPER_FILENAME)
     }
 
-    /// Extracts the embedded 2K seamless-loop default wallpaper into `%LOCALAPPDATA%\TinyFlow`
-    /// if missing or size-mismatched, returning its path on success.
+    /// Extracts the built-in 2K seamless-loop default wallpaper into `%LOCALAPPDATA%\TinyFlow`
+    /// using streaming 64 KB I/O from the PE self-extracting overlay trailer (zero `.rdata` mapping!).
+    /// Falls back to `./assets/default_sunset_waves_2k.mp4` during unpacked local `cargo run` sessions.
     pub fn ensure_default_wallpaper_file() -> Option<String> {
         let dir = Self::config_dir();
         fs::create_dir_all(&dir).ok()?;
         let dst = Self::default_wallpaper_path();
-        let needs_write = match fs::metadata(&dst) {
-            Ok(meta) => meta.len() != DEFAULT_WALLPAPER_BYTES.len() as u64,
-            Err(_) => true,
-        };
-        if needs_write {
-            let tmp = dir.join(format!("{}.{}.tmp", DEFAULT_WALLPAPER_FILENAME, std::process::id()));
-            fs::write(&tmp, DEFAULT_WALLPAPER_BYTES).ok()?;
-            atomic_replace_file(&tmp, &dst).ok()?;
+
+        // 1. If running from a self-extracting release binary with a PE trailer, stream-extract
+        //    whenever missing or when an upgraded release carries a refreshed payload size.
+        if let Ok(exe) = std::env::current_exe() {
+            if inspect_exe_trailer(&exe).is_some() {
+                if extract_trailer_to_file(&exe, &dst).is_ok() {
+                    return Some(dst.to_string_lossy().to_string());
+                }
+            }
         }
-        Some(dst.to_string_lossy().to_string())
+
+        // 2. Installed stripped binary (< 800 KB): on-disk default MP4 was already extracted prior to stripping.
+        if let Ok(meta) = fs::metadata(&dst) {
+            if meta.len() > 4096 {
+                return Some(dst.to_string_lossy().to_string());
+            }
+        }
+
+        // 3. Unpacked local dev fallback (`cargo run` from workspace root).
+        let dev_asset = Path::new("assets").join("default_sunset_waves_2k.mp4");
+        if dev_asset.is_file() {
+            let tmp = dir.join(format!(
+                "{}.{}.tmp",
+                DEFAULT_WALLPAPER_FILENAME,
+                std::process::id()
+            ));
+            if stream_copy_n(&dev_asset, 0, fs::metadata(&dev_asset).ok()?.len(), &tmp).is_ok()
+                && atomic_replace_file(&tmp, &dst).is_ok()
+            {
+                return Some(dst.to_string_lossy().to_string());
+            }
+        }
+
+        None
     }
 
     /// Seeds the built-in 2K default wallpaper once (or whenever both active video and library are empty).
@@ -483,15 +483,6 @@ impl AppConfig {
                     "ui_theme" => cfg.ui_theme = UiThemeStyle::from_str(val),
                     "ui_layout" => cfg.ui_layout = UiLayout::from_str(val),
                     "video_path" => cfg.video_path = val.to_string(),
-                    "multi_monitor_mode" => cfg.multi_monitor_mode = MultiMonitorMode::from_str(val),
-                    "same_on_all_monitors" => {
-                        // Backwards-compatible migration from v0.1/v0.2 config.ini
-                        cfg.multi_monitor_mode = if parse_bool(val, true) {
-                            MultiMonitorMode::Clone
-                        } else {
-                            MultiMonitorMode::Independent
-                        };
-                    }
                     "scale_mode" => cfg.scale_mode = ScaleMode::from_str(val),
                     "fps_cap" => cfg.fps_cap = val.parse().unwrap_or(30),
                     "speed_percent" => cfg.speed_percent = val.parse().unwrap_or(100).clamp(25, 200),
@@ -607,12 +598,6 @@ impl AppConfig {
                             cfg.library.push(val.to_string());
                         }
                     }
-                    _ if key.starts_with("monitor.") => {
-                        let dev = &key["monitor.".len()..];
-                        if !dev.is_empty() {
-                            cfg.set_monitor_video(dev, val.to_string());
-                        }
-                    }
                     _ => {}
                 }
             }
@@ -640,10 +625,6 @@ impl AppConfig {
         out.push_str(&format!("ui_theme={}\n", self.ui_theme.as_str()));
         out.push_str(&format!("ui_layout={}\n", self.ui_layout.as_str()));
         out.push_str(&format!("video_path={}\n", self.video_path));
-        out.push_str(&format!(
-            "multi_monitor_mode={}\n",
-            self.multi_monitor_mode.as_str()
-        ));
         out.push_str(&format!("scale_mode={}\n", self.scale_mode.as_str()));
         out.push_str(&format!("fps_cap={}\n", self.fps_cap));
         out.push_str(&format!("speed_percent={}\n", self.speed_percent));
@@ -733,9 +714,6 @@ impl AppConfig {
             bool_str(self.default_wallpaper_seeded)
         ));
 
-        for (dev, path) in &self.monitor_videos {
-            out.push_str(&format!("monitor.{}={}\n", dev, path));
-        }
         for item in &self.library {
             out.push_str(&format!("library={}\n", item));
         }
@@ -772,34 +750,6 @@ impl AppConfig {
         let effective = self.usage_seconds.max(live_usage_secs);
         self.usage_seconds = effective;
         self.star_prompt_next_secs = effective.saturating_add(STAR_PROMPT_USAGE_THRESHOLD_SECS);
-    }
-
-    pub fn video_for_monitor(&self, device_name: &str) -> &str {
-        if self.multi_monitor_mode != MultiMonitorMode::Independent {
-            return &self.video_path;
-        }
-        if let Some((_, p)) = self
-            .monitor_videos
-            .iter()
-            .find(|(d, _)| d.eq_ignore_ascii_case(device_name))
-        {
-            if !p.is_empty() {
-                return p;
-            }
-        }
-        &self.video_path
-    }
-
-    pub fn set_monitor_video(&mut self, device_name: &str, path: String) {
-        if let Some(entry) = self
-            .monitor_videos
-            .iter_mut()
-            .find(|(d, _)| d.eq_ignore_ascii_case(device_name))
-        {
-            entry.1 = path;
-        } else {
-            self.monitor_videos.push((device_name.to_string(), path));
-        }
     }
 
     pub fn add_to_library(&mut self, path: &str) {
@@ -1077,6 +1027,189 @@ pub fn atomic_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Inspects a PE executable for an appended self-extracting TinyFlow MP4 trailer.
+/// Returns `Some((pure_exe_len, mp4_payload_len))` if a valid `[MP4][u64 LE len][TFLWMP4\x01]`
+/// overlay is present after the PE image and begins with an ISO BMFF `ftyp` header.
+pub fn inspect_exe_trailer(exe_path: &Path) -> Option<(u64, u64)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = fs::File::open(exe_path).ok()?;
+    let total_len = f.metadata().ok()?.len();
+    if total_len < 64 + TRAILER_FOOTER_LEN + 16 {
+        return None;
+    }
+
+    let mut mz = [0u8; 2];
+    f.read_exact(&mut mz).ok()?;
+    if &mz != b"MZ" {
+        return None;
+    }
+
+    f.seek(SeekFrom::End(-(TRAILER_FOOTER_LEN as i64))).ok()?;
+    let mut footer = [0u8; 16];
+    f.read_exact(&mut footer).ok()?;
+    if &footer[8..16] != TRAILER_MAGIC {
+        return None;
+    }
+
+    let payload_len = u64::from_le_bytes([
+        footer[0], footer[1], footer[2], footer[3], footer[4], footer[5], footer[6], footer[7],
+    ]);
+    if payload_len < 16 {
+        return None;
+    }
+
+    let payload_offset = total_len
+        .checked_sub(TRAILER_FOOTER_LEN)?
+        .checked_sub(payload_len)?;
+    if payload_offset < 64 {
+        return None;
+    }
+
+    f.seek(SeekFrom::Start(payload_offset + 4)).ok()?;
+    let mut ftyp = [0u8; 4];
+    f.read_exact(&mut ftyp).ok()?;
+    if &ftyp != b"ftyp" {
+        return None;
+    }
+
+    Some((payload_offset, payload_len))
+}
+
+/// Streams `[offset .. offset + len]` from `src_path` into `dst_path` using a fixed 64 KB stack buffer
+/// (zero multi-megabyte heap allocation, zero PE image working-set pollution).
+fn stream_copy_n(src_path: &Path, offset: u64, len: u64, dst_path: &Path) -> std::io::Result<u64> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut src = fs::File::open(src_path)?;
+    if offset > 0 {
+        src.seek(SeekFrom::Start(offset))?;
+    }
+    let mut dst = fs::File::create(dst_path)?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut remaining = len;
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(buf.len());
+        let n = src.read(&mut buf[..to_read])?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated stream source",
+            ));
+        }
+        dst.write_all(&buf[..n])?;
+        remaining -= n as u64;
+    }
+    dst.flush()?;
+    Ok(len)
+}
+
+/// Extracts the self-extracting MP4 trailer from `exe_path` into `dst_mp4` atomically,
+/// skipping disk writes if `dst_mp4` already exists with the exact matching payload length.
+pub fn extract_trailer_to_file(exe_path: &Path, dst_mp4: &Path) -> std::io::Result<u64> {
+    let (offset, len) = inspect_exe_trailer(exe_path).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "no valid TinyFlow MP4 trailer")
+    })?;
+
+    if let Ok(meta) = fs::metadata(dst_mp4) {
+        if meta.len() == len {
+            return Ok(len);
+        }
+    }
+
+    let parent = dst_mp4.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let tmp = parent.join(format!(
+        ".tinyflow_trailer_extract_{}.tmp",
+        std::process::id()
+    ));
+    stream_copy_n(exe_path, offset, len, &tmp)?;
+    atomic_replace_file(&tmp, dst_mp4)?;
+    Ok(len)
+}
+
+/// Copies `src_exe` to `dst_exe` while automatically stripping any appended MP4 trailer so the
+/// installed resident `%LOCALAPPDATA%\TinyFlow\tinyflow.exe` stays a pure `< 800 KB` micro-engine.
+pub fn copy_exe_stripped(src_exe: &Path, dst_exe: &Path) -> std::io::Result<u64> {
+    let pure_len = match inspect_exe_trailer(src_exe) {
+        Some((pure_exe_len, _)) => pure_exe_len,
+        None => fs::metadata(src_exe)?.len(),
+    };
+    stream_copy_n(src_exe, 0, pure_len, dst_exe)
+}
+
+/// Appends `mp4_path` + 16-byte self-extracting trailer footer onto the pure PE portion of
+/// `base_exe` (idempotent if `base_exe` already carries a trailer) and writes `out_exe` atomically.
+pub fn pack_exe_with_trailer(
+    base_exe: &Path,
+    mp4_path: &Path,
+    out_exe: &Path,
+) -> std::io::Result<u64> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let pure_len = match inspect_exe_trailer(base_exe) {
+        Some((pure_exe_len, _)) => pure_exe_len,
+        None => fs::metadata(base_exe)?.len(),
+    };
+
+    let mut mp4 = fs::File::open(mp4_path)?;
+    let mp4_len = mp4.metadata()?.len();
+    if mp4_len < 16 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "MP4 asset too small",
+        ));
+    }
+    let mut hdr = [0u8; 8];
+    mp4.read_exact(&mut hdr)?;
+    if &hdr[4..8] != b"ftyp" {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "asset is not a valid ISO BMFF MP4 (missing ftyp)",
+        ));
+    }
+    mp4.seek(SeekFrom::Start(0))?;
+
+    let parent = out_exe.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.as_os_str().is_empty() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = parent.join(format!(".tinyflow_pack_{}.tmp", std::process::id()));
+
+    {
+        let mut base = fs::File::open(base_exe)?;
+        let mut out = fs::File::create(&tmp)?;
+        let mut buf = [0u8; 64 * 1024];
+
+        let mut rem = pure_len;
+        while rem > 0 {
+            let chunk = (rem as usize).min(buf.len());
+            let n = base.read(&mut buf[..chunk])?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated base executable",
+                ));
+            }
+            out.write_all(&buf[..n])?;
+            rem -= n as u64;
+        }
+
+        loop {
+            let n = mp4.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])?;
+        }
+
+        out.write_all(&mp4_len.to_le_bytes())?;
+        out.write_all(TRAILER_MAGIC)?;
+        out.flush()?;
+    }
+
+    let total = pure_len + mp4_len + TRAILER_FOOTER_LEN;
+    atomic_replace_file(&tmp, out_exe)?;
+    Ok(total)
+}
+
 pub fn is_mp4_file(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -1294,9 +1427,58 @@ mod tests {
     }
 
     #[test]
-    fn embedded_default_2k_wallpaper_is_valid_mp4() {
-        assert!(DEFAULT_WALLPAPER_BYTES.len() > 1_000_000);
-        // ISO Base Media File Format header (`....ftyp`)
-        assert_eq!(&DEFAULT_WALLPAPER_BYTES[4..8], b"ftyp");
+    fn default_2k_wallpaper_asset_and_pe_trailer_roundtrip_and_strip() {
+        use std::io::Read;
+        // 1. Verify repository 2K MP4 asset exists on disk without `include_bytes!` bloating `.rdata`.
+        let asset = Path::new("assets").join("default_sunset_waves_2k.mp4");
+        let mut f = fs::File::open(&asset).expect("assets/default_sunset_waves_2k.mp4 must exist");
+        let meta = f.metadata().unwrap();
+        assert!(meta.len() > 1_000_000);
+        let mut hdr = [0u8; 8];
+        f.read_exact(&mut hdr).unwrap();
+        assert_eq!(&hdr[4..8], b"ftyp");
+
+        // 2. Verify pack -> inspect -> extract -> strip roundtrips byte-for-byte cleanly.
+        let tmp_dir = std::env::temp_dir().join(format!("tinyflow_trailer_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let fake_exe = tmp_dir.join("pure.exe");
+        let fake_mp4 = tmp_dir.join("sample.mp4");
+        let packed_exe = tmp_dir.join("packed.exe");
+        let extracted_mp4 = tmp_dir.join("extracted.mp4");
+        let stripped_exe = tmp_dir.join("stripped.exe");
+
+        let mut exe_bytes = vec![0x90u8; 512];
+        exe_bytes[0] = b'M';
+        exe_bytes[1] = b'Z';
+        let mut mp4_bytes = vec![0u8, 0, 0, 24, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm'];
+        mp4_bytes.extend_from_slice(&[0xAB; 200]);
+
+        fs::write(&fake_exe, &exe_bytes).unwrap();
+        fs::write(&fake_mp4, &mp4_bytes).unwrap();
+
+        assert!(inspect_exe_trailer(&fake_exe).is_none());
+        let packed_len = pack_exe_with_trailer(&fake_exe, &fake_mp4, &packed_exe).unwrap();
+        assert_eq!(
+            packed_len,
+            (exe_bytes.len() + mp4_bytes.len()) as u64 + TRAILER_FOOTER_LEN
+        );
+        assert_eq!(
+            inspect_exe_trailer(&packed_exe),
+            Some((exe_bytes.len() as u64, mp4_bytes.len() as u64))
+        );
+
+        // Idempotent re-pack must not double-append trailer!
+        let repacked_len = pack_exe_with_trailer(&packed_exe, &fake_mp4, &packed_exe).unwrap();
+        assert_eq!(repacked_len, packed_len);
+
+        extract_trailer_to_file(&packed_exe, &extracted_mp4).unwrap();
+        assert_eq!(fs::read(&extracted_mp4).unwrap(), mp4_bytes);
+
+        let stripped_len = copy_exe_stripped(&packed_exe, &stripped_exe).unwrap();
+        assert_eq!(stripped_len, exe_bytes.len() as u64);
+        assert_eq!(fs::read(&stripped_exe).unwrap(), exe_bytes);
+        assert!(inspect_exe_trailer(&stripped_exe).is_none());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

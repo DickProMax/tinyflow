@@ -24,11 +24,12 @@ jobs:
       - name: Build single-binary release
         run: cargo build --release --locked
 
-      - name: Package release assets and SHA256SUMS
+      - name: Package release assets (PE self-extracting trailer) and SHA256SUMS
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target/x86_64-pc-windows-msvc/release/tinyflow.exe dist/tinyflow-x86_64-windows.exe
+          $p = Start-Process -FilePath ./target/x86_64-pc-windows-msvc/release/tinyflow.exe -ArgumentList @("--pack-trailer", "assets/default_sunset_waves_2k.mp4", "dist/tinyflow-x86_64-windows.exe") -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "pack-trailer failed with exit code $($p.ExitCode)" }
           Compress-Archive -Force -Path dist/tinyflow-x86_64-windows.exe, README.md -DestinationPath dist/tinyflow-x86_64-windows.zip
           $h1 = (Get-FileHash dist/tinyflow-x86_64-windows.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           $h2 = (Get-FileHash dist/tinyflow-x86_64-windows.zip -Algorithm SHA256).Hash.ToLowerInvariant()

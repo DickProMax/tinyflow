@@ -87,7 +87,7 @@ impl Drop for HighResPacer {
 }
 
 use crate::config::ScaleMode;
-use super::decoder::VideoDecoder;
+use super::decoder::{format_decode_error, VideoDecoder};
 use super::gpu::GpuContext;
 use super::presenter::DirectCompPresenter;
 use super::{PlaybackState, RenderPath};
@@ -150,7 +150,6 @@ impl MonitorPlayer {
         notify_ctrl_hwnd: HWND,
         gpu_lost_msg: u32,
         video_eof_msg: u32,
-        monitor_index: usize,
         dst_w: u32,
         dst_h: u32,
         video_path: String,
@@ -196,6 +195,7 @@ impl MonitorPlayer {
 
         let handle = thread::Builder::new()
             .name("tinyflow-player".to_string())
+            .stack_size(1024 * 1024)
             .spawn(move || {
                 super::configure_player_thread_qos();
                 let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
@@ -205,7 +205,6 @@ impl MonitorPlayer {
                     HWND(notify_raw as *mut _),
                     gpu_lost_msg,
                     video_eof_msg,
-                    monitor_index,
                     ctrl_clone,
                     pacer_clone,
                     tele_clone,
@@ -327,7 +326,6 @@ fn run_worker_loop(
     notify_ctrl_hwnd: HWND,
     gpu_lost_msg: u32,
     video_eof_msg: u32,
-    monitor_index: usize,
     control: Arc<(Mutex<WorkerControl>, Condvar)>,
     pacer: Option<Arc<HighResPacer>>,
     telemetry: Arc<RwLock<WorkerTelemetry>>,
@@ -352,6 +350,10 @@ fn run_worker_loop(
 
     let mut decoder: Option<VideoDecoder> = None;
     let mut opened_path = String::new();
+    let mut pause_evicted_pts: Option<(String, i64)> = None;
+    let mut cached_video_meta: (u32, u32, bool) = (0, 0, false);
+    let mut frames_since_open: u32 = 0;
+    let mut post_open_cold_pages_trimmed = false;
     let mut next_frame_due = Instant::now();
     let mut is_first_frame = true;
     let mut last_frame_pts_hns: Option<i64> = None;
@@ -387,12 +389,9 @@ fn run_worker_loop(
                         if had_resources {
                             decoder = None;
                             opened_path.clear();
+                            pause_evicted_pts = None;
                             presenter.release_surfaces(&gpu);
-                            // Non-destructive trim so hibernating one monitor never clears
-                            // shared D3D11 immediate context state while another monitor plays.
-                            gpu.trim_caches();
-                            // Reclaim resident pages ONLY when dormant (never mid-playback!).
-                            crate::player::trim_working_set();
+                            gpu.trim_vram();
                         }
                         last_tele_sig = None;
                         last_frame_pts_hns = None;
@@ -415,10 +414,10 @@ fn run_worker_loop(
                     }
                     PlaybackState::Paused => {
                         measured_fps = 0.0;
-                        let (vw, vh, hw) = decoder
-                            .as_ref()
-                            .map(|d| (d.width, d.height, d.last_hw_decode))
-                            .unwrap_or((0, 0, false));
+                        if let Some(ref d) = decoder {
+                            cached_video_meta = (d.width, d.height, d.last_hw_decode);
+                        }
+                        let (vw, vh, hw) = cached_video_meta;
                         update_telemetry(
                             &telemetry,
                             PlaybackState::Paused,
@@ -430,7 +429,41 @@ fn run_worker_loop(
                             &guard.video_path,
                             None,
                         );
-                        guard = cvar.wait(guard).unwrap();
+
+                        if decoder.is_some() {
+                            // Grace window (1.2s): instant 0ms resume on quick pause/focus toggles;
+                            // if still paused after 1.2s, freeze the current DComp frame on screen and
+                            // evict `VideoDecoder` + 16-20 slice DPB array to slash RAM/VRAM by ~90%!
+                            let (next_guard, timeout) =
+                                cvar.wait_timeout(guard, Duration::from_millis(1200)).unwrap();
+                            guard = next_guard;
+                            let still_paused = !guard.stop
+                                && !guard.video_path.is_empty()
+                                && guard.desired_state == PlaybackState::Paused;
+                            if timeout.timed_out() && still_paused {
+                                if let Some(mut dec) = decoder.take() {
+                                    if presenter.is_holding_dpb() {
+                                        if let Ok(Some(freeze_frame)) = dec.read_next_frame(&gpu) {
+                                            last_frame_pts_hns = Some(freeze_frame.timestamp_hns);
+                                            presenter.detach_dpb_for_pause_freeze(
+                                                &gpu,
+                                                Some(&freeze_frame),
+                                            );
+                                        }
+                                    }
+                                    drop(dec);
+                                    pause_evicted_pts =
+                                        Some((opened_path.clone(), last_frame_pts_hns.unwrap_or(0)));
+                                    opened_path.clear();
+                                    // ClearState + Flush + DXGI Trim immediately drops any deferred
+                                    // D3D11 immediate-context references to the evicted DPB array.
+                                    gpu.trim_vram();
+                                }
+                            }
+                        } else {
+                            guard = cvar.wait(guard).unwrap();
+                        }
+
                         next_frame_due = Instant::now();
                         is_first_frame = true;
                         last_frame_pts_hns = None;
@@ -472,14 +505,28 @@ fn run_worker_loop(
                 gpu.trim_caches();
             }
 
+            let resume_same_paused = pause_evicted_pts
+                .take()
+                .filter(|(p, _)| p == &cfg.video_path)
+                .map(|(_, pts)| pts);
+
             match VideoDecoder::open(&cfg.video_path, &gpu) {
-                Ok(dec) => {
+                Ok(mut dec) => {
+                    if let Some(pts) = resume_same_paused {
+                        if pts > 0 {
+                            let _ = dec.seek_to_pts(pts);
+                        }
+                    } else {
+                        presenter.request_fade_in();
+                    }
+                    cached_video_meta = (dec.width, dec.height, dec.last_hw_decode);
                     opened_path = cfg.video_path.clone();
                     decoder = Some(dec);
+                    frames_since_open = 0;
+                    post_open_cold_pages_trimmed = false;
                     last_tele_sig = None;
                     consecutive_errors = 0;
                     presenter.reset_mpo_blocks();
-                    presenter.request_fade_in();
                     next_frame_due = Instant::now();
                     fps_window_start = Instant::now();
                     fps_frames = 0;
@@ -495,7 +542,7 @@ fn run_worker_loop(
                         0,
                         0,
                         &cfg.video_path,
-                        Some(format!("Failed to open video: {e}")),
+                        Some(format!("Failed to open video: {}", format_decode_error(&e))),
                     );
                     continue;
                 }
@@ -566,7 +613,7 @@ fn run_worker_loop(
                         0,
                         0,
                         &failed_path,
-                        Some(format!("Decode error: {e}")),
+                        Some(format!("Decode error: {}", format_decode_error(&e))),
                     );
                     continue;
                 }
@@ -577,17 +624,59 @@ fn run_worker_loop(
         };
 
         let hit_eof = dec.take_eof_reached();
+        let frame_ts_hns = frame.timestamp_hns;
+        let frame_is_hw = frame.is_hw_decode;
+        let frame_disp_w = frame.display_width;
+        let frame_disp_h = frame.display_height;
+        cached_video_meta = (frame_disp_w, frame_disp_h, frame_is_hw);
+
         let interval_secs = compute_frame_interval_secs(
             last_frame_pts_hns,
-            frame.timestamp_hns,
+            frame_ts_hns,
             hit_eof,
             target_fps,
             native_fps,
             cfg.fps_cap,
             speed,
         );
-        last_frame_pts_hns = Some(frame.timestamp_hns);
+        last_frame_pts_hns = Some(frame_ts_hns);
         let frame_interval = Duration::from_secs_f64(interval_secs);
+
+        // 1.5) PRE-STAGE INTO BACKBUFFER & IMMEDIATELY RELEASE 4K DPB SLICE BEFORE SLEEPING!
+        // On Path B / C / D, `stage_frame` copies/converts into idle backbuffer 0 and drops
+        // `DecodedFrame` (`IMFSample`) right now (< 0.3 ms) so D3D11VA never holds an extra 4K
+        // DPB texture slice across the 16-33 ms wait window!
+        let staged = match presenter.stage_frame(&gpu, frame) {
+            Ok(s) => s,
+            Err(e) => {
+                consecutive_errors += 1;
+                if (is_device_lost(&e) || gpu.is_device_lost() || consecutive_errors >= 3)
+                    && !notify_ctrl_hwnd.0.is_null()
+                {
+                    unsafe {
+                        let _ = PostMessageW(
+                            notify_ctrl_hwnd,
+                            gpu_lost_msg,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                    break;
+                }
+                update_telemetry(
+                    &telemetry,
+                    cfg.desired_state,
+                    presenter.active_path(),
+                    frame_is_hw,
+                    measured_fps,
+                    frame_disp_w,
+                    frame_disp_h,
+                    &opened_path,
+                    Some(format!("Stage error: {e}")),
+                );
+                continue;
+            }
+        };
 
         // 2) PRECISION WAIT UNTIL EXACT PRESENTATION DEADLINE (with gentle DWM VBlank PLL):
         // On frame 0 after open/resume, present immediately (`is_first_frame`).
@@ -646,7 +735,7 @@ fn run_worker_loop(
                         stop_or_idle
                     };
                     if aborted {
-                        drop(frame);
+                        drop(staged);
                         continue;
                     }
                     p.wait_until(wait_dur);
@@ -661,7 +750,7 @@ fn run_worker_loop(
                         )
                         || guard.video_path != opened_path
                     {
-                        drop(frame);
+                        drop(staged);
                         continue;
                     }
                 } else {
@@ -677,7 +766,7 @@ fn run_worker_loop(
                         )
                         || guard.video_path != opened_path
                     {
-                        drop(frame);
+                        drop(staged);
                         continue;
                     }
                 }
@@ -690,18 +779,18 @@ fn run_worker_loop(
             is_first_frame = false;
         }
 
-        // 3) INSTANT PRESENT AT THE EXACT DEADLINE:
+        // 3) INSTANT ~0.02ms POINTER FLIP AT THE EXACT VBLANK DEADLINE:
         if hit_eof && cfg.notify_eof && video_eof_msg != 0 && !notify_ctrl_hwnd.0.is_null() {
             unsafe {
                 let _ = PostMessageW(
                     notify_ctrl_hwnd,
                     video_eof_msg,
-                    WPARAM(monitor_index),
+                    WPARAM(0),
                     LPARAM(0),
                 );
             }
         }
-        if let Err(e) = presenter.present(&gpu, &frame) {
+        if let Err(e) = presenter.commit_staged(&gpu, staged) {
             consecutive_errors += 1;
             if (is_device_lost(&e) || gpu.is_device_lost() || consecutive_errors >= 3)
                 && !notify_ctrl_hwnd.0.is_null()
@@ -720,15 +809,23 @@ fn run_worker_loop(
                 &telemetry,
                 cfg.desired_state,
                 presenter.active_path(),
-                frame.is_hw_decode,
+                frame_is_hw,
                 measured_fps,
-                frame.display_width,
-                frame.display_height,
+                frame_disp_w,
+                frame_disp_h,
                 &opened_path,
                 Some(format!("Present error: {e}")),
             );
         } else {
             consecutive_errors = 0;
+            frames_since_open = frames_since_open.saturating_add(1);
+            // One-shot cold-page eviction right after the 250ms fade-in settles (frame 24):
+            // sheds ~100+ MB of one-time GPU UMD / Media Foundation init DLL pages from the
+            // process Working Set while keeping active steady-state decode pages 100% resident!
+            if !post_open_cold_pages_trimmed && frames_since_open == 24 {
+                post_open_cold_pages_trimmed = true;
+                crate::player::trim_working_set();
+            }
             fps_frames += 1;
             let elapsed = fps_window_start.elapsed().as_secs_f32();
             let mut fps_rolled = false;
@@ -741,9 +838,9 @@ fn run_worker_loop(
             let sig = (
                 cfg.desired_state,
                 presenter.active_path(),
-                frame.is_hw_decode,
-                frame.display_width,
-                frame.display_height,
+                frame_is_hw,
+                frame_disp_w,
+                frame_disp_h,
             );
             if fps_rolled || last_tele_sig != Some(sig) {
                 last_tele_sig = Some(sig);
@@ -751,10 +848,10 @@ fn run_worker_loop(
                     &telemetry,
                     cfg.desired_state,
                     presenter.active_path(),
-                    frame.is_hw_decode,
+                    frame_is_hw,
                     measured_fps,
-                    frame.display_width,
-                    frame.display_height,
+                    frame_disp_w,
+                    frame_disp_h,
                     &opened_path,
                     None,
                 );

@@ -51,52 +51,40 @@ pub struct AppRules<'a> {
     pub ignore_occlusion: &'a [String],
 }
 
-/// Evaluates per-monitor occlusion using exact GDI HRGN region subtraction (`CombineRgn`),
-/// respecting Win11 DWM cloaked windows, invisible resize shadows, and per-app whitelist/blacklist.
-pub fn compute_per_monitor_occlusion(
-    monitors: &[MonitorDescriptor],
+/// Evaluates primary-monitor occlusion using zero-heap-allocation stack GDI `HRGN` subtraction
+/// (`CombineRgn`), respecting Win11 DWM cloaked windows, invisible resize shadows, and per-app rules.
+pub fn compute_primary_occlusion(
+    primary: &MonitorDescriptor,
     mode: OcclusionMode,
     ignore_hwnds: &[HWND],
     rules: &AppRules<'_>,
-) -> Vec<OcclusionResult> {
+) -> OcclusionResult {
     let exclusive_fs = is_exclusive_fullscreen_active(ignore_hwnds, rules.ignore_occlusion);
-    if monitors.is_empty() {
-        return Vec::new();
-    }
 
     if mode == OcclusionMode::Never && rules.force_hibernate.is_empty() {
-        return vec![
-            OcclusionResult {
-                occluded: false,
-                any_fullscreen: exclusive_fs,
-                force_hibernate: false,
-            };
-            monitors.len()
-        ];
+        return OcclusionResult {
+            occluded: false,
+            any_fullscreen: exclusive_fs,
+            force_hibernate: false,
+        };
     }
 
     struct EvalCtx<'a> {
-        monitors: &'a [MonitorDescriptor],
-        regions: Vec<RgnGuard>,
-        empty: Vec<bool>,
-        fullscreen: Vec<bool>,
+        mon: &'a MonitorDescriptor,
+        region: RgnGuard,
+        empty: bool,
+        fullscreen: bool,
         force_hibernate: bool,
         mode: OcclusionMode,
         ignore_hwnds: &'a [HWND],
         rules: &'a AppRules<'a>,
     }
 
-    let regions: Vec<RgnGuard> = monitors
-        .iter()
-        .map(|m| RgnGuard::from_rect(&m.work_rect))
-        .collect();
-    let count = monitors.len();
-
     let mut ctx = EvalCtx {
-        monitors,
-        regions,
-        empty: vec![false; count],
-        fullscreen: vec![exclusive_fs; count],
+        mon: primary,
+        region: RgnGuard::from_rect(&primary.work_rect),
+        empty: false,
+        fullscreen: false,
         force_hibernate: false,
         mode,
         ignore_hwnds,
@@ -111,7 +99,7 @@ pub fn compute_per_monitor_occlusion(
         }
         if ctx.mode != OcclusionMode::Never
             && ctx.rules.force_hibernate.is_empty()
-            && ctx.empty.iter().all(|&e| e)
+            && ctx.empty
         {
             return BOOL(0);
         }
@@ -133,7 +121,7 @@ pub fn compute_per_monitor_occlusion(
             }
         }
 
-        if ctx.mode == OcclusionMode::Never {
+        if ctx.mode == OcclusionMode::Never || ctx.empty {
             return BOOL(1);
         }
 
@@ -146,49 +134,43 @@ pub fn compute_per_monitor_occlusion(
             return BOOL(1);
         }
 
-        let zoomed = IsZoomed(hwnd).as_bool();
+        let mon = ctx.mon;
+        if !rects_intersect(&wrect, &mon.rect) {
+            return BOOL(1);
+        }
+
+        if wrect.left <= mon.rect.left + 2
+            && wrect.top <= mon.rect.top + 2
+            && wrect.right >= mon.rect.right - 2
+            && wrect.bottom >= mon.rect.bottom - 2
+        {
+            ctx.fullscreen = true;
+        }
+
+        if ctx.mode == OcclusionMode::MaximizedOnly {
+            let zoomed = IsZoomed(hwnd).as_bool();
+            let covers_work = wrect.left <= mon.work_rect.left + 8
+                && wrect.top <= mon.work_rect.top + 8
+                && wrect.right >= mon.work_rect.right - 8
+                && wrect.bottom >= mon.work_rect.bottom - 8;
+            if !zoomed && !covers_work {
+                return BOOL(1);
+            }
+        }
+
         let win_rgn = RgnGuard::from_rect(&wrect);
-
-        for i in 0..ctx.monitors.len() {
-            if ctx.empty[i] {
-                continue;
-            }
-            let mon = &ctx.monitors[i];
-            if !rects_intersect(&wrect, &mon.rect) {
-                continue;
-            }
-
-            if wrect.left <= mon.rect.left + 2
-                && wrect.top <= mon.rect.top + 2
-                && wrect.right >= mon.rect.right - 2
-                && wrect.bottom >= mon.rect.bottom - 2
-            {
-                ctx.fullscreen[i] = true;
-            }
-
-            if ctx.mode == OcclusionMode::MaximizedOnly {
-                let covers_work = wrect.left <= mon.work_rect.left + 8
-                    && wrect.top <= mon.work_rect.top + 8
-                    && wrect.right >= mon.work_rect.right - 8
-                    && wrect.bottom >= mon.work_rect.bottom - 8;
-                if !zoomed && !covers_work {
-                    continue;
-                }
-            }
-
-            let res = CombineRgn(ctx.regions[i].0, ctx.regions[i].0, win_rgn.0, RGN_DIFF);
-            if res == NULLREGION {
-                ctx.empty[i] = true;
-            } else {
-                let mut bbox = RECT::default();
-                let _ = GetRgnBox(ctx.regions[i].0, &mut bbox);
-                let rem_area = ((bbox.right - bbox.left).max(0) as i64)
-                    * ((bbox.bottom - bbox.top).max(0) as i64);
-                let work_area = ((mon.work_rect.right - mon.work_rect.left).max(1) as i64)
-                    * ((mon.work_rect.bottom - mon.work_rect.top).max(1) as i64);
-                if rem_area * 40 < work_area {
-                    ctx.empty[i] = true;
-                }
+        let res = CombineRgn(ctx.region.0, ctx.region.0, win_rgn.0, RGN_DIFF);
+        if res == NULLREGION {
+            ctx.empty = true;
+        } else {
+            let mut bbox = RECT::default();
+            let _ = GetRgnBox(ctx.region.0, &mut bbox);
+            let rem_area = ((bbox.right - bbox.left).max(0) as i64)
+                * ((bbox.bottom - bbox.top).max(0) as i64);
+            let work_area = ((mon.work_rect.right - mon.work_rect.left).max(1) as i64)
+                * ((mon.work_rect.bottom - mon.work_rect.top).max(1) as i64);
+            if rem_area * 40 < work_area {
+                ctx.empty = true;
             }
         }
 
@@ -199,13 +181,11 @@ pub fn compute_per_monitor_occlusion(
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
     }
 
-    (0..count)
-        .map(|i| OcclusionResult {
-            occluded: ctx.empty[i] || ctx.fullscreen[i] || ctx.force_hibernate,
-            any_fullscreen: ctx.fullscreen[i] || exclusive_fs,
-            force_hibernate: ctx.force_hibernate,
-        })
-        .collect()
+    OcclusionResult {
+        occluded: ctx.empty || ctx.fullscreen || ctx.force_hibernate,
+        any_fullscreen: ctx.fullscreen || exclusive_fs,
+        force_hibernate: ctx.force_hibernate,
+    }
 }
 
 /// Checks if Windows reports an active D3D fullscreen game or a borderless fullscreen foreground window.

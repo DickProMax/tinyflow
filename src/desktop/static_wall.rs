@@ -6,7 +6,6 @@ use std::sync::Mutex;
 use std::thread;
 
 use windows::core::{HSTRING, Interface, PCWSTR, PWSTR};
-use windows::Win32::Foundation::RECT;
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer, IMFAttributes, IMFMediaType, IMFSample, MFCreateAttributes, MFCreateMediaType,
     MFCreateSourceReaderFromURL, MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_RGB32,
@@ -26,14 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER,
 };
 
-use crate::config::{AppConfig, MultiMonitorMode, ScaleMode};
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StaticSyncTarget {
-    /// `None` applies globally to all monitors; `Some(rect)` targets the matching monitor in Independent mode.
-    pub monitor_rect: Option<(i32, i32, i32, i32)>,
-    pub video_path: String,
-}
+use crate::config::{AppConfig, ScaleMode};
 
 /// Reads the user's current Windows static desktop wallpaper and position so TinyFlow can
 /// cleanly restore it if the user disables static sync or uninstalls the app.
@@ -118,43 +110,35 @@ pub fn restore_original_wallpaper_blocking(original_path: &str, original_pos: i3
 static SYNC_GEN: AtomicU64 = AtomicU64::new(0);
 static SYNC_LOCK: Mutex<()> = Mutex::new(());
 
-/// Asynchronously extracts frame 0 of each target video into a standard 24-bit BMP and sets it
-/// as the underlying Windows static desktop wallpaper (global for Clone, or per-monitor
-/// via `IDesktopWallpaper` in Independent mode) so Hibernate / sleep-wake / exit never flashes.
+/// Asynchronously extracts frame 0 of `video_path` into a standard 24-bit BMP and sets it
+/// as the underlying Windows static desktop wallpaper so Hibernate / sleep-wake / exit never flashes.
 /// Serialized with a generation counter so rapid wallpaper switching skips stale jobs cleanly.
-pub fn sync_first_frames_async(
-    targets: Vec<StaticSyncTarget>,
-    scale_mode: ScaleMode,
-    multi_mode: MultiMonitorMode,
-) {
-    if targets.is_empty() {
+pub fn sync_first_frame_async(video_path: String, scale_mode: ScaleMode) {
+    if video_path.is_empty() {
         return;
     }
     let my_gen = SYNC_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     thread::Builder::new()
         .name("tinyflow-static-sync".to_string())
+        .stack_size(256 * 1024)
         .spawn(move || {
             let Ok(_guard) = SYNC_LOCK.lock() else {
                 return;
             };
             if SYNC_GEN.load(Ordering::Acquire) != my_gen {
                 return;
-            }
-            let _ = sync_first_frames_blocking(&targets, scale_mode, multi_mode);
+            };
+            let _ = sync_first_frame_blocking(&video_path, scale_mode);
         })
         .ok();
 }
 
-fn sync_first_frames_blocking(
-    targets: &[StaticSyncTarget],
-    scale_mode: ScaleMode,
-    multi_mode: MultiMonitorMode,
-) -> Result<(), String> {
+fn sync_first_frame_blocking(video_path: &str, scale_mode: ScaleMode) -> Result<(), String> {
     unsafe {
         let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
         let mf_ok = MFStartup(MF_VERSION, MFSTARTUP_LITE).is_ok();
         let res = if mf_ok {
-            let r = extract_and_apply_all(targets, scale_mode, multi_mode);
+            let r = extract_and_apply(video_path, scale_mode);
             let _ = MFShutdown();
             r
         } else {
@@ -168,11 +152,10 @@ fn sync_first_frames_blocking(
     }
 }
 
-unsafe fn extract_and_apply_all(
-    targets: &[StaticSyncTarget],
-    scale_mode: ScaleMode,
-    multi_mode: MultiMonitorMode,
-) -> Result<(), String> {
+unsafe fn extract_and_apply(video_path: &str, scale_mode: ScaleMode) -> Result<(), String> {
+    if video_path.is_empty() || !Path::new(video_path).exists() {
+        return Ok(());
+    }
     let pos = match scale_mode {
         ScaleMode::Cover => DWPOS_FILL,
         ScaleMode::Contain => DWPOS_FIT,
@@ -184,59 +167,8 @@ unsafe fn extract_and_apply_all(
         let _ = dw.SetPosition(pos);
     }
 
-    // Per-monitor independent sync when multiple monitors have distinct videos
-    if multi_mode == MultiMonitorMode::Independent
-        && targets.iter().all(|t| t.monitor_rect.is_some())
-    {
-        if let Some(ref dw) = dw {
-            let count = dw.GetMonitorDevicePathCount().unwrap_or(0);
-            let mut dw_monitors: Vec<(String, RECT)> = Vec::new();
-            for i in 0..count {
-                if let Ok(pw) = dw.GetMonitorDevicePathAt(i) {
-                    let id = pwstr_to_string_and_free(pw);
-                    let id_h = HSTRING::from(&id);
-                    if let Ok(rc) = dw.GetMonitorRECT(&id_h) {
-                        dw_monitors.push((id, rc));
-                    }
-                }
-            }
-
-            if !dw_monitors.is_empty() {
-                for (idx, target) in targets.iter().enumerate() {
-                    if target.video_path.is_empty() || !Path::new(&target.video_path).exists() {
-                        continue;
-                    }
-                    let Some((l, t, r, b)) = target.monitor_rect else {
-                        continue;
-                    };
-                    let Some((mon_id, _)) = dw_monitors
-                        .iter()
-                        .find(|(_, rc)| rc.left == l && rc.top == t && rc.right == r && rc.bottom == b)
-                    else {
-                        continue;
-                    };
-                    let bmp_path =
-                        AppConfig::config_dir().join(format!("static_fallback_{}.bmp", idx));
-                    if extract_first_frame_bmp(&target.video_path, &bmp_path).is_ok() {
-                        let id_h = HSTRING::from(mon_id);
-                        let bmp_h = HSTRING::from(bmp_path.as_os_str());
-                        let _ = dw.SetWallpaper(&id_h, &bmp_h);
-                    }
-                }
-                return Ok(());
-            }
-        }
-    }
-
-    // Global sync (Clone / single-monitor / fallback)
-    let Some(first) = targets
-        .iter()
-        .find(|t| !t.video_path.is_empty() && Path::new(&t.video_path).exists())
-    else {
-        return Ok(());
-    };
     let bmp_path = AppConfig::config_dir().join("static_fallback.bmp");
-    extract_first_frame_bmp(&first.video_path, &bmp_path)?;
+    extract_first_frame_bmp(video_path, &bmp_path)?;
 
     let bmp_h = HSTRING::from(bmp_path.as_os_str());
     let applied = if let Some(ref dw) = dw {

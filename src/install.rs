@@ -83,7 +83,9 @@ pub fn detect_install_status() -> InstallStatus {
 }
 
 /// Installs TinyFlow into `%LOCALAPPDATA%\TinyFlow\tinyflow.exe` (no admin UAC required),
-/// creates Start Menu shortcuts, and registers a standard Windows 11 Uninstall entry.
+/// extracts the self-extracting 2K default wallpaper trailer first, strips the 26.9 MB overlay
+/// so the resident installed binary is `~1.1 MB`, creates Start Menu shortcuts, and registers
+/// a standard Windows 11 Uninstall entry.
 pub fn install_self(enable_autostart: bool, relaunch_daemon: bool) -> Result<PathBuf, String> {
     let dir = install_dir();
     let target = installed_exe_path();
@@ -91,22 +93,25 @@ pub fn install_self(enable_autostart: bool, relaunch_daemon: bool) -> Result<Pat
 
     fs::create_dir_all(&dir).map_err(|e| format!("无法创建安装目录: {e}"))?;
 
+    // Extract default 2K wallpaper from PE trailer BEFORE stripping the installed executable!
+    let _ = AppConfig::ensure_default_wallpaper_file();
+
+    let old_target = dir.join("tinyflow.exe.old");
     if !same_path(&current, &target) {
         // Gracefully stop any running installed daemon before overwriting the binary.
         let _ = ipc::send_command("QUIT");
         std::thread::sleep(std::time::Duration::from_millis(350));
 
         // Clean up any leftover `.exe.old` from a prior live upgrade.
-        let old_target = dir.join("tinyflow.exe.old");
         let _ = fs::remove_file(&old_target);
 
-        // Retry copy briefly in case the exiting daemon is still releasing its file lock;
+        // Retry stripped copy briefly in case the exiting daemon is still releasing its file lock;
         // if an open `--settings` window still holds a lock on `target`, rename it to `.exe.old`
         // (allowed by NTFS on running executables) so in-place upgrade succeeds cleanly!
         let mut last_err = String::new();
         let mut copied = false;
         for attempt in 0..8 {
-            match fs::copy(&current, &target) {
+            match crate::config::copy_exe_stripped(&current, &target) {
                 Ok(_) => {
                     copied = true;
                     break;
@@ -122,6 +127,17 @@ pub fn install_self(enable_autostart: bool, relaunch_daemon: bool) -> Result<Pat
         }
         if !copied {
             return Err(format!("写入 {} 失败: {}", target.display(), last_err));
+        }
+    } else if crate::config::inspect_exe_trailer(&target).is_some() {
+        // User placed the full self-extracting binary directly into `%LOCALAPPDATA%\TinyFlow`
+        // and ran `--install`: strip the 26.9 MB trailer in-place via NTFS live rename!
+        let _ = fs::remove_file(&old_target);
+        if fs::rename(&target, &old_target).is_ok() {
+            if crate::config::copy_exe_stripped(&old_target, &target).is_err() {
+                let _ = fs::rename(&old_target, &target);
+            } else {
+                let _ = fs::remove_file(&old_target);
+            }
         }
     }
 

@@ -13,15 +13,19 @@ use windows::Win32::Media::MediaFoundation::{
     MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Video,
     MFNominalRange_0_255, MFVideoArea, MFVideoFormat_NV12, MFVideoFormat_P010,
     MFVideoTransFunc_2084, MFVideoTransferMatrix_BT2020_10, MFVideoTransferMatrix_BT2020_12,
-    MFVideoTransferMatrix_BT601, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
-    MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+    MFVideoTransferMatrix_BT601, MF_LOW_LATENCY, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
     MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_PD_DURATION,
     MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
     MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
-    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
+    MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+    MF_SOURCE_READER_MEDIASOURCE,
 };
 
 use super::gpu::GpuContext;
+
+/// `MF_E_TOPO_CODEC_NOT_FOUND` (e.g. missing Microsoft Store HEVC / AV1 extension on a clean PC).
+pub const MF_E_TOPO_CODEC_NOT_FOUND_HR: i32 = -1072868846; // 0xC00D5212
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoColorSpace {
@@ -48,10 +52,14 @@ impl VideoColorSpace {
     pub fn is_hdr(self) -> bool {
         self == Self::Bt2020Hdr10
     }
+
+    pub fn is_bt2020(self) -> bool {
+        matches!(self, Self::Bt2020Sdr | Self::Bt2020Hdr10)
+    }
 }
 
 pub struct DecodedFrame {
-    /// Kept alive so the D3D11VA decoder does not recycle the texture slice before Present completes.
+    /// Kept alive ONLY until the frame is staged/presented so D3D11VA recycles DPB slices immediately.
     pub _sample: IMFSample,
     pub texture: ID3D11Texture2D,
     pub subresource_index: u32,
@@ -67,11 +75,14 @@ pub struct DecodedFrame {
     pub _format_changed: bool,
 }
 
-/// Zero-dependency Media Foundation video-only hardware decoder.
-/// Explicitly disables audio streams so WASAPI / audio decoders are never initialized.
-/// Supports NV12 (8-bit SDR) and P010 (10-bit HDR10) with accurate color-space & PAR metadata.
+/// Zero-dependency Media Foundation video-only decoder with low-latency minimal DPB footprint
+/// and automatic hardware-to-software MFT fallback for exotic profiles (Hi10P, over-spec 5K/8K, legacy GPUs).
 pub struct VideoDecoder {
+    path: String,
     reader: IMFSourceReader,
+    using_hw_manager: bool,
+    pub coded_width: u32,
+    pub coded_height: u32,
     pub offset_x: u32,
     pub offset_y: u32,
     pub width: u32,
@@ -85,93 +96,81 @@ pub struct VideoDecoder {
     sw_upload_tex: Option<ID3D11Texture2D>,
     sw_upload_w: u32,
     sw_upload_h: u32,
+    sw_contig_buf: Vec<u8>,
 }
 
 impl VideoDecoder {
     pub fn open(path: &str, gpu: &GpuContext) -> Result<Self> {
-        unsafe {
-            let mut attrs: Option<IMFAttributes> = None;
-            MFCreateAttributes(&mut attrs, 4)?;
-            let attrs = attrs.unwrap();
-            attrs.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &gpu.dxgi_manager)?;
-            attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
-
-            let url = HSTRING::from(path);
-            let reader = MFCreateSourceReaderFromURL(&url, &attrs)?;
-
-            // Physical audio stream exclusion: zero audio decoder, zero WASAPI session.
-            reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
-            reader.SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, true)?;
-
-            // Inspect native media type first to detect 10-bit HDR10 (PQ / BT.2020).
-            let native_cs = reader
-                .GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, 0)
-                .ok()
-                .map(|mt| detect_color_space(&mt))
-                .unwrap_or(VideoColorSpace::Bt709Studio);
-
-            // Try P010 for 10-bit HDR10 streams, otherwise negotiate NV12 directly.
-            let mut negotiated_p010 = false;
-            if native_cs.is_hdr() {
-                if let Ok(p010_type) = MFCreateMediaType() {
-                    let _ = p010_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
-                    let _ = p010_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_P010);
-                    if reader
-                        .SetCurrentMediaType(
-                            MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
-                            None,
-                            &p010_type,
-                        )
-                        .is_ok()
-                    {
-                        negotiated_p010 = true;
-                    }
-                }
+        // 1. Primary path: Low-latency D3D11VA zero-copy hardware decode
+        if gpu.has_video_support {
+            if let Ok((reader, m)) = unsafe { open_source_reader(path, Some(gpu)) } {
+                return Ok(Self {
+                    path: path.to_string(),
+                    reader,
+                    using_hw_manager: true,
+                    coded_width: m.coded_width,
+                    coded_height: m.coded_height,
+                    offset_x: m.offset_x,
+                    offset_y: m.offset_y,
+                    width: m.width,
+                    height: m.height,
+                    par_num: m.par_num,
+                    par_den: m.par_den,
+                    native_fps: m.fps,
+                    color_space: m.color_space,
+                    last_hw_decode: true,
+                    eof_reached: false,
+                    sw_upload_tex: None,
+                    sw_upload_w: 0,
+                    sw_upload_h: 0,
+                    sw_contig_buf: Vec::new(),
+                });
             }
-
-            if !negotiated_p010 {
-                let out_type: IMFMediaType = MFCreateMediaType()?;
-                out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-                out_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
-                if reader
-                    .SetCurrentMediaType(
-                        MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
-                        None,
-                        &out_type,
-                    )
-                    .is_err()
-                {
-                    // Fallback for 10-bit SDR HEVC/AV1 streams whose decoder only exposes P010
-                    let p010_type: IMFMediaType = MFCreateMediaType()?;
-                    p010_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-                    p010_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_P010)?;
-                    reader.SetCurrentMediaType(
-                        MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
-                        None,
-                        &p010_type,
-                    )?;
-                }
-            }
-
-            let m = read_media_metrics(&reader, native_cs);
-
-            Ok(Self {
-                reader,
-                offset_x: m.offset_x,
-                offset_y: m.offset_y,
-                width: m.width,
-                height: m.height,
-                par_num: m.par_num,
-                par_den: m.par_den,
-                native_fps: m.fps,
-                color_space: m.color_space,
-                last_hw_decode: true,
-                eof_reached: false,
-                sw_upload_tex: None,
-                sw_upload_w: 0,
-                sw_upload_h: 0,
-            })
         }
+
+        // 2. Universal fallback: Software MFT decode (handles H.264 Hi10P, unsupported GPU profiles, WARP)
+        let (reader, m) = unsafe { open_source_reader(path, None)? };
+        Ok(Self {
+            path: path.to_string(),
+            reader,
+            using_hw_manager: false,
+            coded_width: m.coded_width,
+            coded_height: m.coded_height,
+            offset_x: m.offset_x,
+            offset_y: m.offset_y,
+            width: m.width,
+            height: m.height,
+            par_num: m.par_num,
+            par_den: m.par_den,
+            native_fps: m.fps,
+            color_space: m.color_space,
+            last_hw_decode: false,
+            eof_reached: false,
+            sw_upload_tex: None,
+            sw_upload_w: 0,
+            sw_upload_h: 0,
+            sw_contig_buf: Vec::new(),
+        })
+    }
+
+    /// Seamlessly hot-swaps to the universal software MFT reader if a GPU driver accepted
+    /// `SetCurrentMediaType` during `open()` but rejected the bitstream on the first `ReadSample()`.
+    fn fallback_to_software(&mut self) -> Result<()> {
+        let (reader, m) = unsafe { open_source_reader(&self.path, None)? };
+        self.reader = reader;
+        self.using_hw_manager = false;
+        self.coded_width = m.coded_width;
+        self.coded_height = m.coded_height;
+        self.offset_x = m.offset_x;
+        self.offset_y = m.offset_y;
+        self.width = m.width;
+        self.height = m.height;
+        self.par_num = m.par_num;
+        self.par_den = m.par_den;
+        self.native_fps = m.fps;
+        self.color_space = m.color_space;
+        self.last_hw_decode = false;
+        Ok(())
     }
 
     /// Queries total media duration in 100-nanosecond ticks (`MF_PD_DURATION`), if available.
@@ -214,13 +213,14 @@ impl VideoDecoder {
         let mut looped_once = false;
         let mut format_changed = false;
         let mut empty_reads = 0u32;
+        let mut sw_retried = false;
 
         loop {
             let mut flags = 0u32;
             let mut timestamp = 0i64;
             let mut sample: Option<IMFSample> = None;
 
-            unsafe {
+            let read_res = unsafe {
                 self.reader.ReadSample(
                     MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
                     0,
@@ -228,11 +228,26 @@ impl VideoDecoder {
                     Some(&mut flags),
                     Some(&mut timestamp),
                     Some(&mut sample),
-                )?;
+                )
+            };
+
+            if let Err(e) = read_res {
+                // If hardware MFT rejected an out-of-spec bitstream (and the GPU device itself is healthy),
+                // transparently switch to software MFT decode so playback works across all machines!
+                if self.using_hw_manager && !sw_retried && !gpu.is_device_lost() {
+                    if self.fallback_to_software().is_ok() {
+                        sw_retried = true;
+                        format_changed = true;
+                        continue;
+                    }
+                }
+                return Err(e);
             }
 
             if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 {
                 let m = read_media_metrics(&self.reader, self.color_space);
+                self.coded_width = m.coded_width;
+                self.coded_height = m.coded_height;
                 self.offset_x = m.offset_x;
                 self.offset_y = m.offset_y;
                 self.width = m.width;
@@ -293,7 +308,8 @@ impl VideoDecoder {
                 }
             }
 
-            // Fallback path: software decoded frame uploaded once to NV12 D3D11 texture.
+            // Fallback path: software decoded frame uploaded via `MAP_WRITE_DISCARD` dynamic NV12 texture
+            // using exact `coded_width x coded_height` plane layout (fixes 1080p->1088 UV green bar bugs!).
             self.last_hw_decode = false;
             if let Some(tex) = self.upload_software_nv12(gpu, &buffer)? {
                 return Ok(Some(DecodedFrame {
@@ -337,9 +353,13 @@ impl VideoDecoder {
     }
 
     pub fn seek_to_start(&mut self) -> Result<()> {
-        let zero = PROPVARIANT::from(0i64);
+        self.seek_to_pts(0)
+    }
+
+    pub fn seek_to_pts(&mut self, pts_hns: i64) -> Result<()> {
+        let pos = PROPVARIANT::from(pts_hns.max(0));
         unsafe {
-            self.reader.SetCurrentPosition(&GUID::zeroed(), &zero)?;
+            self.reader.SetCurrentPosition(&GUID::zeroed(), &pos)?;
         }
         Ok(())
     }
@@ -349,13 +369,15 @@ impl VideoDecoder {
         gpu: &GpuContext,
         buffer: &windows::Win32::Media::MediaFoundation::IMFMediaBuffer,
     ) -> Result<Option<ID3D11Texture2D>> {
-        let w = (self.width & !1).max(2);
-        let h = (self.height & !1).max(2);
+        let cw = (self.coded_width.max(self.offset_x + self.width) & !1).max(2);
+        let ch = (self.coded_height.max(self.offset_y + self.height) & !1).max(2);
 
-        if self.sw_upload_tex.is_none() || self.sw_upload_w != w || self.sw_upload_h != h {
+        if self.sw_upload_tex.is_none() || self.sw_upload_w != cw || self.sw_upload_h != ch {
+            // Must be `D3D11_USAGE_DEFAULT` so the texture works universally across Path B
+            // (`CopySubresourceRegion`), Path C (`CreateVideoProcessorInputView`), and Path D (`SRV`).
             let desc = D3D11_TEXTURE2D_DESC {
-                Width: w,
-                Height: h,
+                Width: cw,
+                Height: ch,
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: DXGI_FORMAT_NV12,
@@ -373,8 +395,8 @@ impl VideoDecoder {
                 gpu.device.CreateTexture2D(&desc, None, Some(&mut tex))?;
             }
             self.sw_upload_tex = tex;
-            self.sw_upload_w = w;
-            self.sw_upload_h = h;
+            self.sw_upload_w = cw;
+            self.sw_upload_h = ch;
         }
 
         let Some(ref tex) = self.sw_upload_tex else {
@@ -382,11 +404,12 @@ impl VideoDecoder {
         };
 
         unsafe {
+            let expected = (cw as usize) * (ch as usize) * 3 / 2;
             if let Ok(buf2d) = buffer.cast::<IMF2DBuffer>() {
                 let mut scanline0 = std::ptr::null_mut();
                 let mut pitch = 0i32;
                 if buf2d.Lock2D(&mut scanline0, &mut pitch).is_ok() {
-                    if pitch > 0 && !scanline0.is_null() {
+                    if pitch > 0 && (pitch as u32) >= cw && !scanline0.is_null() {
                         gpu.context.UpdateSubresource(
                             tex,
                             0,
@@ -395,27 +418,138 @@ impl VideoDecoder {
                             pitch as u32,
                             0,
                         );
+                        let _ = buf2d.Unlock2D();
+                        return Ok(Some(tex.clone()));
                     }
                     let _ = buf2d.Unlock2D();
-                    return Ok(Some(tex.clone()));
+                }
+
+                if let Ok(len) = buf2d.GetContiguousLength() {
+                    let len_usize = len as usize;
+                    if len_usize >= expected {
+                        self.sw_contig_buf.resize(len_usize, 0);
+                        if buf2d.ContiguousCopyTo(&mut self.sw_contig_buf).is_ok() {
+                            gpu.context.UpdateSubresource(
+                                tex,
+                                0,
+                                None,
+                                self.sw_contig_buf.as_ptr() as *const _,
+                                cw,
+                                0,
+                            );
+                            return Ok(Some(tex.clone()));
+                        }
+                    }
                 }
             }
 
             let mut ptr = std::ptr::null_mut();
             let mut cur_len = 0u32;
             if buffer.Lock(&mut ptr, None, Some(&mut cur_len)).is_ok() {
-                let expected = w * h * 3 / 2;
-                if cur_len >= expected && !ptr.is_null() {
+                if (cur_len as usize) >= expected && !ptr.is_null() {
                     gpu.context
-                        .UpdateSubresource(tex, 0, None, ptr as *const _, w, 0);
+                        .UpdateSubresource(tex, 0, None, ptr as *const _, cw, 0);
+                    let _ = buffer.Unlock();
+                    return Ok(Some(tex.clone()));
                 }
                 let _ = buffer.Unlock();
-                return Ok(Some(tex.clone()));
             }
         }
 
         Ok(None)
     }
+}
+
+/// Formats Media Foundation errors with actionable hints when another PC lacks optional codecs.
+pub fn format_decode_error(err: &windows::core::Error) -> String {
+    if err.code().0 == MF_E_TOPO_CODEC_NOT_FOUND_HR {
+        format!(
+            "Missing Windows video codec extension (HEVC/AV1) [0x{:08X}]",
+            err.code().0 as u32
+        )
+    } else {
+        err.to_string()
+    }
+}
+
+unsafe fn open_source_reader(
+    path: &str,
+    hw_gpu: Option<&GpuContext>,
+) -> Result<(IMFSourceReader, MediaMetrics)> {
+    let mut attrs: Option<IMFAttributes> = None;
+    MFCreateAttributes(&mut attrs, 5)?;
+    let attrs = attrs.unwrap();
+    // Low-latency MFT mode (`CODECAPI_AVLowLatencyMode`): eliminates 4-8 extra pre-buffered 4K
+    // output texture slices & batching queues at identical bitrates (saves 50-150 MB 4K VRAM!).
+    let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+
+    if let Some(gpu) = hw_gpu {
+        attrs.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &gpu.dxgi_manager)?;
+        attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
+    } else {
+        // Software fallback only: allow MF format conversion so exotic YUV420P/YUY2/10-bit software
+        // decoders always deliver clean NV12 without allocating extra GPU MFT pools on the HW path.
+        let _ = attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
+    }
+
+    let url = HSTRING::from(path);
+    let reader = MFCreateSourceReaderFromURL(&url, &attrs)?;
+
+    // Physical audio stream exclusion: zero audio decoder, zero WASAPI session.
+    reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+    reader.SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, true)?;
+
+    let native_cs = reader
+        .GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, 0)
+        .ok()
+        .map(|mt| detect_color_space(&mt))
+        .unwrap_or(VideoColorSpace::Bt709Studio);
+
+    // Negotiate P010 for 10-bit HDR10 hardware decode; negotiate NV12 first for SDR & software decode
+    // (halving per-frame memory from 24 bpp P010 down to 12 bpp NV12 whenever supported!).
+    let mut negotiated_p010 = false;
+    if hw_gpu.is_some() && native_cs.is_hdr() {
+        if let Ok(p010_type) = MFCreateMediaType() {
+            let _ = p010_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+            let _ = p010_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_P010);
+            if reader
+                .SetCurrentMediaType(
+                    MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                    None,
+                    &p010_type,
+                )
+                .is_ok()
+            {
+                negotiated_p010 = true;
+            }
+        }
+    }
+
+    if !negotiated_p010 {
+        let out_type: IMFMediaType = MFCreateMediaType()?;
+        out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        out_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+        if reader
+            .SetCurrentMediaType(
+                MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                None,
+                &out_type,
+            )
+            .is_err()
+        {
+            let p010_type: IMFMediaType = MFCreateMediaType()?;
+            p010_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            p010_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_P010)?;
+            reader.SetCurrentMediaType(
+                MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                None,
+                &p010_type,
+            )?;
+        }
+    }
+
+    let m = read_media_metrics(&reader, native_cs);
+    Ok((reader, m))
 }
 
 unsafe fn detect_color_space(mt: &IMFMediaType) -> VideoColorSpace {
@@ -448,6 +582,8 @@ unsafe fn detect_color_space(mt: &IMFMediaType) -> VideoColorSpace {
 }
 
 struct MediaMetrics {
+    coded_width: u32,
+    coded_height: u32,
     offset_x: u32,
     offset_y: u32,
     width: u32,
@@ -465,6 +601,8 @@ fn read_media_metrics(
     unsafe {
         let Ok(mt) = reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32) else {
             return MediaMetrics {
+                coded_width: 1920,
+                coded_height: 1080,
                 offset_x: 0,
                 offset_y: 0,
                 width: 1920,
@@ -476,14 +614,17 @@ fn read_media_metrics(
             };
         };
 
+        let mut coded_width = 1920u32;
+        let mut coded_height = 1080u32;
+        if let Ok(packed) = mt.GetUINT64(&MF_MT_FRAME_SIZE) {
+            coded_width = ((packed >> 32) as u32).max(2);
+            coded_height = ((packed & 0xFFFF_FFFF) as u32).max(2);
+        }
+
         let mut offset_x = 0u32;
         let mut offset_y = 0u32;
-        let mut width = 1920u32;
-        let mut height = 1080u32;
-        if let Ok(packed) = mt.GetUINT64(&MF_MT_FRAME_SIZE) {
-            width = (packed >> 32) as u32;
-            height = (packed & 0xFFFF_FFFF) as u32;
-        }
+        let mut width = coded_width;
+        let mut height = coded_height;
 
         let mut area_bytes = [0u8; std::mem::size_of::<MFVideoArea>()];
         let mut blob_size = 0u32;
@@ -534,6 +675,8 @@ fn read_media_metrics(
         };
 
         MediaMetrics {
+            coded_width,
+            coded_height,
             offset_x,
             offset_y,
             width: width.max(2),

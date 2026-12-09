@@ -29,13 +29,9 @@ pub enum IpcCommand {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MonitorStatusSnapshot {
-    pub index: usize,
     pub device_name: String,
-    pub left: i32,
-    pub top: i32,
     pub width: i32,
     pub height: i32,
-    pub is_primary: bool,
     pub state: String,
     pub render_path: String,
     pub hw_decode: bool,
@@ -55,14 +51,15 @@ pub struct DaemonTelemetry {
     pub eco_qos_active: bool,
     pub manual_paused: bool,
     pub working_set_mb: f32,
+    pub vram_mb: f32,
     pub usage_seconds: u64,
-    pub monitors: Vec<MonitorStatusSnapshot>,
+    pub primary: Option<MonitorStatusSnapshot>,
 }
 
 impl DaemonTelemetry {
     /// Compact line-based serialization (zero serde/json dependency).
     pub fn serialize(&self) -> String {
-        let mut s = String::with_capacity(512);
+        let mut s = String::with_capacity(384);
         s.push_str(&format!("topology={}\n", sanitize(&self.topology)));
         s.push_str(&format!("adapter={}\n", sanitize(&self.adapter_name)));
         s.push_str(&format!("low_power_gpu={}\n", self.is_low_power_gpu as u8));
@@ -71,17 +68,14 @@ impl DaemonTelemetry {
         s.push_str(&format!("eco_qos={}\n", self.eco_qos_active as u8));
         s.push_str(&format!("manual_paused={}\n", self.manual_paused as u8));
         s.push_str(&format!("mem_mb={:.1}\n", self.working_set_mb));
+        s.push_str(&format!("vram_mb={:.1}\n", self.vram_mb));
         s.push_str(&format!("usage_secs={}\n", self.usage_seconds));
-        for m in &self.monitors {
+        if let Some(ref m) = self.primary {
             s.push_str(&format!(
-                "mon={}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:.1}|{}|{}|{}\n",
-                m.index,
+                "mon={}|{}|{}|{}|{}|{}|{:.1}|{}|{}|{}\n",
                 sanitize(&m.device_name),
-                m.left,
-                m.top,
                 m.width,
                 m.height,
-                m.is_primary as u8,
                 sanitize(&m.state),
                 sanitize(&m.render_path),
                 m.hw_decode as u8,
@@ -109,25 +103,22 @@ impl DaemonTelemetry {
                 "eco_qos" => t.eco_qos_active = v == "1",
                 "manual_paused" => t.manual_paused = v == "1",
                 "mem_mb" => t.working_set_mb = v.parse().unwrap_or(0.0),
+                "vram_mb" => t.vram_mb = v.parse().unwrap_or(0.0),
                 "usage_secs" => t.usage_seconds = v.parse().unwrap_or(0),
                 "mon" => {
-                    let parts: Vec<&str> = v.splitn(14, '|').collect();
-                    if parts.len() == 14 {
-                        t.monitors.push(MonitorStatusSnapshot {
-                            index: parts[0].parse().unwrap_or(0),
-                            device_name: parts[1].to_string(),
-                            left: parts[2].parse().unwrap_or(0),
-                            top: parts[3].parse().unwrap_or(0),
-                            width: parts[4].parse().unwrap_or(0),
-                            height: parts[5].parse().unwrap_or(0),
-                            is_primary: parts[6] == "1",
-                            state: parts[7].to_string(),
-                            render_path: parts[8].to_string(),
-                            hw_decode: parts[9] == "1",
-                            fps: parts[10].parse().unwrap_or(0.0),
-                            video_w: parts[11].parse().unwrap_or(0),
-                            video_h: parts[12].parse().unwrap_or(0),
-                            video_path: parts[13].to_string(),
+                    let parts: Vec<&str> = v.splitn(10, '|').collect();
+                    if parts.len() == 10 {
+                        t.primary = Some(MonitorStatusSnapshot {
+                            device_name: parts[0].to_string(),
+                            width: parts[1].parse().unwrap_or(0),
+                            height: parts[2].parse().unwrap_or(0),
+                            state: parts[3].to_string(),
+                            render_path: parts[4].to_string(),
+                            hw_decode: parts[5] == "1",
+                            fps: parts[6].parse().unwrap_or(0.0),
+                            video_w: parts[7].parse().unwrap_or(0),
+                            video_h: parts[8].parse().unwrap_or(0),
+                            video_path: parts[9].to_string(),
                         });
                     }
                 }
@@ -155,6 +146,7 @@ pub fn spawn_ipc_server(
 ) {
     thread::Builder::new()
         .name("tinyflow-ipc".to_string())
+        .stack_size(256 * 1024)
         .spawn(move || unsafe {
             let mut pipe = INVALID_HANDLE_VALUE;
             loop {
@@ -315,15 +307,12 @@ mod tests {
             eco_qos_active: true,
             manual_paused: false,
             working_set_mb: 24.5,
+            vram_mb: 18.2,
             usage_seconds: 3725,
-            monitors: vec![MonitorStatusSnapshot {
-                index: 0,
+            primary: Some(MonitorStatusSnapshot {
                 device_name: r"\\.\DISPLAY1".to_string(),
-                left: 0,
-                top: 0,
                 width: 2560,
                 height: 1600,
-                is_primary: true,
                 state: "Active".to_string(),
                 render_path: "MPO DecodeSwapChain (Zero-Copy)".to_string(),
                 hw_decode: true,
@@ -331,7 +320,7 @@ mod tests {
                 video_w: 1920,
                 video_h: 1080,
                 video_path: r"D:\Videos\rain.mp4".to_string(),
-            }],
+            }),
         };
 
         let wire = orig.serialize();
@@ -339,11 +328,12 @@ mod tests {
         assert_eq!(parsed.topology, orig.topology);
         assert_eq!(parsed.adapter_name, orig.adapter_name);
         assert!(parsed.is_low_power_gpu);
+        assert!((parsed.vram_mb - 18.2).abs() < 0.05);
         assert_eq!(parsed.usage_seconds, 3725);
-        assert_eq!(parsed.monitors.len(), 1);
-        assert_eq!(parsed.monitors[0].width, 2560);
-        assert!(parsed.monitors[0].hw_decode);
-        assert_eq!(parsed.monitors[0].video_path, r"D:\Videos\rain.mp4");
+        let mon = parsed.primary.expect("primary monitor telemetry");
+        assert_eq!(mon.width, 2560);
+        assert!(mon.hw_decode);
+        assert_eq!(mon.video_path, r"D:\Videos\rain.mp4");
     }
 }
 

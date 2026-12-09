@@ -17,10 +17,15 @@ jobs:
           targets: x86_64-pc-windows-msvc
       - name: Run unit tests
         run: cargo test --locked
-      - name: Build single-binary release
-        run: cargo build --release --locked
+      - name: Build single-binary release & verify PE trailer packaging
+        shell: pwsh
+        run: |
+          cargo build --release --locked
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $p = Start-Process -FilePath ./target/x86_64-pc-windows-msvc/release/tinyflow.exe -ArgumentList @("--pack-trailer", "assets/default_sunset_waves_2k.mp4", "dist/tinyflow.exe") -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "pack-trailer failed with exit code $($p.ExitCode)" }
       - name: Upload tinyflow.exe artifact
         uses: actions/upload-artifact@v4
         with:
           name: tinyflow-windows-x86_64
-          path: target/x86_64-pc-windows-msvc/release/tinyflow.exe
+          path: dist/tinyflow.exe

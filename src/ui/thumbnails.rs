@@ -417,9 +417,241 @@ fn resample_cover_16_9_bgra(
     }
 }
 
+#[derive(Clone, Copy)]
+struct BoxSpanX {
+    left_ix: u32,
+    left_w: f32,
+    mid_start: u32,
+    mid_end: u32,
+    right_ix: u32,
+    right_w: f32,
+    w_sum: f32,
+}
+
+fn build_box_spans_x(crop_x0: f32, scale_x: f32, sw: u32, dst_w: u32) -> Vec<BoxSpanX> {
+    let mut spans = Vec::with_capacity(dst_w as usize);
+    for dx in 0..dst_w {
+        let sx0 = crop_x0 + dx as f32 * scale_x;
+        let sx1 = (crop_x0 + (dx + 1) as f32 * scale_x).min(sw as f32);
+        let ix0 = (sx0.floor() as u32).min(sw - 1);
+        let ix1 = ((sx1.ceil() as u32).saturating_sub(1)).clamp(ix0, sw - 1);
+
+        if ix0 == ix1 {
+            let wx = (((ix0 + 1) as f32).min(sx1) - (ix0 as f32).max(sx0)).max(0.0);
+            if wx >= 0.999_999 {
+                spans.push(BoxSpanX {
+                    left_ix: ix0,
+                    left_w: 0.0,
+                    mid_start: ix0,
+                    mid_end: ix0 + 1,
+                    right_ix: ix0,
+                    right_w: 0.0,
+                    w_sum: 1.0,
+                });
+            } else {
+                spans.push(BoxSpanX {
+                    left_ix: ix0,
+                    left_w: wx,
+                    mid_start: 0,
+                    mid_end: 0,
+                    right_ix: ix0,
+                    right_w: 0.0,
+                    w_sum: wx,
+                });
+            }
+            continue;
+        }
+
+        let wl = (((ix0 + 1) as f32).min(sx1) - (ix0 as f32).max(sx0)).max(0.0);
+        let (left_w, mid_start) = if wl >= 0.999_999 {
+            (0.0, ix0)
+        } else {
+            (wl, ix0 + 1)
+        };
+
+        let wr = (((ix1 + 1) as f32).min(sx1) - (ix1 as f32).max(sx0)).max(0.0);
+        let (right_w, mid_end) = if wr >= 0.999_999 {
+            (0.0, ix1 + 1)
+        } else {
+            (wr, ix1)
+        };
+
+        let w_sum = left_w + (mid_end.saturating_sub(mid_start)) as f32 + right_w;
+        spans.push(BoxSpanX {
+            left_ix: ix0,
+            left_w,
+            mid_start,
+            mid_end,
+            right_ix: ix1,
+            right_w,
+            w_sum,
+        });
+    }
+    spans
+}
+
+/// Scalar separable row-major box-filter accumulator (used on pre-AVX2 CPUs and as test oracle).
+unsafe fn accumulate_row_scalar(
+    row_ptr: *const u8,
+    wy: f32,
+    spans: &[BoxSpanX],
+    acc: &mut [[f32; 4]],
+    force_opaque_alpha: bool,
+) {
+    for (span, dst_acc) in spans.iter().zip(acc.iter_mut()) {
+        let mut sb = 0u32;
+        let mut sg = 0u32;
+        let mut sr = 0u32;
+        let mut sa = 0u32;
+
+        let mut ix = span.mid_start as usize;
+        let mid_end = span.mid_end as usize;
+        while ix < mid_end {
+            let px = row_ptr.add(ix * 4);
+            sb += *px as u32;
+            sg += *px.add(1) as u32;
+            sr += *px.add(2) as u32;
+            if !force_opaque_alpha {
+                sa += *px.add(3) as u32;
+            }
+            ix += 1;
+        }
+
+        let mut fb = sb as f32;
+        let mut fg = sg as f32;
+        let mut fr = sr as f32;
+        let mut fa = sa as f32;
+
+        if span.left_w > 0.0 {
+            let px = row_ptr.add(span.left_ix as usize * 4);
+            let w = span.left_w;
+            fb += *px as f32 * w;
+            fg += *px.add(1) as f32 * w;
+            fr += *px.add(2) as f32 * w;
+            if !force_opaque_alpha {
+                fa += *px.add(3) as f32 * w;
+            }
+        }
+        if span.right_w > 0.0 {
+            let px = row_ptr.add(span.right_ix as usize * 4);
+            let w = span.right_w;
+            fb += *px as f32 * w;
+            fg += *px.add(1) as f32 * w;
+            fr += *px.add(2) as f32 * w;
+            if !force_opaque_alpha {
+                fa += *px.add(3) as f32 * w;
+            }
+        }
+
+        dst_acc[0] += fb * wy;
+        dst_acc[1] += fg * wy;
+        dst_acc[2] += fr * wy;
+        if !force_opaque_alpha {
+            dst_acc[3] += fa * wy;
+        }
+    }
+}
+
+/// Runtime-dispatched AVX2 SIMD separable row-major box-filter accumulator.
+/// Processes 8 BGRA pixels (32 bytes) per iteration in integer `u16`/`u32` lanes with
+/// sequential row reads (zero power-of-2 L1d stride aliasing on 4K/DCI-4K frames).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn accumulate_row_avx2(
+    row_ptr: *const u8,
+    wy: f32,
+    spans: &[BoxSpanX],
+    acc: &mut [[f32; 4]],
+) {
+    use std::arch::x86_64::*;
+
+    let zero256 = _mm256_setzero_si256();
+    let zero128 = _mm_setzero_si128();
+    let wy_v = _mm_set1_ps(wy);
+
+    for (span, dst_acc) in spans.iter().zip(acc.iter_mut()) {
+        let mut ix = span.mid_start as usize;
+        let mid_end = span.mid_end as usize;
+        let mut sum32 = zero128;
+
+        // 8 BGRA pixels (32 bytes) per AVX2 step — hits directly on 4K/8K -> 480x270.
+        if mid_end.saturating_sub(ix) >= 8 {
+            let mut acc16 = zero256;
+            let mut chunks = 0u32;
+            while ix + 8 <= mid_end {
+                let v = _mm256_loadu_si256(row_ptr.add(ix * 4) as *const __m256i);
+                let lo16 = _mm256_unpacklo_epi8(v, zero256);
+                let hi16 = _mm256_unpackhi_epi8(v, zero256);
+                acc16 = _mm256_add_epi16(acc16, _mm256_add_epi16(lo16, hi16));
+                ix += 8;
+                chunks += 1;
+                if chunks == 64 {
+                    // Flush before u16 wrap (64 * 2 * 255 * 2 = 65280 <= 65535).
+                    let s128 = _mm_add_epi16(
+                        _mm256_castsi256_si128(acc16),
+                        _mm256_extracti128_si256::<1>(acc16),
+                    );
+                    let lo32 = _mm_cvtepu16_epi32(s128);
+                    let hi32 = _mm_cvtepu16_epi32(_mm_srli_si128::<8>(s128));
+                    sum32 = _mm_add_epi32(sum32, _mm_add_epi32(lo32, hi32));
+                    acc16 = zero256;
+                    chunks = 0;
+                }
+            }
+            if chunks > 0 {
+                let s128 = _mm_add_epi16(
+                    _mm256_castsi256_si128(acc16),
+                    _mm256_extracti128_si256::<1>(acc16),
+                );
+                let lo32 = _mm_cvtepu16_epi32(s128);
+                let hi32 = _mm_cvtepu16_epi32(_mm_srli_si128::<8>(s128));
+                sum32 = _mm_add_epi32(sum32, _mm_add_epi32(lo32, hi32));
+            }
+        }
+
+        // 4 BGRA pixels (16 bytes) SIMD step — hits directly on 1080p/1440p -> 480x270.
+        if ix + 4 <= mid_end {
+            let v128 = _mm_loadu_si128(row_ptr.add(ix * 4) as *const __m128i);
+            let lo16 = _mm_unpacklo_epi8(v128, zero128);
+            let hi16 = _mm_unpackhi_epi8(v128, zero128);
+            let s16 = _mm_add_epi16(lo16, hi16);
+            let lo32 = _mm_cvtepu16_epi32(s16);
+            let hi32 = _mm_cvtepu16_epi32(_mm_srli_si128::<8>(s16));
+            sum32 = _mm_add_epi32(sum32, _mm_add_epi32(lo32, hi32));
+            ix += 4;
+        }
+
+        // 0..3 remaining interior pixels (exact 4-byte reads, never over-reads row end).
+        while ix < mid_end {
+            let px_i32 = (row_ptr.add(ix * 4) as *const i32).read_unaligned();
+            let px32 = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(px_i32));
+            sum32 = _mm_add_epi32(sum32, px32);
+            ix += 1;
+        }
+
+        let mut row_sum = _mm_cvtepi32_ps(sum32);
+
+        if span.left_w > 0.0 {
+            let px_i32 = (row_ptr.add(span.left_ix as usize * 4) as *const i32).read_unaligned();
+            let px_f = _mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(px_i32)));
+            row_sum = _mm_add_ps(row_sum, _mm_mul_ps(px_f, _mm_set1_ps(span.left_w)));
+        }
+        if span.right_w > 0.0 {
+            let px_i32 = (row_ptr.add(span.right_ix as usize * 4) as *const i32).read_unaligned();
+            let px_f = _mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(px_i32)));
+            row_sum = _mm_add_ps(row_sum, _mm_mul_ps(px_f, _mm_set1_ps(span.right_w)));
+        }
+
+        let cur = _mm_loadu_ps(dst_acc.as_ptr());
+        let next = _mm_add_ps(cur, _mm_mul_ps(row_sum, wy_v));
+        _mm_storeu_ps(dst_acc.as_mut_ptr(), next);
+    }
+}
+
 /// Center-crops `(src_w, src_h)` to 16:9 and resamples into `<= (max_w, max_h)` using a true
-/// area-average (box) filter for downscaling (with exact fractional edge weighting) and bilinear
-/// filtering when source is smaller than the cap (never upscaling small thumbnails on CPU).
+/// separable area-average (box) filter (exact fractional edge weighting, never upscaling small
+/// inputs on CPU). Automatically dispatches to the runtime-detected AVX2 SIMD path on x86_64
+/// CPUs while retaining a 100% portable scalar fallback for older processors.
 unsafe fn resample_cover_16_9_from_ptr(
     scan0: *const u8,
     src_w: u32,
@@ -428,6 +660,33 @@ unsafe fn resample_cover_16_9_from_ptr(
     force_opaque_alpha: bool,
     max_w: u32,
     max_h: u32,
+) -> (u32, u32, Vec<u8>) {
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+
+    resample_cover_16_9_impl(
+        scan0,
+        src_w,
+        src_h,
+        pitch,
+        force_opaque_alpha,
+        max_w,
+        max_h,
+        use_avx2,
+    )
+}
+
+unsafe fn resample_cover_16_9_impl(
+    scan0: *const u8,
+    src_w: u32,
+    src_h: u32,
+    pitch: isize,
+    force_opaque_alpha: bool,
+    max_w: u32,
+    max_h: u32,
+    use_avx2: bool,
 ) -> (u32, u32, Vec<u8>) {
     let sw = src_w.max(1);
     let sh = src_h.max(1);
@@ -450,56 +709,48 @@ unsafe fn resample_cover_16_9_from_ptr(
     let scale_x = crop_w as f32 / dst_w as f32;
     let scale_y = crop_h as f32 / dst_h as f32;
 
+    let spans = build_box_spans_x(crop_x0, scale_x, sw, dst_w);
+    // L1d-resident single-row accumulator (~7.6 KB for dst_w = 480).
+    let mut row_acc = vec![[0.0f32; 4]; dst_w as usize];
+
     for dy in 0..dst_h {
         let sy0 = crop_y0 + dy as f32 * scale_y;
         let sy1 = (crop_y0 + (dy + 1) as f32 * scale_y).min(sh as f32);
         let iy0 = (sy0.floor() as u32).min(sh - 1);
         let iy1 = ((sy1.ceil() as u32).saturating_sub(1)).clamp(iy0, sh - 1);
 
-        for dx in 0..dst_w {
-            let sx0 = crop_x0 + dx as f32 * scale_x;
-            let sx1 = (crop_x0 + (dx + 1) as f32 * scale_x).min(sw as f32);
-            let ix0 = (sx0.floor() as u32).min(sw - 1);
-            let ix1 = ((sx1.ceil() as u32).saturating_sub(1)).clamp(ix0, sw - 1);
+        row_acc.fill([0.0; 4]);
+        let mut wy_sum = 0.0f32;
 
-            let mut acc_b = 0.0f32;
-            let mut acc_g = 0.0f32;
-            let mut acc_r = 0.0f32;
-            let mut acc_a = 0.0f32;
-            let mut w_sum = 0.0f32;
-
-            for iy in iy0..=iy1 {
-                let wy = ((iy + 1) as f32).min(sy1) - (iy as f32).max(sy0);
-                if wy <= 0.0 {
-                    continue;
-                }
-                let row_ptr = scan0.offset(iy as isize * pitch);
-                for ix in ix0..=ix1 {
-                    let wx = ((ix + 1) as f32).min(sx1) - (ix as f32).max(sx0);
-                    if wx <= 0.0 {
-                        continue;
-                    }
-                    let weight = wx * wy;
-                    let px = row_ptr.add(ix as usize * 4);
-                    acc_b += *px as f32 * weight;
-                    acc_g += *px.add(1) as f32 * weight;
-                    acc_r += *px.add(2) as f32 * weight;
-                    if !force_opaque_alpha {
-                        acc_a += *px.add(3) as f32 * weight;
-                    }
-                    w_sum += weight;
-                }
+        for iy in iy0..=iy1 {
+            let wy = ((iy + 1) as f32).min(sy1) - (iy as f32).max(sy0);
+            if wy <= 0.0 {
+                continue;
             }
+            wy_sum += wy;
+            let row_ptr = scan0.offset(iy as isize * pitch);
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 {
+                accumulate_row_avx2(row_ptr, wy, &spans, &mut row_acc);
+                continue;
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            let _ = use_avx2;
+            accumulate_row_scalar(row_ptr, wy, &spans, &mut row_acc, force_opaque_alpha);
+        }
 
-            let inv = if w_sum > 0.0 { 1.0 / w_sum } else { 0.0 };
-            let di = (dy as usize * dst_w as usize + dx as usize) * 4;
-            out[di] = (acc_b * inv).round().clamp(0.0, 255.0) as u8;
-            out[di + 1] = (acc_g * inv).round().clamp(0.0, 255.0) as u8;
-            out[di + 2] = (acc_r * inv).round().clamp(0.0, 255.0) as u8;
+        let row_out_base = dy as usize * dst_w as usize * 4;
+        for (dx, (span, acc)) in spans.iter().zip(row_acc.iter()).enumerate() {
+            let total_w = span.w_sum * wy_sum;
+            let inv = if total_w > 0.0 { 1.0 / total_w } else { 0.0 };
+            let di = row_out_base + dx * 4;
+            out[di] = (acc[0] * inv).round().clamp(0.0, 255.0) as u8;
+            out[di + 1] = (acc[1] * inv).round().clamp(0.0, 255.0) as u8;
+            out[di + 2] = (acc[2] * inv).round().clamp(0.0, 255.0) as u8;
             out[di + 3] = if force_opaque_alpha {
                 255
             } else {
-                (acc_a * inv).round().clamp(0.0, 255.0) as u8
+                (acc[3] * inv).round().clamp(0.0, 255.0) as u8
             };
         }
     }
@@ -549,6 +800,164 @@ mod tests {
             assert!((127..=128).contains(&px[1]), "expected ~128, got {}", px[1]);
             assert!((127..=128).contains(&px[2]), "expected ~128, got {}", px[2]);
             assert_eq!(px[3], 255);
+        }
+    }
+
+    /// Brute-force 2D box-filter reference oracle for verifying AVX2 & separable scalar equivalence.
+    fn brute_force_box_reference(
+        src: &[u8],
+        src_w: u32,
+        src_h: u32,
+        force_opaque_alpha: bool,
+        max_w: u32,
+        max_h: u32,
+    ) -> (u32, u32, Vec<u8>) {
+        let sw = src_w.max(1);
+        let sh = src_h.max(1);
+        let (crop_w, crop_h) = cover_16_9_source_dims(sw, sh);
+        let crop_x0 = ((sw - crop_w) / 2) as f32;
+        let crop_y0 = ((sh - crop_h) / 2) as f32;
+        let (dst_w, dst_h) = if crop_w > max_w || crop_h > max_h {
+            let scale = (max_w as f32 / crop_w as f32).min(max_h as f32 / crop_h as f32);
+            (
+                ((crop_w as f32 * scale).round() as u32).clamp(1, max_w),
+                ((crop_h as f32 * scale).round() as u32).clamp(1, max_h),
+            )
+        } else {
+            (crop_w.max(1), crop_h.max(1))
+        };
+        let mut out = vec![0u8; (dst_w * dst_h * 4) as usize];
+        let scale_x = crop_w as f32 / dst_w as f32;
+        let scale_y = crop_h as f32 / dst_h as f32;
+        let stride = (sw * 4) as usize;
+
+        for dy in 0..dst_h {
+            let sy0 = crop_y0 + dy as f32 * scale_y;
+            let sy1 = (crop_y0 + (dy + 1) as f32 * scale_y).min(sh as f32);
+            let iy0 = (sy0.floor() as u32).min(sh - 1);
+            let iy1 = ((sy1.ceil() as u32).saturating_sub(1)).clamp(iy0, sh - 1);
+            for dx in 0..dst_w {
+                let sx0 = crop_x0 + dx as f32 * scale_x;
+                let sx1 = (crop_x0 + (dx + 1) as f32 * scale_x).min(sw as f32);
+                let ix0 = (sx0.floor() as u32).min(sw - 1);
+                let ix1 = ((sx1.ceil() as u32).saturating_sub(1)).clamp(ix0, sw - 1);
+                let (mut b, mut g, mut r, mut a, mut ws) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+                for iy in iy0..=iy1 {
+                    let wy = (((iy + 1) as f32).min(sy1) - (iy as f32).max(sy0)) as f64;
+                    if wy <= 0.0 {
+                        continue;
+                    }
+                    for ix in ix0..=ix1 {
+                        let wx = (((ix + 1) as f32).min(sx1) - (ix as f32).max(sx0)) as f64;
+                        if wx <= 0.0 {
+                            continue;
+                        }
+                        let w = wx * wy;
+                        let off = iy as usize * stride + ix as usize * 4;
+                        b += src[off] as f64 * w;
+                        g += src[off + 1] as f64 * w;
+                        r += src[off + 2] as f64 * w;
+                        a += src[off + 3] as f64 * w;
+                        ws += w;
+                    }
+                }
+                let inv = if ws > 0.0 { 1.0 / ws } else { 0.0 };
+                let di = ((dy * dst_w + dx) * 4) as usize;
+                out[di] = (b * inv).round().clamp(0.0, 255.0) as u8;
+                out[di + 1] = (g * inv).round().clamp(0.0, 255.0) as u8;
+                out[di + 2] = (r * inv).round().clamp(0.0, 255.0) as u8;
+                out[di + 3] = if force_opaque_alpha {
+                    255
+                } else {
+                    (a * inv).round().clamp(0.0, 255.0) as u8
+                };
+            }
+        }
+        (dst_w, dst_h, out)
+    }
+
+    #[test]
+    fn avx2_and_scalar_box_filter_match_reference_across_ratios_and_negative_pitch() {
+        let cases: &[(u32, u32, u32, u32, bool)] = &[
+            // 8x8 exact integer box (same ratio as 4K 3840x2160 -> 480x270)
+            (512, 288, 64, 36, true),
+            // 4x4 exact integer box (same ratio as 1080p 1920x1080 -> 480x270)
+            (256, 144, 64, 36, false),
+            // Fractional 5.333x (same ratio as 1440p 2560x1440 -> 480x270)
+            (320, 180, 60, 34, true),
+            // Ultrawide 21:9 horizontal center-crop + fractional box + alpha preservation
+            (420, 180, 80, 45, false),
+            // 1:1 passthrough (single-pixel spans)
+            (64, 36, 480, 270, false),
+        ];
+
+        for &(w, h, max_w, max_h, opaque) in cases {
+            let mut src = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = ((y * w + x) * 4) as usize;
+                    src[i] = ((x * 7 + y * 13) & 0xFF) as u8;
+                    src[i + 1] = ((x * 19 + y * 5 + 41) & 0xFF) as u8;
+                    src[i + 2] = ((x * 3 + y * 29 + 113) & 0xFF) as u8;
+                    src[i + 3] = ((x * 11 + y * 17 + 7) & 0xFF) as u8;
+                }
+            }
+
+            let (rw, rh, ref_out) = brute_force_box_reference(&src, w, h, opaque, max_w, max_h);
+            let stride = (w * 4) as isize;
+            let (sw, sh, scalar_out) = unsafe {
+                resample_cover_16_9_impl(src.as_ptr(), w, h, stride, opaque, max_w, max_h, false)
+            };
+            assert_eq!((sw, sh), (rw, rh));
+            for (idx, (&a, &b)) in scalar_out.iter().zip(ref_out.iter()).enumerate() {
+                assert!(
+                    a.abs_diff(b) <= 1,
+                    "scalar mismatch for {w}x{h}->{max_w}x{max_h} at byte {idx}: {a} vs {b}"
+                );
+            }
+
+            #[cfg(target_arch = "x86_64")]
+            if std::is_x86_feature_detected!("avx2") {
+                let (aw, ah, avx_out) = unsafe {
+                    resample_cover_16_9_impl(src.as_ptr(), w, h, stride, opaque, max_w, max_h, true)
+                };
+                assert_eq!((aw, ah), (rw, rh));
+                // AVX2 must match separable scalar bit-for-bit or <= 1 LSB vs double-precision oracle
+                for (idx, (&a, &b)) in avx_out.iter().zip(ref_out.iter()).enumerate() {
+                    assert!(
+                        a.abs_diff(b) <= 1,
+                        "avx2 mismatch for {w}x{h}->{max_w}x{max_h} at byte {idx}: {a} vs {b}"
+                    );
+                }
+                assert_eq!(
+                    avx_out, scalar_out,
+                    "avx2 and separable scalar must agree identically for {w}x{h}"
+                );
+
+                // Negative pitch (bottom-up IMF2DBuffer::Lock2D scanline layout)
+                let mut flipped = vec![0u8; src.len()];
+                let row_bytes = (w * 4) as usize;
+                for y in 0..h as usize {
+                    let dst_y = h as usize - 1 - y;
+                    flipped[dst_y * row_bytes..(dst_y + 1) * row_bytes]
+                        .copy_from_slice(&src[y * row_bytes..(y + 1) * row_bytes]);
+                }
+                let scan0_bottom = unsafe { flipped.as_ptr().add((h as usize - 1) * row_bytes) };
+                let (nw, nh, neg_out) = unsafe {
+                    resample_cover_16_9_impl(
+                        scan0_bottom,
+                        w,
+                        h,
+                        -stride,
+                        opaque,
+                        max_w,
+                        max_h,
+                        true,
+                    )
+                };
+                assert_eq!((nw, nh), (rw, rh));
+                assert_eq!(neg_out, avx_out, "negative pitch must match top-down output");
+            }
         }
     }
 }

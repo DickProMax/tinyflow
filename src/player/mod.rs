@@ -7,12 +7,12 @@ pub mod worker;
 use windows::Win32::System::Memory::{SetProcessWorkingSetSizeEx, SETPROCESSWORKINGSETSIZEEX_FLAGS};
 use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThread, ProcessPowerThrottling, SetProcessInformation,
-    SetThreadInformation, SetThreadPriority, ThreadPowerThrottling,
-    PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-    PROCESS_POWER_THROTTLING_STATE, THREAD_POWER_THROTTLING_CURRENT_VERSION,
-    THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
-    THREAD_PRIORITY_ABOVE_NORMAL,
+    GetCurrentProcess, GetCurrentThread, ProcessMemoryPriority, ProcessPowerThrottling,
+    SetProcessInformation, SetThreadInformation, SetThreadPriority, ThreadPowerThrottling,
+    MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_LOW, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+    THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+    THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY_ABOVE_NORMAL,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +42,7 @@ pub enum RenderPath {
     DecodeSwapChainMpo,
     Nv12DirectMpo,
     VideoProcessorBlt,
+    UniversalShaderBlt,
 }
 
 impl RenderPath {
@@ -51,6 +52,7 @@ impl RenderPath {
             Self::DecodeSwapChainMpo => "MPO DecodeSwapChain (Zero-Copy)",
             Self::Nv12DirectMpo => "MPO Native NV12 (Zero-Shader)",
             Self::VideoProcessorBlt => "D3D11 VideoProcessorBlt",
+            Self::UniversalShaderBlt => "D3D11 Universal Shader",
         }
     }
 }
@@ -72,6 +74,24 @@ pub fn set_eco_qos(enable: bool) -> bool {
             ProcessPowerThrottling,
             &state as *const _ as *const _,
             std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+        .is_ok()
+    }
+}
+
+/// Lowers the daemon's page retention priority (`MEMORY_PRIORITY_LOW`) so Windows Memory Manager
+/// immediately recycles transient MP4 demux/file-cache pages instead of accumulating them in the
+/// resident Working Set during high-bitrate continuous loop playback.
+pub fn set_low_memory_priority() -> bool {
+    let info = MEMORY_PRIORITY_INFORMATION {
+        MemoryPriority: MEMORY_PRIORITY_LOW,
+    };
+    unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessMemoryPriority,
+            &info as *const _ as *const _,
+            std::mem::size_of::<MEMORY_PRIORITY_INFORMATION>() as u32,
         )
         .is_ok()
     }
