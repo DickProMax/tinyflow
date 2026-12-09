@@ -986,8 +986,8 @@ impl D2DRenderer {
         true
     }
 
-    /// Renders an animated, SVG-path-driven Ukiyo-e (浮世绘) flowing-water vector progress bar.
-    pub fn draw_ukiyoe_wave_progress(
+    /// Renders a clean minimalist geometric flowing progress bar.
+    pub fn draw_flow_progress(
         &self,
         track: D2D_RECT_F,
         progress: f32,
@@ -995,7 +995,7 @@ impl D2DRenderer {
         p: &ThemePalette,
     ) {
         unsafe {
-            super::ukiyoe_wave::draw_ukiyoe_wave_progress(
+            super::flow_progress::draw_flow_progress(
                 &self.d2d_factory,
                 &self.dc,
                 &self.brush,

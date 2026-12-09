@@ -1,7 +1,7 @@
+pub mod flow_progress;
 pub mod renderer;
 pub mod theme;
 pub mod thumbnails;
-pub mod ukiyoe_wave;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -1456,7 +1456,7 @@ impl SettingsApp {
         let content_w = (w - pad_x * 2.0).max(260.0);
         let y_start = body_top + 9.0 - self.scroll_y;
         let y_body = if self.optimizing {
-            self.draw_ukiyoe_progress_card(pad_x, y_start, content_w)
+            self.draw_flow_progress_card(pad_x, y_start, content_w)
         } else {
             y_start
         };
@@ -1535,13 +1535,13 @@ impl SettingsApp {
         }
     }
 
-    fn draw_ukiyoe_progress_card(&self, x: f32, y: f32, w: f32) -> f32 {
+    fn draw_flow_progress_card(&self, x: f32, y: f32, w: f32) -> f32 {
         let p = self.palette;
-        let card_h = 54.0;
+        let card_h = 44.0;
         let crc = rect(x, y, x + w, y + card_h);
         self.renderer.fill_glass(crc, 8.0, p.card_bg, p.glass_rim);
         self.renderer
-            .stroke_round_rect(crc, 8.0, p.accent, 1.0);
+            .stroke_round_rect(crc, 8.0, p.card_border, 1.0);
 
         let (frac, idx, total) = self
             .optimize_progress
@@ -1580,9 +1580,9 @@ impl SettingsApp {
             true,
         );
 
-        let track = rect(x + 10.0, y + 24.0, x + w - 10.0, y + 47.0);
+        let track = rect(x + 12.0, y + 25.0, x + w - 12.0, y + 36.0);
         self.renderer
-            .draw_ukiyoe_wave_progress(track, frac, self.wave_phase, &p);
+            .draw_flow_progress(track, frac, self.wave_phase, &p);
 
         y + card_h + 8.0
     }
