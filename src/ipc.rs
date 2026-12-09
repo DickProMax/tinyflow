@@ -6,7 +6,7 @@ use std::thread;
 use windows::core::w;
 use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ,
+    CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ,
     FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
@@ -234,7 +234,6 @@ pub fn spawn_ipc_server(
 
                         let mut written = 0u32;
                         let _ = WriteFile(pipe, Some(response.as_bytes()), Some(&mut written), None);
-                        let _ = FlushFileBuffers(pipe);
                     }
                     if DisconnectNamedPipe(pipe).is_err() {
                         let _ = CloseHandle(pipe);
@@ -265,7 +264,7 @@ fn wake_daemon(hwnd_raw: isize, msg_id: u32) {
 /// Sends a single command to the running daemon and returns its response.
 pub fn send_command(cmd: &str) -> Option<String> {
     unsafe {
-        let _ = WaitNamedPipeW(PIPE_NAME, 300);
+        let _ = WaitNamedPipeW(PIPE_NAME, 120);
         let handle = CreateFileW(
             PIPE_NAME,
             (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,

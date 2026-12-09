@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_BEZIER_SEGMENT, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW,
@@ -207,30 +209,35 @@ pub fn parse_svg_path(d: &str) -> Vec<SvgCmd> {
     cmds
 }
 
-unsafe fn build_d2d_geometry_from_svg(
-    factory: &ID2D1Factory1,
-    svg_d: &str,
+fn cached_svg(cell: &'static OnceLock<Vec<SvgCmd>>, d: &'static str) -> &'static [SvgCmd] {
+    cell.get_or_init(|| parse_svg_path(d)).as_slice()
+}
+
+static CMD_CREST: OnceLock<Vec<SvgCmd>> = OnceLock::new();
+static CMD_FOAM: OnceLock<Vec<SvgCmd>> = OnceLock::new();
+static CMD_INNER_INK: OnceLock<Vec<SvgCmd>> = OnceLock::new();
+static CMD_EDDY_INK: OnceLock<Vec<SvgCmd>> = OnceLock::new();
+static CMD_SEIGAIHA_OUTER: OnceLock<Vec<SvgCmd>> = OnceLock::new();
+static CMD_SEIGAIHA_MID: OnceLock<Vec<SvgCmd>> = OnceLock::new();
+static CMD_SEIGAIHA_INNER: OnceLock<Vec<SvgCmd>> = OnceLock::new();
+
+unsafe fn append_cmds_to_sink(
+    sink: &windows::Win32::Graphics::Direct2D::ID2D1GeometrySink,
+    cmds: &[SvgCmd],
     tx: f32,
     ty: f32,
     sx: f32,
     sy: f32,
     filled: bool,
-) -> Option<ID2D1PathGeometry> {
-    let cmds = parse_svg_path(svg_d);
-    if cmds.is_empty() {
-        return None;
-    }
-    let geo = factory.CreatePathGeometry().ok()?;
-    let sink = geo.Open().ok()?;
+) {
     let mut figure_open = false;
-
     let pt = |x: f32, y: f32| D2D_POINT_2F {
         x: tx + x * sx,
         y: ty + y * sy,
     };
 
     for cmd in cmds {
-        match cmd {
+        match *cmd {
             SvgCmd::MoveTo(x, y) => {
                 if figure_open {
                     sink.EndFigure(D2D1_FIGURE_END_OPEN);
@@ -282,6 +289,23 @@ unsafe fn build_d2d_geometry_from_svg(
             D2D1_FIGURE_END_OPEN
         });
     }
+}
+
+unsafe fn build_d2d_geometry_from_cmds(
+    factory: &ID2D1Factory1,
+    cmds: &[SvgCmd],
+    tx: f32,
+    ty: f32,
+    sx: f32,
+    sy: f32,
+    filled: bool,
+) -> Option<ID2D1PathGeometry> {
+    if cmds.is_empty() {
+        return None;
+    }
+    let geo = factory.CreatePathGeometry().ok()?;
+    let sink = geo.Open().ok()?;
+    append_cmds_to_sink(&sink, cmds, tx, ty, sx, sy, filled);
     let _ = sink.Close();
     Some(geo.into())
 }
@@ -423,23 +447,31 @@ pub unsafe fn draw_ukiyoe_wave_progress(
     brush.SetColor(&trough_bg);
     dc.FillRoundedRectangle(&rr, brush);
 
+    // Batch ALL Edo Seigaiha (青海波) concentric arcs into ONE single ID2D1PathGeometry!
     brush.SetColor(&seigaiha_col);
-    let tile_w = 22.0f32;
-    let tile_sx = tile_w / 24.0;
-    let tile_sy = (h * 0.56) / 12.0;
-    let cols = ((w / tile_w).ceil() as i32) + 2;
-    for row in 0..2 {
-        let row_y = track.top + if row == 0 { h * 0.18 } else { h * 0.52 };
-        let row_off = if row == 1 { tile_w * 0.5 } else { 0.0 };
-        for c in -1..cols {
-            let tx = track.left + c as f32 * tile_w + row_off;
-            for svg_arc in [SVG_SEIGAIHA_OUTER, SVG_SEIGAIHA_MID, SVG_SEIGAIHA_INNER] {
-                if let Some(geo) =
-                    build_d2d_geometry_from_svg(factory, svg_arc, tx, row_y, tile_sx, tile_sy, false)
-                {
-                    dc.DrawGeometry(&geo, brush, 0.85, None);
+    if let Ok(seigaiha_geo) = factory.CreatePathGeometry() {
+        if let Ok(sink) = seigaiha_geo.Open() {
+            let tile_w = 22.0f32;
+            let tile_sx = tile_w / 24.0;
+            let tile_sy = (h * 0.56) / 12.0;
+            let cols = ((w / tile_w).ceil() as i32) + 2;
+            let arcs = [
+                cached_svg(&CMD_SEIGAIHA_OUTER, SVG_SEIGAIHA_OUTER),
+                cached_svg(&CMD_SEIGAIHA_MID, SVG_SEIGAIHA_MID),
+                cached_svg(&CMD_SEIGAIHA_INNER, SVG_SEIGAIHA_INNER),
+            ];
+            for row in 0..2 {
+                let row_y = track.top + if row == 0 { h * 0.18 } else { h * 0.52 };
+                let row_off = if row == 1 { tile_w * 0.5 } else { 0.0 };
+                for c in -1..cols {
+                    let tx = track.left + c as f32 * tile_w + row_off;
+                    for cmds in arcs {
+                        append_cmds_to_sink(&sink, cmds, tx, row_y, tile_sx, tile_sy, false);
+                    }
                 }
             }
+            let _ = sink.Close();
+            dc.DrawGeometry(&seigaiha_geo, brush, 0.85, None);
         }
     }
 
@@ -560,9 +592,9 @@ pub unsafe fn draw_ukiyoe_wave_progress(
     let crest_tx = (head_x - crest_w * 0.72).max(track.left - crest_w * 0.25);
     let crest_ty = track.top + h * 0.05 + bob;
 
-    if let Some(crest_geo) = build_d2d_geometry_from_svg(
+    if let Some(crest_geo) = build_d2d_geometry_from_cmds(
         factory,
-        SVG_GREAT_WAVE_CREST,
+        cached_svg(&CMD_CREST, SVG_GREAT_WAVE_CREST),
         crest_tx,
         crest_ty,
         crest_sx,
@@ -606,10 +638,13 @@ pub unsafe fn draw_ukiyoe_wave_progress(
 
     // Inner woodblock ink lines inside the curling wave hook
     brush.SetColor(&rgba(255, 250, 240, 0.68));
-    for inner_svg in [SVG_WAVE_INNER_INK, SVG_WAVE_EDDY_INK] {
-        if let Some(geo) = build_d2d_geometry_from_svg(
+    for inner_cmds in [
+        cached_svg(&CMD_INNER_INK, SVG_WAVE_INNER_INK),
+        cached_svg(&CMD_EDDY_INK, SVG_WAVE_EDDY_INK),
+    ] {
+        if let Some(geo) = build_d2d_geometry_from_cmds(
             factory,
-            inner_svg,
+            inner_cmds,
             crest_tx,
             crest_ty,
             crest_sx,
@@ -621,9 +656,9 @@ pub unsafe fn draw_ukiyoe_wave_progress(
     }
 
     // White ivory claw-foam gripping the curling wave tip
-    if let Some(foam_geo) = build_d2d_geometry_from_svg(
+    if let Some(foam_geo) = build_d2d_geometry_from_cmds(
         factory,
-        SVG_WAVE_CLAW_FOAM,
+        cached_svg(&CMD_FOAM, SVG_WAVE_CLAW_FOAM),
         crest_tx,
         crest_ty,
         crest_sx,

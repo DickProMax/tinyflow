@@ -65,6 +65,7 @@ const BRAND_ICON_KEY: &str = "__tinyflow_brand_icon__";
 const TIMER_TELEMETRY_POLL: usize = 101;
 const TIMER_WAVE_ANIM: usize = 102;
 const WM_OPTIMIZE_DONE: u32 = WM_APP + 41;
+const WM_TELEMETRY_READY: u32 = WM_APP + 43;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const DEFAULT_W_DIP: i32 = 620;
 const DEFAULT_H_DIP: i32 = 512;
@@ -188,6 +189,8 @@ struct SettingsApp {
     optimize_progress: Option<Arc<crate::player::transcode::TranscodeProgress>>,
     optimize_label: String,
     wave_phase: f32,
+    telemetry_rx: Option<Receiver<Option<DaemonTelemetry>>>,
+    telemetry_in_flight: bool,
     oversize_prompt: Option<OversizePrompt>,
     copy_meta: HashMap<String, String>,
     missing_paths: HashSet<String>,
@@ -382,6 +385,8 @@ pub fn run_settings_window(auto_start_daemon: bool) {
             optimize_progress: None,
             optimize_label: String::new(),
             wave_phase: 0.0,
+            telemetry_rx: None,
+            telemetry_in_flight: false,
             oversize_prompt: None,
             copy_meta: HashMap::new(),
             missing_paths,
@@ -507,37 +512,97 @@ impl SettingsApp {
         }
     }
 
+    fn request_async_telemetry(&mut self) {
+        if self.telemetry_in_flight {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.telemetry_rx = Some(rx);
+        self.telemetry_in_flight = true;
+        let hwnd_raw = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let fresh = ipc::query_telemetry();
+            let _ = tx.send(fresh);
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut _),
+                    WM_TELEMETRY_READY,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+
+    fn send_ipc_async_and_refresh(&mut self, cmd: &'static str, auto_start_if_offline: bool) {
+        let (tx, rx) = mpsc::channel();
+        self.telemetry_rx = Some(rx);
+        self.telemetry_in_flight = true;
+        let hwnd_raw = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let sent = ipc::send_command(cmd).is_some();
+            if !sent && auto_start_if_offline {
+                if let Ok(exe) = std::env::current_exe() {
+                    if std::process::Command::new(exe).arg("--silent").spawn().is_ok() {
+                        for _ in 0..8 {
+                            std::thread::sleep(std::time::Duration::from_millis(80));
+                            if let Some(tele) = ipc::query_telemetry() {
+                                let _ = tx.send(Some(tele));
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        HWND(hwnd_raw as *mut _),
+                                        WM_TELEMETRY_READY,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            let fresh = ipc::query_telemetry();
+            let _ = tx.send(fresh);
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut _),
+                    WM_TELEMETRY_READY,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+
+    fn handle_telemetry_ready(&mut self) {
+        self.telemetry_in_flight = false;
+        let Some(rx) = self.telemetry_rx.take() else {
+            return;
+        };
+        if let Ok(fresh) = rx.try_recv() {
+            if fresh != self.telemetry {
+                self.telemetry = fresh;
+                self.request_repaint();
+            }
+        }
+    }
+
     fn save_and_reload(&mut self, toast_msg: &str) {
         let _ = self.config.save();
-        if ipc::send_command("RELOAD").is_some() {
-            self.toast = Some(toast_msg.to_string());
+        self.toast = Some(if self.telemetry.is_some() {
+            toast_msg.to_string()
         } else {
-            self.toast = Some(tr(self.lang).toast_saved_offline.to_string());
-        }
-        self.telemetry = ipc::query_telemetry();
+            tr(self.lang).toast_saved_offline.to_string()
+        });
+        self.send_ipc_async_and_refresh("RELOAD", false);
         self.request_repaint();
     }
 
-    /// Launches the background `tinyflow.exe` wallpaper daemon inside the current user's desktop
-    /// session if it is not yet running, and waits briefly for IPC telemetry to come online.
+    /// Launches the background `tinyflow.exe` wallpaper daemon asynchronously so the UI thread
+    /// never blocks or sleeps waiting for startup.
     fn ensure_daemon_running(&mut self) -> bool {
-        if ipc::send_command("RELOAD").is_some() {
-            self.telemetry = ipc::query_telemetry();
-            return true;
-        }
-        let Ok(exe) = std::env::current_exe() else {
-            return false;
-        };
-        if std::process::Command::new(exe).arg("--silent").spawn().is_err() {
-            return false;
-        }
-        for _ in 0..8 {
-            std::thread::sleep(std::time::Duration::from_millis(80));
-            if let Some(tele) = ipc::query_telemetry() {
-                self.telemetry = Some(tele);
-                return true;
-            }
-        }
+        self.send_ipc_async_and_refresh("RELOAD", true);
         true
     }
 
@@ -666,13 +731,12 @@ impl SettingsApp {
             self.config.video_path = path;
         }
         let _ = self.config.save();
-        if ipc::send_command("RELOAD").is_some() {
+        if self.telemetry.is_some() {
             self.toast = Some(tr(self.lang).toast_saved.to_string());
-            self.telemetry = ipc::query_telemetry();
-        } else if self.ensure_daemon_running() {
-            self.toast = Some(tr(self.lang).toast_engine_started.to_string());
+            self.send_ipc_async_and_refresh("RELOAD", false);
         } else {
-            self.toast = Some(tr(self.lang).toast_saved_offline.to_string());
+            self.toast = Some(tr(self.lang).toast_engine_started.to_string());
+            self.send_ipc_async_and_refresh("RELOAD", true);
         }
         self.request_repaint();
     }
@@ -760,7 +824,7 @@ impl SettingsApp {
         self.wave_phase = 0.0;
         self.optimizing = true;
         unsafe {
-            let _ = SetTimer(self.hwnd, TIMER_WAVE_ANIM, 33, None);
+            let _ = SetTimer(self.hwnd, TIMER_WAVE_ANIM, 50, None);
         }
         let s = tr(self.lang);
         self.toast = Some(if was_import {
@@ -1084,22 +1148,17 @@ impl SettingsApp {
                 self.save_and_reload(s.toast_saved);
             }
             Action::NextInGroup => {
-                let _ = self.config.save();
-                if ipc::send_command("NEXT").is_some() {
-                    std::thread::sleep(std::time::Duration::from_millis(80));
-                    self.config = AppConfig::load();
-                    self.telemetry = ipc::query_telemetry();
+                let pool = self.config.manual_next_pool();
+                let cur = self.active_video_for_selected().to_string();
+                let mut sched = PlaylistScheduler::new();
+                if let Some(next) = sched.pick_next(&pool, &cur, self.config.playlist_order) {
+                    self.apply_video_to_target(next);
                     self.toast = Some(s.toast_switched_next.to_string());
                     self.request_repaint();
                 } else {
-                    let pool = self.config.manual_next_pool();
-                    let cur = self.active_video_for_selected().to_string();
-                    let mut sched = PlaylistScheduler::new();
-                    if let Some(next) = sched.pick_next(&pool, &cur, self.config.playlist_order) {
-                        self.apply_video_to_target(next);
-                        self.toast = Some(s.toast_switched_next.to_string());
-                        self.request_repaint();
-                    }
+                    self.send_ipc_async_and_refresh("NEXT", false);
+                    self.toast = Some(s.toast_switched_next.to_string());
+                    self.request_repaint();
                 }
             }
             Action::RemoveLibraryVideo(path) => {
@@ -1295,14 +1354,12 @@ impl SettingsApp {
             Action::OpenInstallFolder => open_install_folder(),
             Action::OpenReleases => open_releases_page(),
             Action::ReattachDesktop => {
-                let _ = ipc::send_command("REATTACH");
-                self.telemetry = ipc::query_telemetry();
+                self.send_ipc_async_and_refresh("REATTACH", false);
                 self.toast = Some(s.toast_reattached.to_string());
                 self.request_repaint();
             }
             Action::TrimVram => {
-                let _ = ipc::send_command("TRIM");
-                self.telemetry = ipc::query_telemetry();
+                self.send_ipc_async_and_refresh("TRIM", false);
                 self.toast = Some(s.toast_trimmed.to_string());
                 self.request_repaint();
             }
@@ -4614,13 +4671,17 @@ unsafe extern "system" fn settings_wnd_proc(
                 app.handle_optimize_done();
                 true
             }
+            WM_TELEMETRY_READY => {
+                app.handle_telemetry_ready();
+                true
+            }
             WM_TIMER => {
                 if wparam.0 == TIMER_WAVE_ANIM {
                     if app.optimizing
                         && IsWindowVisible(hwnd).as_bool()
                         && !IsIconic(hwnd).as_bool()
                     {
-                        app.wave_phase = (app.wave_phase + 0.11) % (std::f32::consts::TAU * 64.0);
+                        app.wave_phase = (app.wave_phase + 0.14) % (std::f32::consts::TAU * 64.0);
                         app.request_repaint();
                     } else if !app.optimizing {
                         let _ = KillTimer(hwnd, TIMER_WAVE_ANIM);
@@ -4629,11 +4690,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     && IsWindowVisible(hwnd).as_bool()
                     && !IsIconic(hwnd).as_bool()
                 {
-                    let fresh = ipc::query_telemetry();
-                    if fresh != app.telemetry {
-                        app.telemetry = fresh;
-                        app.request_repaint();
-                    }
+                    app.request_async_telemetry();
                 }
                 true
             }

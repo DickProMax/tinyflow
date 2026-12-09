@@ -372,7 +372,9 @@ impl D2DRenderer {
         const DXGI_DEVICE_RESET: i32 = 0x887A0007u32 as i32;
         unsafe {
             let end_res = self.dc.EndDraw(None, None);
-            let pres_hr = self.swapchain.Present(1, DXGI_PRESENT(0));
+            // Present with sync_interval = 0 on DirectComposition swapchain: DWM itself VSync-composites
+            // tear-free, while the UI thread NEVER stalls behind a busy GPU encoding 4K video!
+            let pres_hr = self.swapchain.Present(0, DXGI_PRESENT(0));
             let _ = self.dcomp.Commit();
 
             let end_lost = matches!(
