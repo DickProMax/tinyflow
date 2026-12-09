@@ -54,10 +54,10 @@ const SETTINGS_CLASS: PCWSTR = w!("TinyFlowSettingsWindow");
 const BRAND_ICON_KEY: &str = "__tinyflow_brand_icon__";
 const TIMER_TELEMETRY_POLL: usize = 101;
 const WM_OPTIMIZE_DONE: u32 = WM_APP + 41;
-const DEFAULT_W_DIP: i32 = 736;
-const DEFAULT_H_DIP: i32 = 516;
-const MIN_W_DIP: i32 = 660;
-const MIN_H_DIP: i32 = 440;
+const DEFAULT_W_DIP: i32 = 620;
+const DEFAULT_H_DIP: i32 = 512;
+const MIN_W_DIP: i32 = 580;
+const MIN_H_DIP: i32 = 430;
 const HEADER_H: f32 = 44.0;
 const STATUS_BAR_H: f32 = 26.0;
 
@@ -1144,9 +1144,9 @@ impl SettingsApp {
             (Tab::EcoPlayback, s.tab_eco),
             (Tab::SystemDiag, s.tab_system),
         ];
-        let tab_w = 96.0;
+        let tab_w = ((w - 340.0) / 3.0).clamp(76.0, 96.0);
         let rail_w = tab_w * 3.0 + 6.0;
-        let rail_x = ((w - rail_w) * 0.5).clamp(166.0, (w - rail_w - 186.0).max(166.0));
+        let rail_x = ((w - rail_w) * 0.5).clamp(162.0, (w - rail_w - 172.0).max(162.0));
         let rail_rc = rect(rail_x, 6.5, rail_x + rail_w, HEADER_H - 6.5);
         self.renderer
             .fill_glass(rail_rc, 8.5, p.card_bg, p.glass_rim);
@@ -1191,9 +1191,9 @@ impl SettingsApp {
         }
 
         // Right: quick Language pill + Pause/Resume + Quit daemon
-        let quit_rc = rect(w - 58.0, 8.0, w - 14.0, HEADER_H - 8.0);
-        let pause_rc = rect(w - 134.0, 8.0, w - 64.0, HEADER_H - 8.0);
-        let lang_rc = rect(w - 180.0, 8.0, w - 140.0, HEADER_H - 8.0);
+        let quit_rc = rect(w - 52.0, 8.0, w - 12.0, HEADER_H - 8.0);
+        let pause_rc = rect(w - 122.0, 8.0, w - 58.0, HEADER_H - 8.0);
+        let lang_rc = rect(w - 166.0, 8.0, w - 128.0, HEADER_H - 8.0);
 
         let lang_code = match self.lang {
             Lang::Zh => "中文",
@@ -2981,12 +2981,9 @@ impl SettingsApp {
         make_action: fn(T) -> Action,
     ) {
         let p = self.palette;
-        let seg_area_w = if options.len() >= 6 {
-            (w * 0.62).clamp(290.0, 440.0)
-        } else {
-            (w * 0.56).clamp(250.0, 390.0)
-        };
-        let left_max = x + w - seg_area_w - 16.0;
+        let label_col_w = (w * 0.24).clamp(132.0, 154.0);
+        let seg_area_w = (w - label_col_w - 24.0).max(240.0);
+        let left_max = x + 12.0 + label_col_w;
         let has_info = !sub.is_empty();
         let title_right = if has_info { left_max - 20.0 } else { left_max };
 
