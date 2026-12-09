@@ -88,10 +88,16 @@ pub fn install_self(enable_autostart: bool, relaunch_daemon: bool) -> Result<Pat
         let _ = ipc::send_command("QUIT");
         std::thread::sleep(std::time::Duration::from_millis(350));
 
-        // Retry copy briefly in case the exiting process is still releasing its file lock.
+        // Clean up any leftover `.exe.old` from a prior live upgrade.
+        let old_target = dir.join("tinyflow.exe.old");
+        let _ = fs::remove_file(&old_target);
+
+        // Retry copy briefly in case the exiting daemon is still releasing its file lock;
+        // if an open `--settings` window still holds a lock on `target`, rename it to `.exe.old`
+        // (allowed by NTFS on running executables) so in-place upgrade succeeds cleanly!
         let mut last_err = String::new();
         let mut copied = false;
-        for _ in 0..8 {
+        for attempt in 0..8 {
             match fs::copy(&current, &target) {
                 Ok(_) => {
                     copied = true;
@@ -99,6 +105,9 @@ pub fn install_self(enable_autostart: bool, relaunch_daemon: bool) -> Result<Pat
                 }
                 Err(e) => {
                     last_err = e.to_string();
+                    if attempt == 2 && target.exists() {
+                        let _ = fs::rename(&target, &old_target);
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(200));
                 }
             }

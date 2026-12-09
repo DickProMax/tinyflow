@@ -101,6 +101,7 @@ pub struct Strings {
     pub tab_system: &'static str,
     pub btn_pause: &'static str,
     pub btn_resume: &'static str,
+    pub btn_start_engine: &'static str,
     pub btn_quit: &'static str,
 
     // Install banners & onboarding
@@ -240,6 +241,7 @@ pub struct Strings {
     // Toasts & messages
     pub toast_saved: &'static str,
     pub toast_saved_offline: &'static str,
+    pub toast_engine_started: &'static str,
     pub toast_unsupported: &'static str,
     pub toast_missing_file: &'static str,
     pub toast_cleaned_missing: &'static str,
@@ -271,6 +273,7 @@ static STR_ZH: Strings = Strings {
     tab_system: "系统与诊断",
     btn_pause: "⏸ 暂停",
     btn_resume: "▶ 恢复",
+    btn_start_engine: "▶ 启动壁纸",
     btn_quit: "退出",
 
     banner_downloads: "当前在下载/临时目录运行 · 建议一键安装至固定路径并创建开始菜单图标",
@@ -404,6 +407,7 @@ static STR_ZH: Strings = Strings {
 
     toast_saved: "已应用并实时生效",
     toast_saved_offline: "已保存配置（后台未运行）",
+    toast_engine_started: "已自动启动壁纸引擎并应用！",
     toast_unsupported: "仅支持 MP4 / MOV / MKV / WMV / WebM",
     toast_missing_file: "该视频文件已移动或删除，可点「清理失效」移除",
     toast_cleaned_missing: "已清理所有失效壁纸条目",
@@ -425,6 +429,7 @@ static STR_JA: Strings = Strings {
     tab_system: "システム・診断",
     btn_pause: "⏸ 一時停止",
     btn_resume: "▶ 再開",
+    btn_start_engine: "▶ 壁紙起動",
     btn_quit: "終了",
 
     banner_downloads: "ダウンロードフォルダで実行中 · 本機へインストールすると安定して動作します",
@@ -558,6 +563,7 @@ static STR_JA: Strings = Strings {
 
     toast_saved: "設定を適用しました",
     toast_saved_offline: "設定を保存しました（常駐未起動）",
+    toast_engine_started: "壁紙エンジンを自動起動して適用しました！",
     toast_unsupported: "MP4 / MOV / MKV / WMV / WebM のみ対応",
     toast_missing_file: "ファイルが見つかりません（不明を削除で整理可）",
     toast_cleaned_missing: "リンク切れの壁紙を整理しました",
@@ -579,6 +585,7 @@ static STR_EN: Strings = Strings {
     tab_system: "System & Diag",
     btn_pause: "⏸ Pause",
     btn_resume: "▶ Resume",
+    btn_start_engine: "▶ Start",
     btn_quit: "Quit",
 
     banner_downloads: "Running from Downloads/Temp · Install locally for Start Menu shortcuts & safe updates",
@@ -712,6 +719,7 @@ static STR_EN: Strings = Strings {
 
     toast_saved: "Applied live",
     toast_saved_offline: "Saved (daemon offline)",
+    toast_engine_started: "Started wallpaper engine & applied!",
     toast_unsupported: "Only MP4 / MOV / MKV / WMV / WebM supported",
     toast_missing_file: "Video file moved or deleted (click Clean Missing)",
     toast_cleaned_missing: "Cleaned missing wallpaper entries",
@@ -733,6 +741,7 @@ static STR_ES: Strings = Strings {
     tab_system: "Sistema",
     btn_pause: "⏸ Pausa",
     btn_resume: "▶ Seguir",
+    btn_start_engine: "▶ Iniciar",
     btn_quit: "Salir",
 
     banner_downloads: "Ejecutando en Descargas · Instala en local para accesos del Menú Inicio",
@@ -866,6 +875,7 @@ static STR_ES: Strings = Strings {
 
     toast_saved: "Aplicado en vivo",
     toast_saved_offline: "Guardado (servicio inactivo)",
+    toast_engine_started: "¡Motor de fondo iniciado y aplicado!",
     toast_unsupported: "Solo se admite MP4 / MOV / MKV / WMV / WebM",
     toast_missing_file: "Archivo movido o borrado (pulsa Limpiar rotos)",
     toast_cleaned_missing: "Entradas rotas eliminadas",
@@ -887,6 +897,7 @@ static STR_FR: Strings = Strings {
     tab_system: "Système",
     btn_pause: "⏸ Pause",
     btn_resume: "▶ Lire",
+    btn_start_engine: "▶ Lancer",
     btn_quit: "Quitter",
 
     banner_downloads: "Lancé depuis Téléchargements · Installez en local pour le Menu Démarrer",
@@ -1020,6 +1031,7 @@ static STR_FR: Strings = Strings {
 
     toast_saved: "Appliqué en direct",
     toast_saved_offline: "Enregistré (service arrêté)",
+    toast_engine_started: "Moteur démarré et fond appliqué !",
     toast_unsupported: "Formats pris en charge : MP4 / MOV / MKV / WMV / WebM",
     toast_missing_file: "Fichier déplacé ou supprimé (cliquez Nettoyer)",
     toast_cleaned_missing: "Entrées manquantes nettoyées",

@@ -102,6 +102,7 @@ enum Action {
     RefreshRunningApps,
     ToggleAutostart,
     ToggleManualPause,
+    StartDaemon,
     InstallToMachine,
     DismissInstallBanner,
     OpenInstallFolder,
@@ -397,6 +398,29 @@ impl SettingsApp {
         self.request_repaint();
     }
 
+    /// Launches the background `tinyflow.exe` wallpaper daemon inside the current user's desktop
+    /// session if it is not yet running, and waits briefly for IPC telemetry to come online.
+    fn ensure_daemon_running(&mut self) -> bool {
+        if ipc::send_command("RELOAD").is_some() {
+            self.telemetry = ipc::query_telemetry();
+            return true;
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
+        if std::process::Command::new(exe).spawn().is_err() {
+            return false;
+        }
+        for _ in 0..8 {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            if let Some(tele) = ipc::query_telemetry() {
+                self.telemetry = Some(tele);
+                return true;
+            }
+        }
+        true
+    }
+
     fn apply_language(&mut self, setting: LanguageSetting) {
         self.config.language = setting;
         let resolved = setting.resolve();
@@ -466,8 +490,16 @@ impl SettingsApp {
         } else {
             self.config.video_path = path;
         }
-        let msg = tr(self.lang).toast_saved;
-        self.save_and_reload(msg);
+        let _ = self.config.save();
+        if ipc::send_command("RELOAD").is_some() {
+            self.toast = Some(tr(self.lang).toast_saved.to_string());
+            self.telemetry = ipc::query_telemetry();
+        } else if self.ensure_daemon_running() {
+            self.toast = Some(tr(self.lang).toast_engine_started.to_string());
+        } else {
+            self.toast = Some(tr(self.lang).toast_saved_offline.to_string());
+        }
+        self.request_repaint();
     }
 
     fn start_eco_optimize(&mut self, path: String) {
@@ -730,8 +762,27 @@ impl SettingsApp {
                 }
             }
             Action::ToggleManualPause => {
-                self.config.manual_paused = !self.config.manual_paused;
-                self.save_and_reload(s.toast_saved);
+                if self.telemetry.is_none() {
+                    self.config.manual_paused = false;
+                    let _ = self.config.save();
+                    if self.ensure_daemon_running() {
+                        self.toast = Some(s.toast_engine_started.to_string());
+                    }
+                    self.request_repaint();
+                } else {
+                    self.config.manual_paused = !self.config.manual_paused;
+                    self.save_and_reload(s.toast_saved);
+                }
+            }
+            Action::StartDaemon => {
+                self.config.manual_paused = false;
+                let _ = self.config.save();
+                if self.ensure_daemon_running() {
+                    self.toast = Some(s.toast_engine_started.to_string());
+                } else {
+                    self.toast = Some(s.toast_saved_offline.to_string());
+                }
+                self.request_repaint();
             }
             Action::InstallToMachine => {
                 let relaunch = self.telemetry.is_some();
@@ -948,12 +999,16 @@ impl SettingsApp {
         };
         self.draw_button(lang_rc, lang_code, false, Action::CycleLanguage);
 
-        let pause_lbl = if self.config.manual_paused {
-            s.btn_resume
+        if self.telemetry.is_none() {
+            self.draw_button(pause_rc, s.btn_start_engine, true, Action::StartDaemon);
         } else {
-            s.btn_pause
-        };
-        self.draw_button(pause_rc, pause_lbl, false, Action::ToggleManualPause);
+            let pause_lbl = if self.config.manual_paused {
+                s.btn_resume
+            } else {
+                s.btn_pause
+            };
+            self.draw_button(pause_rc, pause_lbl, false, Action::ToggleManualPause);
+        }
 
         let quit_hov = pt_in_rect(self.mouse_x, self.mouse_y, quit_rc);
         if quit_hov {
@@ -1047,9 +1102,15 @@ impl SettingsApp {
             .unwrap_or_default();
 
         if mons.is_empty() {
+            self.draw_button(
+                rect(x + 8.0, y + 7.0, x + 104.0, y + 35.0),
+                s.btn_start_engine,
+                true,
+                Action::StartDaemon,
+            );
             self.renderer.draw_text(
                 s.daemon_offline_short,
-                rect(x + 12.0, y, x + w - right_reserved, y + 42.0),
+                rect(x + 112.0, y, x + w - right_reserved, y + 42.0),
                 &self.renderer.font_small,
                 p.text_secondary,
                 false,
@@ -2042,12 +2103,18 @@ impl SettingsApp {
                 .stroke_round_rect(empty, 8.0, p.card_border, 1.0);
             self.renderer.draw_text(
                 s.daemon_offline_diag,
-                empty,
+                rect(x + 14.0, y, x + w - 118.0, y + 44.0),
                 &self.renderer.font_small,
                 p.text_secondary,
-                true,
+                false,
                 false,
                 true,
+            );
+            self.draw_button(
+                rect(x + w - 108.0, y + 8.0, x + w - 10.0, y + 36.0),
+                s.btn_start_engine,
+                true,
+                Action::StartDaemon,
             );
             y += 52.0;
         }
