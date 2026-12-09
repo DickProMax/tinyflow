@@ -14,10 +14,10 @@ use windows::Win32::Media::MediaFoundation::{
     MFNominalRange_0_255, MFVideoArea, MFVideoFormat_NV12, MFVideoFormat_P010,
     MFVideoTransFunc_2084, MFVideoTransferMatrix_BT2020_10, MFVideoTransferMatrix_BT2020_12,
     MFVideoTransferMatrix_BT601, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
-    MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
-    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
-    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
+    MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+    MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX,
+    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM,
 };
 
@@ -55,8 +55,12 @@ pub struct DecodedFrame {
     pub _sample: IMFSample,
     pub texture: ID3D11Texture2D,
     pub subresource_index: u32,
+    pub display_offset_x: u32,
+    pub display_offset_y: u32,
     pub display_width: u32,
     pub display_height: u32,
+    pub par_num: u32,
+    pub par_den: u32,
     pub color_space: VideoColorSpace,
     pub _timestamp_hns: i64,
     pub is_hw_decode: bool,
@@ -65,11 +69,15 @@ pub struct DecodedFrame {
 
 /// Zero-dependency Media Foundation video-only hardware decoder.
 /// Explicitly disables audio streams so WASAPI / audio decoders are never initialized.
-/// Supports NV12 (8-bit SDR) and P010 (10-bit HDR10) with accurate color-space metadata.
+/// Supports NV12 (8-bit SDR) and P010 (10-bit HDR10) with accurate color-space & PAR metadata.
 pub struct VideoDecoder {
     reader: IMFSourceReader,
+    pub offset_x: u32,
+    pub offset_y: u32,
     pub width: u32,
     pub height: u32,
+    pub par_num: u32,
+    pub par_den: u32,
     pub native_fps: f32,
     pub color_space: VideoColorSpace,
     pub last_hw_decode: bool,
@@ -131,14 +139,18 @@ impl VideoDecoder {
                 )?;
             }
 
-            let (width, height, native_fps, cur_cs) = read_media_metrics(&reader, native_cs);
+            let m = read_media_metrics(&reader, native_cs);
 
             Ok(Self {
                 reader,
-                width,
-                height,
-                native_fps,
-                color_space: cur_cs,
+                offset_x: m.offset_x,
+                offset_y: m.offset_y,
+                width: m.width,
+                height: m.height,
+                par_num: m.par_num,
+                par_den: m.par_den,
+                native_fps: m.fps,
+                color_space: m.color_space,
                 last_hw_decode: true,
                 sw_upload_tex: None,
                 sw_upload_w: 0,
@@ -169,11 +181,15 @@ impl VideoDecoder {
             }
 
             if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 {
-                let (w, h, fps, cs) = read_media_metrics(&self.reader, self.color_space);
-                self.width = w;
-                self.height = h;
-                self.native_fps = fps;
-                self.color_space = cs;
+                let m = read_media_metrics(&self.reader, self.color_space);
+                self.offset_x = m.offset_x;
+                self.offset_y = m.offset_y;
+                self.width = m.width;
+                self.height = m.height;
+                self.par_num = m.par_num;
+                self.par_den = m.par_den;
+                self.native_fps = m.fps;
+                self.color_space = m.color_space;
                 format_changed = true;
             }
 
@@ -207,8 +223,12 @@ impl VideoDecoder {
                         _sample: sample,
                         texture,
                         subresource_index,
+                        display_offset_x: self.offset_x,
+                        display_offset_y: self.offset_y,
                         display_width: self.width,
                         display_height: self.height,
+                        par_num: self.par_num,
+                        par_den: self.par_den,
                         color_space: self.color_space,
                         _timestamp_hns: timestamp,
                         is_hw_decode: true,
@@ -224,8 +244,12 @@ impl VideoDecoder {
                     _sample: sample,
                     texture: tex,
                     subresource_index: 0,
+                    display_offset_x: self.offset_x,
+                    display_offset_y: self.offset_y,
                     display_width: self.width,
                     display_height: self.height,
+                    par_num: self.par_num,
+                    par_den: self.par_den,
                     color_space: self.color_space,
                     _timestamp_hns: timestamp,
                     is_hw_decode: false,
@@ -366,15 +390,37 @@ unsafe fn detect_color_space(mt: &IMFMediaType) -> VideoColorSpace {
     }
 }
 
+struct MediaMetrics {
+    offset_x: u32,
+    offset_y: u32,
+    width: u32,
+    height: u32,
+    par_num: u32,
+    par_den: u32,
+    fps: f32,
+    color_space: VideoColorSpace,
+}
+
 fn read_media_metrics(
     reader: &IMFSourceReader,
     fallback_cs: VideoColorSpace,
-) -> (u32, u32, f32, VideoColorSpace) {
+) -> MediaMetrics {
     unsafe {
         let Ok(mt) = reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32) else {
-            return (1920, 1080, 30.0, fallback_cs);
+            return MediaMetrics {
+                offset_x: 0,
+                offset_y: 0,
+                width: 1920,
+                height: 1080,
+                par_num: 1,
+                par_den: 1,
+                fps: 30.0,
+                color_space: fallback_cs,
+            };
         };
 
+        let mut offset_x = 0u32;
+        let mut offset_y = 0u32;
         let mut width = 1920u32;
         let mut height = 1080u32;
         if let Ok(packed) = mt.GetUINT64(&MF_MT_FRAME_SIZE) {
@@ -395,8 +441,21 @@ fn read_media_metrics(
         {
             let area: MFVideoArea = std::ptr::read_unaligned(area_bytes.as_ptr() as *const _);
             if area.Area.cx > 0 && area.Area.cy > 0 {
+                offset_x = area.OffsetX.value.max(0) as u32;
+                offset_y = area.OffsetY.value.max(0) as u32;
                 width = area.Area.cx as u32;
                 height = area.Area.cy as u32;
+            }
+        }
+
+        let mut par_num = 1u32;
+        let mut par_den = 1u32;
+        if let Ok(packed_par) = mt.GetUINT64(&MF_MT_PIXEL_ASPECT_RATIO) {
+            let n = (packed_par >> 32) as u32;
+            let d = (packed_par & 0xFFFF_FFFF) as u32;
+            if n > 0 && d > 0 {
+                par_num = n;
+                par_den = d;
             }
         }
 
@@ -417,6 +476,15 @@ fn read_media_metrics(
             fallback_cs
         };
 
-        (width.max(2), height.max(2), fps, cs)
+        MediaMetrics {
+            offset_x,
+            offset_y,
+            width: width.max(2),
+            height: height.max(2),
+            par_num,
+            par_den,
+            fps,
+            color_space: cs,
+        }
     }
 }

@@ -78,12 +78,11 @@ unsafe fn transcode_inner(input_path: &str) -> Result<PathBuf, String> {
     let src_fps_den = ((packed_fps & 0xFFFF_FFFF) as u32).max(1);
     let src_fps = (src_fps_num as f64 / src_fps_den as f64).clamp(1.0, 240.0);
 
-    // Cap to <= 1920x1080 preserving aspect ratio and even dimensions
-    let scale = (1920.0 / src_w as f64).min(1080.0 / src_h as f64).min(1.0);
-    let dst_w = (((src_w as f64 * scale).round() as u32) & !1).max(2);
-    let dst_h = (((src_h as f64 * scale).round() as u32) & !1).max(2);
+    // Auto-adapt target resolution to the connected display (clamped to eco-friendly <= 2560x1600)
+    // and respect video orientation so portrait videos aren't crushed into landscape bounds.
+    let (cap_long, cap_short) = detect_eco_display_caps();
+    let (dst_w, dst_h, bitrate) = compute_eco_target_size(src_w, src_h, cap_long, cap_short);
     let dst_fps: u32 = if src_fps <= 25.5 { 24 } else { 30 };
-    let bitrate: u32 = if dst_w >= 1600 { 5_000_000 } else { 3_000_000 };
 
     // Request NV12 output from reader at target resolution
     let dec_mt: IMFMediaType = MFCreateMediaType().map_err(|e| e.to_string())?;
@@ -228,4 +227,70 @@ unsafe fn transcode_inner(input_path: &str) -> Result<PathBuf, String> {
     }
 
     Ok(out_path)
+}
+
+fn detect_eco_display_caps() -> (u32, u32) {
+    let monitors = crate::desktop::enumerate_monitors();
+    let mut best_long = 1920u32;
+    let mut best_short = 1080u32;
+    for m in monitors {
+        let w = m.width().max(2) as u32;
+        let h = m.height().max(2) as u32;
+        let long = w.max(h);
+        let short = w.min(h);
+        if long * short > best_long * best_short {
+            best_long = long;
+            best_short = short;
+        }
+    }
+    (best_long.clamp(1920, 2560), best_short.clamp(1080, 1600))
+}
+
+/// Computes orientation-aware, even-aligned eco transcode dimensions & H.264 bitrate.
+pub fn compute_eco_target_size(
+    src_w: u32,
+    src_h: u32,
+    cap_long: u32,
+    cap_short: u32,
+) -> (u32, u32, u32) {
+    let (max_w, max_h) = if src_h > src_w {
+        (cap_short.max(2), cap_long.max(2))
+    } else {
+        (cap_long.max(2), cap_short.max(2))
+    };
+    let scale = (max_w as f64 / src_w.max(2) as f64)
+        .min(max_h as f64 / src_h.max(2) as f64)
+        .min(1.0);
+    let dst_w = (((src_w as f64 * scale).round() as u32) & !1).max(2);
+    let dst_h = (((src_h as f64 * scale).round() as u32) & !1).max(2);
+    let long = dst_w.max(dst_h);
+    let bitrate = if long > 2000 {
+        7_000_000
+    } else if long >= 1600 {
+        5_000_000
+    } else {
+        3_000_000
+    };
+    (dst_w, dst_h, bitrate)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_portrait_resolution_without_landscape_crush() {
+        let (w, h, _) = compute_eco_target_size(1080, 1920, 2560, 1600);
+        assert_eq!((w, h), (1080, 1920));
+    }
+
+    #[test]
+    fn downscales_4k_to_display_eco_cap_cleanly() {
+        let (w, h, br) = compute_eco_target_size(3840, 2160, 2560, 1600);
+        assert_eq!((w, h), (2560, 1440));
+        assert_eq!(br, 7_000_000);
+        let (w2, h2, br2) = compute_eco_target_size(3840, 2160, 1920, 1080);
+        assert_eq!((w2, h2), (1920, 1080));
+        assert_eq!(br2, 5_000_000);
+    }
 }

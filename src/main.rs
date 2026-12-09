@@ -31,9 +31,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, PostQuitMessage,
     RegisterClassExW, RegisterWindowMessageW, SetTimer, TranslateMessage, MSG, WM_APP, WM_COMMAND,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MBUTTONUP,
-    WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW,
-    WS_OVERLAPPED,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+    WM_MBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
+    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_OVERLAPPED,
 };
 
 use config::{AppConfig, MultiMonitorMode};
@@ -66,6 +66,8 @@ const TIMER_OCCLUSION_DEBOUNCE: usize = 2;
 const TIMER_HIBERNATE_CHECK: usize = 3;
 const TIMER_RESUME_HEAL: usize = 4;
 const TIMER_PLAYLIST: usize = 5;
+const TIMER_DISPLAY_SYNC: usize = 6;
+const TIMER_DISPLAY_SETTLE: usize = 7;
 
 const HOTKEY_PAUSE_ID: i32 = 1;
 const HOTKEY_NEXT_ID: i32 = 2;
@@ -418,6 +420,8 @@ fn run_daemon() {
         let _ = KillTimer(ctrl_hwnd, TIMER_HIBERNATE_CHECK);
         let _ = KillTimer(ctrl_hwnd, TIMER_RESUME_HEAL);
         let _ = KillTimer(ctrl_hwnd, TIMER_PLAYLIST);
+        let _ = KillTimer(ctrl_hwnd, TIMER_DISPLAY_SYNC);
+        let _ = KillTimer(ctrl_hwnd, TIMER_DISPLAY_SETTLE);
         DAEMON.with(|cell| {
             if let Some(mut st) = cell.borrow_mut().take() {
                 st.unregister_hotkeys();
@@ -443,8 +447,10 @@ fn compute_span_slices(
     let min_t = monitors.iter().map(|m| m.rect.top).min().unwrap_or(0);
     let max_r = monitors.iter().map(|m| m.rect.right).max().unwrap_or(1);
     let max_b = monitors.iter().map(|m| m.rect.bottom).max().unwrap_or(1);
-    let total_w = (max_r - min_l).max(1) as f32;
-    let total_h = (max_b - min_t).max(1) as f32;
+    let total_w_u32 = (max_r - min_l).max(1) as u32;
+    let total_h_u32 = (max_b - min_t).max(1) as u32;
+    let total_w = total_w_u32 as f32;
+    let total_h = total_h_u32 as f32;
 
     monitors
         .iter()
@@ -453,6 +459,8 @@ fn compute_span_slices(
             v0: ((m.rect.top - min_t) as f32 / total_h).clamp(0.0, 1.0),
             u1: ((m.rect.right - min_l) as f32 / total_w).clamp(0.0, 1.0),
             v1: ((m.rect.bottom - min_t) as f32 / total_h).clamp(0.0, 1.0),
+            virtual_w: total_w_u32,
+            virtual_h: total_h_u32,
         })
         .collect()
 }
@@ -768,6 +776,84 @@ impl DaemonState {
             build_monitor_slots(&self.gpu, &self.config, self.ctrl_hwnd, self.system_dark);
         self.topology = topology;
         self.slots = slots;
+        self.maybe_sync_static_wallpaper();
+        self.evaluate_all_monitors();
+        self.refresh_telemetry();
+    }
+
+    /// Schedules a two-stage display geometry sync (250ms fast + 850ms Progman-settle pass)
+    /// so resolution, DPI scale, rotation, or taskbar changes adapt seamlessly without flicker.
+    fn schedule_display_sync(&self) {
+        unsafe {
+            let _ = SetTimer(self.ctrl_hwnd, TIMER_DISPLAY_SYNC, 250, None);
+            let _ = SetTimer(self.ctrl_hwnd, TIMER_DISPLAY_SETTLE, 850, None);
+        }
+    }
+
+    /// Adapts wallpaper hosts & GPU swapchains IN-PLACE when resolution, DPI, or rotation changes
+    /// on the same set of monitors (zero decoder restart!). Falls back to rebuild on hot-plug.
+    fn sync_display_geometry(&mut self) {
+        let anchor = probe_desktop_anchor();
+        let monitors = enumerate_monitors();
+
+        let same_topology = anchor.topology == self.topology;
+        let same_monitors = monitors.len() == self.slots.len()
+            && monitors
+                .iter()
+                .zip(self.slots.iter())
+                .all(|(m, s)| m.device_name.eq_ignore_ascii_case(&s.desc.device_name));
+
+        if !same_topology || !same_monitors {
+            self.rebuild_hosts();
+            return;
+        }
+
+        let slices = compute_span_slices(&monitors, self.config.multi_monitor_mode);
+        let state = if self.config.manual_paused {
+            PlaybackState::Paused
+        } else {
+            PlaybackState::Active
+        };
+
+        let mut any_changed = false;
+        for (i, (slot, new_desc)) in self.slots.iter_mut().zip(monitors.into_iter()).enumerate() {
+            let geom_changed = slot.desc.rect.left != new_desc.rect.left
+                || slot.desc.rect.top != new_desc.rect.top
+                || slot.desc.rect.right != new_desc.rect.right
+                || slot.desc.rect.bottom != new_desc.rect.bottom
+                || slot.desc.work_rect.left != new_desc.work_rect.left
+                || slot.desc.work_rect.top != new_desc.work_rect.top
+                || slot.desc.work_rect.right != new_desc.work_rect.right
+                || slot.desc.work_rect.bottom != new_desc.work_rect.bottom
+                || slot.desc.dpi != new_desc.dpi;
+
+            slot.host.reposition(&anchor, &new_desc);
+            slot.desc = new_desc;
+            if geom_changed {
+                any_changed = true;
+            }
+
+            let video = self
+                .config
+                .video_for_monitor(&slot.desc.device_name, self.system_dark)
+                .to_string();
+            let slice = slices.get(i).copied().unwrap_or_default();
+            slot.player.update(
+                video,
+                self.config.scale_mode,
+                slice,
+                self.config.dim_percent,
+                state,
+                self.config.fps_cap,
+                self.config.speed_percent,
+                slot.desc.width() as u32,
+                slot.desc.height() as u32,
+            );
+        }
+
+        if any_changed {
+            self.maybe_sync_static_wallpaper();
+        }
         self.evaluate_all_monitors();
         self.refresh_telemetry();
     }
@@ -1001,6 +1087,12 @@ unsafe extern "system" fn ctrl_wnd_proc(
             }
             WM_SETTINGCHANGE => {
                 state.handle_system_theme_change();
+                // Taskbar work-area changes or Display Scaling (DPI %) changes also arrive here.
+                state.schedule_display_sync();
+                true
+            }
+            WM_DPICHANGED | WM_DISPLAYCHANGE => {
+                state.schedule_display_sync();
                 true
             }
             WM_POWERBROADCAST | WM_WTSSESSION_CHANGE => {
@@ -1022,10 +1114,6 @@ unsafe extern "system" fn ctrl_wnd_proc(
                 }
                 true
             }
-            WM_DISPLAYCHANGE => {
-                state.rebuild_hosts();
-                true
-            }
             WM_TIMER => {
                 match wparam.0 {
                     TIMER_OCCLUSION_DEBOUNCE => {
@@ -1041,6 +1129,14 @@ unsafe extern "system" fn ctrl_wnd_proc(
                     TIMER_RESUME_HEAL => {
                         let _ = KillTimer(hwnd, TIMER_RESUME_HEAL);
                         state.recover_gpu_and_hosts();
+                    }
+                    TIMER_DISPLAY_SYNC => {
+                        let _ = KillTimer(hwnd, TIMER_DISPLAY_SYNC);
+                        state.sync_display_geometry();
+                    }
+                    TIMER_DISPLAY_SETTLE => {
+                        let _ = KillTimer(hwnd, TIMER_DISPLAY_SETTLE);
+                        state.sync_display_geometry();
                     }
                     TIMER_PLAYLIST => {
                         state.next_wallpaper();

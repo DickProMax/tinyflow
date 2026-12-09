@@ -11,8 +11,8 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MONITORINFO,
-    MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
+    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -27,9 +27,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
     TranslateMessage, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, MINMAXINFO, MSG,
     SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, WM_APP, WM_CLOSE, WM_DESTROY,
-    WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
-    WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE,
+    WM_TIMER, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::config::{
@@ -343,11 +343,40 @@ unsafe fn compute_centered_window_rect(
         (0, 0, 1920, 1080)
     };
 
-    let px_w = desired_w.min((work_w - 32).max(640));
-    let px_h = desired_h.min((work_h - 32).max(440));
+    let px_w = desired_w.min((work_w - 24).max(480));
+    let px_h = desired_h.min((work_h - 24).max(360));
     let x = work_l + (work_w - px_w) / 2;
     let y = work_t + (work_h - px_h) / 2;
     (x, y, px_w, px_h)
+}
+
+/// Re-clamps an open Settings window inside the nearest monitor's work area after a live
+/// resolution or DPI scaling change so it never clips off-screen.
+unsafe fn clamp_window_to_monitor(hwnd: HWND) {
+    let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+        return;
+    }
+    let work_w = (mi.rcWork.right - mi.rcWork.left).max(480);
+    let work_h = (mi.rcWork.bottom - mi.rcWork.top).max(360);
+    let dpi = GetDpiForWindow(hwnd).max(96);
+    let ex_style = WS_EX_NOREDIRECTIONBITMAP | WS_EX_ACCEPTFILES;
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: (DEFAULT_W_DIP * dpi as i32) / 96,
+        bottom: (DEFAULT_H_DIP * dpi as i32) / 96,
+    };
+    let _ = AdjustWindowRectExForDpi(&mut rc, WS_OVERLAPPEDWINDOW, false, ex_style, dpi);
+    let w = (rc.right - rc.left).min((work_w - 24).max(480));
+    let h = (rc.bottom - rc.top).min((work_h - 24).max(360));
+    let x = mi.rcWork.left + (work_w - w) / 2;
+    let y = mi.rcWork.top + (work_h - h) / 2;
+    let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 impl SettingsApp {
@@ -2538,8 +2567,19 @@ unsafe extern "system" fn settings_wnd_proc(
     if msg == WM_GETMINMAXINFO && lparam.0 != 0 {
         let dpi = GetDpiForWindow(hwnd).max(96) as i32;
         let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
-        mmi.ptMinTrackSize.x = (MIN_W_DIP * dpi) / 96;
-        mmi.ptMinTrackSize.y = (MIN_H_DIP * dpi) / 96;
+        let mut min_w = (MIN_W_DIP * dpi) / 96;
+        let mut min_h = (MIN_H_DIP * dpi) / 96;
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            min_w = min_w.min((mi.rcWork.right - mi.rcWork.left - 24).max(480));
+            min_h = min_h.min((mi.rcWork.bottom - mi.rcWork.top - 24).max(360));
+        }
+        mmi.ptMinTrackSize.x = min_w;
+        mmi.ptMinTrackSize.y = min_h;
         return LRESULT(0);
     }
 
@@ -2584,6 +2624,19 @@ unsafe extern "system" fn settings_wnd_proc(
                 }
                 let mut cr = RECT::default();
                 let _ = GetClientRect(hwnd, &mut cr);
+                let _ = app.renderer.resize(
+                    (cr.right - cr.left).max(64) as u32,
+                    (cr.bottom - cr.top).max(64) as u32,
+                    dpi,
+                );
+                app.render();
+                true
+            }
+            WM_DISPLAYCHANGE => {
+                clamp_window_to_monitor(hwnd);
+                let mut cr = RECT::default();
+                let _ = GetClientRect(hwnd, &mut cr);
+                let dpi = GetDpiForWindow(hwnd).max(96) as f32;
                 let _ = app.renderer.resize(
                     (cr.right - cr.left).max(64) as u32,
                     (cr.bottom - cr.top).max(64) as u32,

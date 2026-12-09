@@ -1,6 +1,6 @@
 # TinyFlow
 
-> 面向 **Windows 11** 的极致省电、零外部依赖视频动态壁纸引擎（纯 Rust + Win32 / Media Foundation / DirectComposition，单文件约 **642 KB**，内置 **中文 / 日本語 / English / Español / Français** 五国语言）。
+> 面向 **Windows 11** 的极致省电、零外部依赖视频动态壁纸引擎（纯 Rust + Win32 / Media Foundation / DirectComposition，单文件约 **646 KB**，内置 **中文 / 日本語 / English / Español / Français** 五国语言）。
 
 [![Platform](https://img.shields.io/badge/Windows-11%2022H2--25H2-0078D4?logo=windows11)](https://github.com/DickProMax/tinyflow/releases)
 [![Release](https://img.shields.io/github/v/release/DickProMax/tinyflow?label=Download)](https://github.com/DickProMax/tinyflow/releases/latest)
@@ -16,7 +16,7 @@ TinyFlow 采用 **单文件自安装架构**（绿色免安装 + 内置规范安
 
 ### 方式 1：直接下载单文件（最简单 · 推荐）
 
-1. 前往 [**Releases 最新版本页**](https://github.com/DickProMax/tinyflow/releases/latest)，下载 **`tinyflow-x86_64-windows.exe`**（仅约 642 KB）。
+1. 前往 [**Releases 最新版本页**](https://github.com/DickProMax/tinyflow/releases/latest)，下载 **`tinyflow-x86_64-windows.exe`**（仅约 646 KB）。
 2. 直接双击运行：
    - **首次运行**会自动检测 Windows 系统显示语言（支持中/日/英/西/法）并弹出紧凑型 Win11 Mica 引导界面，**直接把本地 MP4 / MOV / MKV / WebM 视频拖进窗口**即可立即播放。
    - 若从「下载」文件夹运行，顶部会提示 **「一键安装」**，点击即可安装到 `%LOCALAPPDATA%\TinyFlow\tinyflow.exe`，同时自动创建 **开始菜单快捷方式** 与 **Windows「应用和功能」标准卸载项**。
@@ -45,7 +45,12 @@ cargo build --release
 
 ---
 
-## 二、核心特性（v0.4.0）
+## 二、核心特性（v0.5.0）
+
+### 全链路分辨率自动适应
+- **零中断原地分辨率 / DPI / 旋转自适应**：监听 `WM_DISPLAYCHANGE`、`WM_DPICHANGED` 与 `WM_SETTINGCHANGE`（含任务栏工作区变化与缩放比例调整），采用 250ms 快速响应 + 850ms 拓扑稳定双阶段防抖；同屏分辨率切换时**原地调整宿主窗口与 GPU 交换链，不销毁解码器、不从头重启播放**；外接显示器热插拔自动重构拓扑。
+- **真实比例跨屏拼接（Span）与非方形像素（PAR）纠正**：读取视频 `MF_MT_PIXEL_ASPECT_RATIO` 与显示裁切偏移（`MF_MT_MINIMUM_DISPLAY_APERTURE`）；跨屏模式按虚拟桌面总宽高比先做等比裁切再按各屏坐标切片，横跨双屏/异形多屏画面 0 拉伸、0 错位；边缘像素精确贴合无 1px 缝隙。
+- **自适应屏幕分辨率的省电转码 & 设置窗**：内置 Media Foundation 省电转码自动探测主屏物理分辨率并区分横竖屏（竖屏视频不再被压扁，2K/3K 屏自动保留 2560px 清晰度）；设置窗在 `720p` 至 `4K @ 250% DPI` 下自动贴合工作区不越界，分辨率切换时即时居中重适配。
 
 ### 五国语言支持
 - 内置 **中文 (`zh`)、日本語 (`ja`)、English (`en`)、Español (`es`)、Français (`fr`)** 完整界面、系统托盘菜单、托盘悬浮状态、文件选择器和卸载提示。

@@ -237,6 +237,34 @@ impl WallpaperHostWindow {
             Ok(Self { hwnd })
         }
     }
+
+    /// Seamlessly moves and resizes an existing host window in-place when display resolution,
+    /// DPI scaling, rotation, or virtual desktop origin changes (avoids recreating the player).
+    pub fn reposition(&self, anchor: &DesktopAnchor, monitor: &MonitorDescriptor) {
+        if self.hwnd.0.is_null() {
+            return;
+        }
+        let local_x = monitor.rect.left - anchor.parent_origin_x;
+        let local_y = monitor.rect.top - anchor.parent_origin_y;
+        let w = monitor.width();
+        let h = monitor.height();
+        let z_anchor = if anchor.insert_after.0.is_null() {
+            HWND_BOTTOM
+        } else {
+            anchor.insert_after
+        };
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                z_anchor,
+                local_x,
+                local_y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
 }
 
 impl Drop for WallpaperHostWindow {
