@@ -3,8 +3,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
 use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{
     CreateEventW, CreateWaitableTimerExW, ResetEvent, SetEvent, SetWaitableTimer,
     WaitForMultipleObjects, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE,
@@ -195,6 +197,7 @@ impl MonitorPlayer {
         let handle = thread::Builder::new()
             .name("tinyflow-player".to_string())
             .spawn(move || {
+                super::configure_player_thread_qos();
                 let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
                 run_worker_loop(
                     gpu,
@@ -349,8 +352,9 @@ fn run_worker_loop(
 
     let mut decoder: Option<VideoDecoder> = None;
     let mut opened_path = String::new();
-    let mut pending_post_open_trim = false;
     let mut next_frame_due = Instant::now();
+    let mut is_first_frame = true;
+    let mut last_frame_pts_hns: Option<i64> = None;
     let mut fps_window_start = Instant::now();
     let mut fps_frames = 0u32;
     let mut measured_fps = 0.0f32;
@@ -358,6 +362,8 @@ fn run_worker_loop(
     let mut failed_path = String::new();
     let mut consecutive_errors = 0u32;
     let mut last_tele_sig: Option<(PlaybackState, RenderPath, bool, u32, u32)> = None;
+    let mut dwm_poll_counter = 0u32;
+    let mut cached_dwm_timing: Option<(i64, i64, i64)> = None; // (qpc_freq, qpc_vblank, refresh_period)
 
     loop {
         let cfg = {
@@ -385,8 +391,14 @@ fn run_worker_loop(
                             // Non-destructive trim so hibernating one monitor never clears
                             // shared D3D11 immediate context state while another monitor plays.
                             gpu.trim_caches();
+                            // Reclaim resident pages ONLY when dormant (never mid-playback!).
+                            crate::player::trim_working_set();
                         }
                         last_tele_sig = None;
+                        last_frame_pts_hns = None;
+                        is_first_frame = true;
+                        dwm_poll_counter = 0;
+                        cached_dwm_timing = None;
                         measured_fps = 0.0;
                         update_telemetry(
                             &telemetry,
@@ -420,6 +432,10 @@ fn run_worker_loop(
                         );
                         guard = cvar.wait(guard).unwrap();
                         next_frame_due = Instant::now();
+                        is_first_frame = true;
+                        last_frame_pts_hns = None;
+                        dwm_poll_counter = 0;
+                        cached_dwm_timing = None;
                         fps_window_start = Instant::now();
                         fps_frames = 0;
                     }
@@ -448,6 +464,10 @@ fn run_worker_loop(
             opened_path.clear();
             failed_path.clear();
             frame_skip_accum = 0.0;
+            last_frame_pts_hns = None;
+            is_first_frame = true;
+            dwm_poll_counter = 0;
+            cached_dwm_timing = None;
             if had_prev_decoder {
                 gpu.trim_caches();
             }
@@ -456,7 +476,6 @@ fn run_worker_loop(
                 Ok(dec) => {
                     opened_path = cfg.video_path.clone();
                     decoder = Some(dec);
-                    pending_post_open_trim = true;
                     last_tele_sig = None;
                     consecutive_errors = 0;
                     presenter.reset_mpo_blocks();
@@ -496,58 +515,9 @@ fn run_worker_loop(
             native_fps
         };
 
-        let now = Instant::now();
-        if next_frame_due > now {
-            let wait_dur = next_frame_due - now;
-            if let Some(ref p) = pacer {
-                // Reset wake event under lock AFTER checking state so we never miss a wake signal.
-                let aborted = {
-                    let (lock, _) = &*control;
-                    let guard = lock.lock().unwrap();
-                    let stop_or_idle = guard.stop
-                        || matches!(
-                            guard.desired_state,
-                            PlaybackState::Paused
-                                | PlaybackState::Hibernated
-                                | PlaybackState::NoVideo
-                        )
-                        || guard.video_path != opened_path;
-                    if !stop_or_idle {
-                        p.reset_wake();
-                    }
-                    stop_or_idle
-                };
-                if aborted {
-                    continue;
-                }
-                p.wait_until(wait_dur);
-                let (lock, _) = &*control;
-                let guard = lock.lock().unwrap();
-                if guard.stop
-                    || matches!(
-                        guard.desired_state,
-                        PlaybackState::Paused | PlaybackState::Hibernated | PlaybackState::NoVideo
-                    )
-                    || guard.video_path != opened_path
-                {
-                    continue;
-                }
-            } else {
-                let (lock, cvar) = &*control;
-                let guard = lock.lock().unwrap();
-                let (guard, _) = cvar.wait_timeout(guard, wait_dur).unwrap();
-                if guard.stop
-                    || matches!(
-                        guard.desired_state,
-                        PlaybackState::Paused | PlaybackState::Hibernated | PlaybackState::NoVideo
-                    )
-                    || guard.video_path != opened_path
-                {
-                    continue;
-                }
-            }
-        }
-
+        // 1) PRE-DECODE NEXT FRAME BEFORE SLEEPING:
+        // Hides 4K/5K demux, keyframe decode, and EOF seek latency inside the inter-frame
+        // wait window so `present()` fires at the exact due timestamp with near-zero jitter.
         let ratio = (native_fps / target_fps).max(1.0);
         frame_skip_accum += ratio - 1.0;
         let frames_to_skip = frame_skip_accum.floor() as u32;
@@ -558,84 +528,9 @@ fn run_worker_loop(
             }
         }
 
-        match dec.read_next_frame(&gpu) {
-            Ok(Some(frame)) => {
-                let hit_eof = dec.take_eof_reached();
-                if hit_eof && cfg.notify_eof && video_eof_msg != 0 && !notify_ctrl_hwnd.0.is_null()
-                {
-                    unsafe {
-                        let _ = PostMessageW(
-                            notify_ctrl_hwnd,
-                            video_eof_msg,
-                            WPARAM(monitor_index),
-                            LPARAM(0),
-                        );
-                    }
-                }
-                if let Err(e) = presenter.present(&gpu, &frame) {
-                    consecutive_errors += 1;
-                    if (is_device_lost(&e) || gpu.is_device_lost() || consecutive_errors >= 3)
-                        && !notify_ctrl_hwnd.0.is_null()
-                    {
-                        unsafe {
-                            let _ = PostMessageW(
-                                notify_ctrl_hwnd,
-                                gpu_lost_msg,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
-                        }
-                        break;
-                    }
-                    update_telemetry(
-                        &telemetry,
-                        cfg.desired_state,
-                        presenter.active_path(),
-                        frame.is_hw_decode,
-                        measured_fps,
-                        frame.display_width,
-                        frame.display_height,
-                        &opened_path,
-                        Some(format!("Present error: {e}")),
-                    );
-                } else {
-                    if pending_post_open_trim {
-                        pending_post_open_trim = false;
-                        crate::player::trim_working_set();
-                    }
-                    consecutive_errors = 0;
-                    fps_frames += 1;
-                    let elapsed = fps_window_start.elapsed().as_secs_f32();
-                    let mut fps_rolled = false;
-                    if elapsed >= 1.0 {
-                        measured_fps = fps_frames as f32 / elapsed;
-                        fps_frames = 0;
-                        fps_window_start = Instant::now();
-                        fps_rolled = true;
-                    }
-                    let sig = (
-                        cfg.desired_state,
-                        presenter.active_path(),
-                        frame.is_hw_decode,
-                        frame.display_width,
-                        frame.display_height,
-                    );
-                    if fps_rolled || last_tele_sig != Some(sig) {
-                        last_tele_sig = Some(sig);
-                        update_telemetry(
-                            &telemetry,
-                            cfg.desired_state,
-                            presenter.active_path(),
-                            frame.is_hw_decode,
-                            measured_fps,
-                            frame.display_width,
-                            frame.display_height,
-                            &opened_path,
-                            None,
-                        );
-                    }
-                }
-            }
+        let decoded = dec.read_next_frame(&gpu);
+        let frame = match decoded {
+            Ok(Some(f)) => f,
             Ok(None) => {
                 failed_path = opened_path.clone();
                 continue;
@@ -679,18 +574,304 @@ fn run_worker_loop(
                 thread::sleep(Duration::from_millis(200));
                 continue;
             }
+        };
+
+        let hit_eof = dec.take_eof_reached();
+        let interval_secs = compute_frame_interval_secs(
+            last_frame_pts_hns,
+            frame.timestamp_hns,
+            hit_eof,
+            target_fps,
+            native_fps,
+            cfg.fps_cap,
+            speed,
+        );
+        last_frame_pts_hns = Some(frame.timestamp_hns);
+        let frame_interval = Duration::from_secs_f64(interval_secs);
+
+        // 2) PRECISION WAIT UNTIL EXACT PRESENTATION DEADLINE (with gentle DWM VBlank PLL):
+        // On frame 0 after open/resume, present immediately (`is_first_frame`).
+        if !is_first_frame {
+            next_frame_due += frame_interval;
+
+            // Refresh DWM composition timing every ~15 frames (~0.25-0.5s) to track DRR 60<->120Hz
+            // cleanly with negligible overhead, then gently phase-lock inside the VBlank sweet spot.
+            if dwm_poll_counter == 0 || cached_dwm_timing.is_none() {
+                cached_dwm_timing = query_dwm_vblank_timing();
+            }
+            dwm_poll_counter = (dwm_poll_counter + 1) % 15;
+
+            let now = Instant::now();
+            if next_frame_due > now {
+                if let Some((qpc_freq, qpc_vblank, refresh_period)) = cached_dwm_timing {
+                    if let Some(qpc_now) = query_qpc_now() {
+                        let wait_ns = (next_frame_due - now).as_nanos() as i64;
+                        let nudge_ns = compute_vblank_phase_nudge_ns(
+                            qpc_now,
+                            qpc_freq,
+                            qpc_vblank,
+                            refresh_period,
+                            wait_ns,
+                            target_fps,
+                        );
+                        if nudge_ns > 0 {
+                            next_frame_due += Duration::from_nanos(nudge_ns as u64);
+                        } else if nudge_ns < 0 {
+                            let sub = Duration::from_nanos((-nudge_ns) as u64);
+                            next_frame_due = next_frame_due.checked_sub(sub).unwrap_or(now);
+                        }
+                    }
+                }
+            }
+
+            let now = Instant::now();
+            if next_frame_due > now {
+                let wait_dur = next_frame_due - now;
+                if let Some(ref p) = pacer {
+                    // Reset wake event under lock AFTER checking state so we never miss a wake signal.
+                    let aborted = {
+                        let (lock, _) = &*control;
+                        let guard = lock.lock().unwrap();
+                        let stop_or_idle = guard.stop
+                            || matches!(
+                                guard.desired_state,
+                                PlaybackState::Paused
+                                    | PlaybackState::Hibernated
+                                    | PlaybackState::NoVideo
+                            )
+                            || guard.video_path != opened_path;
+                        if !stop_or_idle {
+                            p.reset_wake();
+                        }
+                        stop_or_idle
+                    };
+                    if aborted {
+                        drop(frame);
+                        continue;
+                    }
+                    p.wait_until(wait_dur);
+                    let (lock, _) = &*control;
+                    let guard = lock.lock().unwrap();
+                    if guard.stop
+                        || matches!(
+                            guard.desired_state,
+                            PlaybackState::Paused
+                                | PlaybackState::Hibernated
+                                | PlaybackState::NoVideo
+                        )
+                        || guard.video_path != opened_path
+                    {
+                        drop(frame);
+                        continue;
+                    }
+                } else {
+                    let (lock, cvar) = &*control;
+                    let guard = lock.lock().unwrap();
+                    let (guard, _) = cvar.wait_timeout(guard, wait_dur).unwrap();
+                    if guard.stop
+                        || matches!(
+                            guard.desired_state,
+                            PlaybackState::Paused
+                                | PlaybackState::Hibernated
+                                | PlaybackState::NoVideo
+                        )
+                        || guard.video_path != opened_path
+                    {
+                        drop(frame);
+                        continue;
+                    }
+                }
+            } else if now > next_frame_due + frame_interval * 2 {
+                // Clamp runaway catch-up after an extreme external stall without rushing frames.
+                next_frame_due = now;
+            }
+        } else {
+            next_frame_due = Instant::now();
+            is_first_frame = false;
         }
 
-        let frame_interval = Duration::from_secs_f64(1.0 / target_fps as f64);
-        next_frame_due += frame_interval;
-        let after = Instant::now();
-        if after > next_frame_due + frame_interval * 2 {
-            next_frame_due = after;
+        // 3) INSTANT PRESENT AT THE EXACT DEADLINE:
+        if hit_eof && cfg.notify_eof && video_eof_msg != 0 && !notify_ctrl_hwnd.0.is_null() {
+            unsafe {
+                let _ = PostMessageW(
+                    notify_ctrl_hwnd,
+                    video_eof_msg,
+                    WPARAM(monitor_index),
+                    LPARAM(0),
+                );
+            }
+        }
+        if let Err(e) = presenter.present(&gpu, &frame) {
+            consecutive_errors += 1;
+            if (is_device_lost(&e) || gpu.is_device_lost() || consecutive_errors >= 3)
+                && !notify_ctrl_hwnd.0.is_null()
+            {
+                unsafe {
+                    let _ = PostMessageW(
+                        notify_ctrl_hwnd,
+                        gpu_lost_msg,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+                break;
+            }
+            update_telemetry(
+                &telemetry,
+                cfg.desired_state,
+                presenter.active_path(),
+                frame.is_hw_decode,
+                measured_fps,
+                frame.display_width,
+                frame.display_height,
+                &opened_path,
+                Some(format!("Present error: {e}")),
+            );
+        } else {
+            consecutive_errors = 0;
+            fps_frames += 1;
+            let elapsed = fps_window_start.elapsed().as_secs_f32();
+            let mut fps_rolled = false;
+            if elapsed >= 1.0 {
+                measured_fps = fps_frames as f32 / elapsed;
+                fps_frames = 0;
+                fps_window_start = Instant::now();
+                fps_rolled = true;
+            }
+            let sig = (
+                cfg.desired_state,
+                presenter.active_path(),
+                frame.is_hw_decode,
+                frame.display_width,
+                frame.display_height,
+            );
+            if fps_rolled || last_tele_sig != Some(sig) {
+                last_tele_sig = Some(sig);
+                update_telemetry(
+                    &telemetry,
+                    cfg.desired_state,
+                    presenter.active_path(),
+                    frame.is_hw_decode,
+                    measured_fps,
+                    frame.display_width,
+                    frame.display_height,
+                    &opened_path,
+                    None,
+                );
+            }
         }
     }
 
     drop(decoder);
     presenter.release_surfaces(&gpu);
+}
+
+/// Computes the exact presentation interval for the current decoded frame using its
+/// Media Foundation PTS (`timestamp_hns`), cleanly handling VFR videos, playback speed,
+/// downsampling, and seamless EOF wrap-around.
+fn compute_frame_interval_secs(
+    prev_pts_hns: Option<i64>,
+    curr_pts_hns: i64,
+    hit_eof: bool,
+    target_fps: f32,
+    native_fps: f32,
+    fps_cap: u32,
+    speed: f32,
+) -> f64 {
+    let nominal = 1.0 / (target_fps.max(1.0) as f64);
+    if hit_eof {
+        return nominal;
+    }
+    if let Some(prev) = prev_pts_hns {
+        if curr_pts_hns > prev {
+            let pts_delta =
+                (curr_pts_hns - prev) as f64 / 10_000_000.0 / (speed.clamp(0.25, 2.0) as f64);
+            let native_cadence = fps_cap == 0 || target_fps >= native_fps - 0.5;
+            if native_cadence {
+                if pts_delta >= nominal * 0.25 && pts_delta <= nominal * 3.0 {
+                    return pts_delta;
+                }
+            } else if pts_delta >= nominal * 0.5 && pts_delta <= nominal * 2.0 {
+                return pts_delta;
+            }
+        }
+    }
+    nominal
+}
+
+fn query_qpc_now() -> Option<i64> {
+    let mut now = 0i64;
+    unsafe {
+        if QueryPerformanceCounter(&mut now).is_ok() {
+            Some(now)
+        } else {
+            None
+        }
+    }
+}
+
+/// Queries DWM's live composition VBlank anchor and refresh period in QPC ticks.
+fn query_dwm_vblank_timing() -> Option<(i64, i64, i64)> {
+    let mut freq = 0i64;
+    let mut timing = DWM_TIMING_INFO {
+        cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        QueryPerformanceFrequency(&mut freq).ok()?;
+        DwmGetCompositionTimingInfo(None, &mut timing).ok()?;
+    }
+    let period = timing.qpcRefreshPeriod as i64;
+    let vblank = timing.qpcVBlank as i64;
+    if freq <= 0 || period <= 0 {
+        return None;
+    }
+    let refresh_hz = freq as f64 / period as f64;
+    if !(20.0..=500.0).contains(&refresh_hz) {
+        return None;
+    }
+    Some((freq, vblank, period))
+}
+
+/// Gentle VBlank phase-locked loop (PLL): when `target_fps` divides the display refresh rate
+/// cleanly (e.g. 30/60fps on 60/120Hz, 24fps on 120/144Hz), nudges `next_frame_due` by up to
+/// ±1.5 ms so `Present(0)` lands 25% into the refresh window instead of straddling VBlank edges
+/// (which causes 3:1 judder). Non-integer cadences (e.g. 24fps on 60Hz) return 0 unchanged.
+fn compute_vblank_phase_nudge_ns(
+    qpc_now: i64,
+    qpc_freq: i64,
+    qpc_vblank: i64,
+    refresh_period: i64,
+    wait_ns: i64,
+    target_fps: f32,
+) -> i64 {
+    if qpc_freq <= 0 || refresh_period <= 0 || target_fps < 1.0 {
+        return 0;
+    }
+    let refresh_hz = qpc_freq as f64 / refresh_period as f64;
+    if !(20.0..=500.0).contains(&refresh_hz) {
+        return 0;
+    }
+    let ratio = refresh_hz / target_fps as f64;
+    let nearest = ratio.round().max(1.0);
+    if (ratio - nearest).abs() > 0.04 {
+        return 0;
+    }
+
+    let wait_ticks = ((wait_ns as i128) * (qpc_freq as i128) / 1_000_000_000i128) as i64;
+    let target_qpc = qpc_now.saturating_add(wait_ticks);
+    let sweet_offset = refresh_period / 4;
+    let rem = (target_qpc - (qpc_vblank + sweet_offset)).rem_euclid(refresh_period);
+    let phase_err_ticks = if rem > refresh_period / 2 {
+        rem - refresh_period
+    } else {
+        rem
+    };
+
+    let err_ns = ((phase_err_ticks as i128) * 1_000_000_000i128 / (qpc_freq as i128)) as i64;
+    let period_ns = ((refresh_period as i128) * 1_000_000_000i128 / (qpc_freq as i128)) as i64;
+    let max_nudge_ns = (period_ns / 6).min(1_500_000);
+    (-(err_ns * 35 / 100)).clamp(-max_nudge_ns, max_nudge_ns)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -744,5 +925,53 @@ mod tests {
             (14.0..=26.0).contains(&dt_ms),
             "expected ~16.7ms high-res wait, got {dt_ms:.2}ms"
         );
+    }
+
+    #[test]
+    fn pts_interval_respects_vfr_speed_and_eof_wrap() {
+        // 30fps native VFR frame with 40ms PTS delta (400_000 hns) at 1.0x speed
+        let dt = compute_frame_interval_secs(Some(1_000_000), 1_400_000, false, 30.0, 30.0, 0, 1.0);
+        assert!((dt - 0.040).abs() < 1e-6);
+
+        // 0.5x playback speed doubles the frame display duration (33.33ms -> 66.67ms)
+        let dt_half =
+            compute_frame_interval_secs(Some(0), 333_333, false, 15.0, 15.0, 0, 0.5);
+        assert!((dt_half - 0.0666666).abs() < 1e-4);
+
+        // Seamless EOF wrap falls back cleanly to nominal interval (no backwards PTS jump)
+        let dt_eof =
+            compute_frame_interval_secs(Some(99_000_000), 0, true, 30.0, 30.0, 0, 1.0);
+        assert!((dt_eof - (1.0 / 30.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn vblank_pll_locks_integer_cadence_and_skips_pulldown() {
+        // 10 MHz QPC, 60 Hz display -> refresh_period = 166_667 ticks (16.6667 ms)
+        let freq = 10_000_000i64;
+        let period = 166_667i64;
+        let vblank = 1_000_000i64;
+
+        // Target lands right on a VBlank boundary (phase error = -4.167ms from 25% sweet spot):
+        // PLL nudges forward (+1.45ms) toward the safe 25% post-VBlank window.
+        let nudge = compute_vblank_phase_nudge_ns(
+            vblank,
+            freq,
+            vblank,
+            period,
+            33_333_400, // 2 refresh periods
+            30.0,
+        );
+        assert!(nudge > 1_000_000 && nudge <= 1_500_000, "unexpected nudge={nudge}");
+
+        // 24fps on 60Hz (2.5:1 pulldown) must NOT be pulled by the VBlank PLL.
+        let nudge_24 = compute_vblank_phase_nudge_ns(
+            vblank,
+            freq,
+            vblank,
+            period,
+            41_666_667,
+            24.0,
+        );
+        assert_eq!(nudge_24, 0);
     }
 }

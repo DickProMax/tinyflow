@@ -55,6 +55,7 @@ pub struct DaemonTelemetry {
     pub eco_qos_active: bool,
     pub manual_paused: bool,
     pub working_set_mb: f32,
+    pub usage_seconds: u64,
     pub monitors: Vec<MonitorStatusSnapshot>,
 }
 
@@ -70,6 +71,7 @@ impl DaemonTelemetry {
         s.push_str(&format!("eco_qos={}\n", self.eco_qos_active as u8));
         s.push_str(&format!("manual_paused={}\n", self.manual_paused as u8));
         s.push_str(&format!("mem_mb={:.1}\n", self.working_set_mb));
+        s.push_str(&format!("usage_secs={}\n", self.usage_seconds));
         for m in &self.monitors {
             s.push_str(&format!(
                 "mon={}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:.1}|{}|{}|{}\n",
@@ -107,6 +109,7 @@ impl DaemonTelemetry {
                 "eco_qos" => t.eco_qos_active = v == "1",
                 "manual_paused" => t.manual_paused = v == "1",
                 "mem_mb" => t.working_set_mb = v.parse().unwrap_or(0.0),
+                "usage_secs" => t.usage_seconds = v.parse().unwrap_or(0),
                 "mon" => {
                     let parts: Vec<&str> = v.splitn(14, '|').collect();
                     if parts.len() == 14 {
@@ -312,6 +315,7 @@ mod tests {
             eco_qos_active: true,
             manual_paused: false,
             working_set_mb: 24.5,
+            usage_seconds: 3725,
             monitors: vec![MonitorStatusSnapshot {
                 index: 0,
                 device_name: r"\\.\DISPLAY1".to_string(),
@@ -334,10 +338,11 @@ mod tests {
         let parsed = DaemonTelemetry::deserialize(&wire);
         assert_eq!(parsed.topology, orig.topology);
         assert_eq!(parsed.adapter_name, orig.adapter_name);
-        assert_eq!(parsed.is_low_power_gpu, true);
+        assert!(parsed.is_low_power_gpu);
+        assert_eq!(parsed.usage_seconds, 3725);
         assert_eq!(parsed.monitors.len(), 1);
         assert_eq!(parsed.monitors[0].width, 2560);
-        assert_eq!(parsed.monitors[0].hw_decode, true);
+        assert!(parsed.monitors[0].hw_decode);
         assert_eq!(parsed.monitors[0].video_path, r"D:\Videos\rain.mp4");
     }
 }

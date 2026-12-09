@@ -32,8 +32,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, PostQuitMessage,
     RegisterClassExW, RegisterWindowMessageW, SetTimer, TranslateMessage, MSG, WM_APP, WM_COMMAND,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOMPOSITIONCHANGED, WM_HOTKEY,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOMPOSITIONCHANGED, WM_ENDSESSION,
+    WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP,
     WM_SETTINGCHANGE, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_OVERLAPPED,
 };
 
@@ -56,9 +56,8 @@ use player::gpu::GpuContext;
 use player::worker::MonitorPlayer;
 use player::{current_working_set_mb, set_eco_qos, PlaybackState};
 use tray::{
-    pick_video_file, show_tray_context_menu, TrayIcon, CMD_NEXT_WALL, CMD_OPEN_SETTINGS,
-    CMD_PICK_VIDEO, CMD_QUIT, CMD_REATTACH, CMD_RECENT_BASE, CMD_RECENT_MAX, CMD_TOGGLE_PAUSE,
-    CMD_TRIM_VRAM, WM_TRAY_ICON,
+    pick_video_file, TrayIcon, CMD_NEXT_WALL, CMD_OPEN_SETTINGS, CMD_PICK_VIDEO, CMD_QUIT,
+    CMD_REATTACH, CMD_RECENT_BASE, CMD_RECENT_MAX, CMD_TOGGLE_PAUSE, CMD_TRIM_VRAM, WM_TRAY_ICON,
 };
 
 const CTRL_CLASS: PCWSTR = w!("TinyFlowControllerWindow");
@@ -110,6 +109,8 @@ struct DaemonState {
     last_gpu_recovery: Option<Instant>,
     playlist_scheduler: PlaylistScheduler,
     last_eof_advance: Option<Instant>,
+    usage_checkpoint: Instant,
+    usage_paused: bool,
 }
 
 /// Modal Win32 actions (`TrackPopupMenu`, `IFileOpenDialog::Show`) MUST run outside `DAEMON`'s
@@ -119,6 +120,7 @@ enum DeferredDaemonTask {
     ShowTrayMenu {
         hwnd: HWND,
         lang: i18n::Lang,
+        ui_theme: config::UiThemeStyle,
         is_paused: bool,
         library: Vec<String>,
         active_video: String,
@@ -350,6 +352,10 @@ fn run_daemon(silent: bool) {
         }
 
         let mut config = AppConfig::load();
+        let is_first_run = config.video_path.is_empty() && config.library.is_empty();
+        if config.seed_builtin_default_wallpaper() {
+            let _ = config.save();
+        }
         let mut playlist_scheduler = PlaylistScheduler::new();
         // Playlist "On Boot" rotation advances using the active video group & sequential/random order.
         if config.playlist_interval_mins == PLAYLIST_ON_BOOT {
@@ -427,7 +433,6 @@ fn run_daemon(silent: bool) {
             WM_IPC_WAKE,
         );
 
-        let is_first_run = config.video_path.is_empty() && config.library.is_empty();
         let (topology, slots) = build_monitor_slots(&gpu, &config, ctrl_hwnd);
 
         let mut state = DaemonState {
@@ -453,6 +458,8 @@ fn run_daemon(silent: bool) {
             last_gpu_recovery: None,
             playlist_scheduler,
             last_eof_advance: None,
+            usage_checkpoint: Instant::now(),
+            usage_paused: false,
         };
         state.sync_hotkeys();
         state.sync_playlist_timer();
@@ -492,6 +499,7 @@ fn run_daemon(silent: bool) {
         let _ = KillTimer(ctrl_hwnd, TIMER_GPU_RETRY);
         DAEMON.with(|cell| {
             if let Some(mut st) = cell.borrow_mut().take() {
+                st.flush_usage_time();
                 st.unregister_hotkeys();
             }
         });
@@ -857,7 +865,7 @@ impl DaemonState {
         }
 
         let mut any_changed = false;
-        for (slot, new_desc) in self.slots.iter_mut().zip(monitors.into_iter()) {
+        for (slot, new_desc) in self.slots.iter_mut().zip(monitors) {
             let geom_changed = slot.desc.rect.left != new_desc.rect.left
                 || slot.desc.rect.top != new_desc.rect.top
                 || slot.desc.rect.right != new_desc.rect.right
@@ -930,7 +938,7 @@ impl DaemonState {
 
         let mut any_repaired = false;
         let mut any_geom_changed = false;
-        for (slot, new_desc) in self.slots.iter_mut().zip(monitors.into_iter()) {
+        for (slot, new_desc) in self.slots.iter_mut().zip(monitors) {
             match slot.host.verify_and_repair(&anchor, &new_desc) {
                 HostHealth::NeedsRebuild => {
                     self.rebuild_hosts();
@@ -1017,7 +1025,37 @@ impl DaemonState {
         }
     }
 
+    fn live_usage_seconds(&self) -> u64 {
+        if self.usage_paused {
+            self.config.usage_seconds
+        } else {
+            self.config
+                .usage_seconds
+                .saturating_add(self.usage_checkpoint.elapsed().as_secs())
+        }
+    }
+
+    fn sync_usage_into_config(&mut self) -> u64 {
+        if self.usage_paused {
+            return 0;
+        }
+        let elapsed = self.usage_checkpoint.elapsed().as_secs();
+        if elapsed > 0 {
+            self.config.usage_seconds = self.config.usage_seconds.saturating_add(elapsed);
+            self.usage_checkpoint = Instant::now();
+        }
+        elapsed
+    }
+
+    /// Flushes accumulated active usage seconds to `config.ini` without using idle wakeup timers.
+    fn flush_usage_time(&mut self) {
+        if self.sync_usage_into_config() > 0 {
+            let _ = self.config.save();
+        }
+    }
+
     fn switch_global_video(&mut self, path: String) {
+        self.sync_usage_into_config();
         self.config.video_path = path.clone();
         self.config.add_to_library(&path);
         self.config.manual_paused = false;
@@ -1075,6 +1113,7 @@ impl DaemonState {
                     self.playlist_scheduler
                         .pick_next(&pool, &cur, self.config.playlist_order)
                 {
+                    self.sync_usage_into_config();
                     self.config.set_monitor_video(&dev, next);
                     let _ = self.config.save();
                     let cfg = self.config.clone();
@@ -1087,6 +1126,7 @@ impl DaemonState {
     }
 
     fn toggle_pause(&mut self) {
+        self.sync_usage_into_config();
         self.config.manual_paused = !self.config.manual_paused;
         let _ = self.config.save();
         let cfg = self.config.clone();
@@ -1162,10 +1202,16 @@ impl DaemonState {
         while let Ok(cmd) = self.ipc_rx.try_recv() {
             match cmd {
                 IpcCommand::ReloadConfig => {
-                    let cfg = AppConfig::load();
+                    let live_usage = self.live_usage_seconds();
+                    self.usage_checkpoint = Instant::now();
+                    let mut cfg = AppConfig::load();
+                    cfg.usage_seconds = cfg.usage_seconds.max(live_usage);
                     self.apply_config(cfg);
                 }
-                IpcCommand::OpenSettings => launch_settings_process(),
+                IpcCommand::OpenSettings => {
+                    self.flush_usage_time();
+                    launch_settings_process();
+                }
                 IpcCommand::TogglePause => self.toggle_pause(),
                 IpcCommand::NextWallpaper => self.next_wallpaper(true),
                 IpcCommand::ReattachDesktop => self.rebuild_hosts(),
@@ -1233,6 +1279,7 @@ impl DaemonState {
             t.eco_qos_active = self.config.eco_qos;
             t.manual_paused = self.config.manual_paused;
             t.working_set_mb = mem_mb;
+            t.usage_seconds = self.live_usage_seconds();
             t.monitors = mons;
         }
     }
@@ -1243,11 +1290,19 @@ fn run_deferred_daemon_task(task: DeferredDaemonTask) {
         DeferredDaemonTask::ShowTrayMenu {
             hwnd,
             lang,
+            ui_theme,
             is_paused,
             library,
             active_video,
         } => {
-            show_tray_context_menu(hwnd, lang, is_paused, &library, &active_video);
+            ui::tray_menu::show_themed_tray_menu(
+                hwnd,
+                lang,
+                ui_theme,
+                is_paused,
+                &library,
+                &active_video,
+            );
         }
         DeferredDaemonTask::PickVideo { hwnd, lang } => {
             let already_open = DAEMON_PICKER_OPEN.with(|flag| {
@@ -1333,6 +1388,7 @@ unsafe extern "system" fn ctrl_wnd_proc(
                     deferred_task = Some(DeferredDaemonTask::ShowTrayMenu {
                         hwnd: state.ctrl_hwnd,
                         lang,
+                        ui_theme: state.config.ui_theme,
                         is_paused: state.config.manual_paused,
                         library: state.config.library.clone(),
                         active_video,
@@ -1340,13 +1396,14 @@ unsafe extern "system" fn ctrl_wnd_proc(
                 } else if ev == WM_MBUTTONUP {
                     state.toggle_pause();
                 } else if ev == WM_LBUTTONDBLCLK || ev == WM_LBUTTONUP {
+                    state.flush_usage_time();
                     launch_settings_process();
                 }
                 true
             }
             WM_COMMAND => {
                 let id = wparam.0 & 0xFFFF;
-                if id >= CMD_RECENT_BASE && id < CMD_RECENT_BASE + CMD_RECENT_MAX {
+                if (CMD_RECENT_BASE..CMD_RECENT_BASE + CMD_RECENT_MAX).contains(&id) {
                     let idx = id - CMD_RECENT_BASE;
                     if let Some(path) = state.config.library.get(idx).cloned() {
                         state.switch_global_video(path);
@@ -1354,7 +1411,10 @@ unsafe extern "system" fn ctrl_wnd_proc(
                     return (true, None);
                 }
                 match id {
-                    CMD_OPEN_SETTINGS => launch_settings_process(),
+                    CMD_OPEN_SETTINGS => {
+                        state.flush_usage_time();
+                        launch_settings_process();
+                    }
                     CMD_PICK_VIDEO => {
                         deferred_task = Some(DeferredDaemonTask::PickVideo {
                             hwnd: state.ctrl_hwnd,
@@ -1420,11 +1480,15 @@ unsafe extern "system" fn ctrl_wnd_proc(
             WM_POWERBROADCAST | WM_WTSSESSION_CHANGE => {
                 match state.power_watcher.handle_message(msg, wparam, lparam) {
                     PowerEvent::SystemSuspend => {
+                        state.flush_usage_time();
+                        state.usage_paused = true;
                         state.evaluate_all_monitors();
                         state.gpu.trim_vram();
                         state.refresh_telemetry();
                     }
                     PowerEvent::SystemResume => {
+                        state.usage_checkpoint = Instant::now();
+                        state.usage_paused = false;
                         // Two-stage wake heal: fast check at 900ms + dock/Explorer settle at 2200ms.
                         let _ = SetTimer(hwnd, TIMER_RESUME_HEAL, 900, None);
                         let _ = SetTimer(hwnd, TIMER_WAKE_HEAL_SETTLE, 2200, None);
@@ -1499,7 +1563,14 @@ unsafe extern "system" fn ctrl_wnd_proc(
                 }
                 true
             }
+            WM_ENDSESSION => {
+                if wparam.0 != 0 {
+                    state.flush_usage_time();
+                }
+                false
+            }
             WM_DESTROY => {
+                state.flush_usage_time();
                 PostQuitMessage(0);
                 true
             }

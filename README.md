@@ -4,7 +4,7 @@
 
 <h1 align="center">TinyFlow</h1>
 
-> 面向 **Windows 11** 的极致省电、零外部依赖视频动态壁纸引擎（纯 Rust + Win32 / Media Foundation / DirectComposition，单文件约 **720 KB**，内置 **中文 / 日本語 / English / Español / Français** 五国语言）。
+> 面向 **Windows 11** 的极致省电、零外部依赖视频动态壁纸引擎（纯 Rust + Win32 / Media Foundation / DirectComposition，核心引擎不到 **1 MB**，内置开箱即播的 **2K 60fps 首尾无缝循环风景默认壁纸**，完整支持 **中文 / 日本語 / English / Español / Français** 五国语言）。
 
 [![Platform](https://img.shields.io/badge/Windows-11%2022H2--25H2-0078D4?logo=windows11)](https://github.com/DickProMax/tinyflow/releases)
 [![Release](https://img.shields.io/github/v/release/DickProMax/tinyflow?label=Download)](https://github.com/DickProMax/tinyflow/releases/latest)
@@ -20,9 +20,9 @@ TinyFlow 采用 **单文件自安装架构**（绿色免安装 + 内置规范安
 
 ### 方式 1：直接下载单文件（最简单 · 推荐）
 
-1. 前往 [**Releases 最新版本页**](https://github.com/DickProMax/tinyflow/releases/latest)，下载 **`tinyflow-x86_64-windows.exe`**（仅约 726 KB）。
+1. 前往 [**Releases 最新版本页**](https://github.com/DickProMax/tinyflow/releases/latest)，下载 **`tinyflow-x86_64-windows.exe`**（单文件自包含，已内嵌 2K 60fps 默认循环动态壁纸，无需额外下载素材）。
 2. 直接双击运行：
-   - **首次运行**会自动检测 Windows 系统显示语言（支持中/日/英/西/法）并弹出紧凑型 Win11 Mica 引导界面，**直接把本地 MP4 / MOV / MKV / WebM 视频拖进窗口**即可立即播放。
+   - **首次运行**会自动检测 Windows 系统显示语言（支持中/日/英/西/法）、自动释放并播放内置 **2K 60fps 日落海浪无缝循环壁纸**，同时弹出紧凑型 Win11 Mica 界面，**直接把本地 MP4 / MOV / MKV / WebM 视频拖进窗口**即可加入壁纸库并切换播放。
    - 若从「下载」文件夹运行，顶部会提示 **「一键安装」**，点击即可安装到 `%LOCALAPPDATA%\TinyFlow\tinyflow.exe`，同时自动创建 **开始菜单快捷方式** 与 **Windows「应用和功能」标准卸载项**。
 
 ### 方式 2：PowerShell 一行命令安装 / 升级
@@ -49,7 +49,12 @@ cargo build --release
 
 ---
 
-## 二、核心特性（v0.6.0）
+## 二、核心特性（v1.0.0）
+
+### 开箱即播、丝滑原画播放与统一 Fluent 视觉
+- **内置 2K 60fps 首尾无缝循环默认壁纸**：内置 `2560×1440 @ 60fps` 无音轨 H.264 日落海浪无缝循环动态壁纸，首次启动自动释放并播放（实测 MPO 硬解活跃内存 < 200 MB，休眠常驻 ~15 MB）。
+- **4K/5K 原画零卡顿前瞻播放管线**：采用 **预解码前瞻（Decode → Wait → Present）** + **真实 PTS 节拍** + **DWM VBlank 柔和锁相环（PLL）**，将高码率解码与循环寻址耗时藏进帧间隔等待窗口，消除 30/60fps 在 60/120Hz 屏上的 3:1 相位抽动；活跃播放线程自动免除 EcoQoS 降频，后台与休眠态仍维持 0% CPU。
+- **全链路统一毛玻璃主题 UI**：支持 **默认 / 暖色调 / 冷色调** 与浅深色自适应、**卡片 / 列表** 双布局实时热切、合并式顶部控制与视频组面板、**主题化 Direct2D 托盘右键悬浮菜单**（含内联展开最近壁纸）以及卡片右键压缩/移入回收站菜单；仅在检测到多屏时展示分屏切换控件，单屏界面更纯净。
 
 ### 极端场景视觉稳定性（合盖/开盖、锁屏、现代待机与驱动重置）
 - **零黑屏/绿屏原子首帧提交**：新建或重建硬件交换链时，先完成首帧解码拷贝与非阻塞 `Present(0)` 发布，再一次性原子挂接 DirectComposition 视觉树并启动 250ms 硬件淡入，彻底消除合盖唤醒、解锁或切换壁纸时的 1–2 帧黑屏/绿屏闪变；同时杜绝 `Present(1)` 在合盖或动态刷新率（DRR `60↔120Hz`）下的 VBlank 阻塞。
@@ -95,7 +100,7 @@ cargo build --release
 | `tinyflow.exe --uninstall` | 完整卸载：优雅停止后台进程、清理开机自启、开始菜单快捷方式、卸载注册表与程序本体 |
 | `tinyflow.exe --self-test "D:\a.mp4"` | 运行系统语言 / 硬件解码 / 色域 / MPO / 显存回收自检诊断 |
 
-> **通过系统卸载**：规范安装后，也可直接在 **Windows 设置 → 应用 → 安装的应用 → TinyFlow → 卸载**，或在设置界面 **「系统与诊断」** 页双击 **「卸载 TinyFlow」** 一键清理。
+> **通过系统卸载**：规范安装后，可直接在 **Windows 设置 → 应用 → 安装的应用 → TinyFlow → 卸载**，或执行 `tinyflow.exe --uninstall` 一键彻底清理。
 
 ---
 
@@ -121,7 +126,12 @@ cargo build --release
 - **如何确认当前真的走上了核显 + MPO 低功耗路径？**
   点击托盘打开设置 → 切到 **「系统与诊断」** 页，直接查看实时遥测卡片中的 **绑定显卡**、**桌面拓扑（`24H2+ Raised`）**、**呈现路径（`MPO Native NV12`）**、**D3D11VA 硬解** 与 **工作集内存**。
 - **高码率 4K / 60fps 或软件解码视频耗电偏高怎么办？**
-  在 **「壁纸」** 页选中该视频，点击操作条上的 **「省电转码」**（或运行 `tinyflow.exe --optimize <视频路径>`），TinyFlow 会用 Windows 内置硬编生成一个无音轨、≤1080p/30fps 的 H.264 副本并自动切换。
+  在 **「壁纸」** 页**右键点击该视频卡片**，选择生成 `720p / 1080p / 2K` 压缩副本（或运行 `tinyflow.exe --optimize <视频路径>`），TinyFlow 会用 Windows 内置 Media Foundation 硬编生成无音轨低功耗 H.264 副本并加入壁纸库。
+
+## 开发者
+
+- **fUrUa**
+- **搞哥毛哥首席大技霸**
 
 ## License
 

@@ -12,6 +12,12 @@ use windows::Win32::System::Registry::{
 
 use crate::i18n::LanguageSetting;
 
+/// Cumulative active usage threshold (1 hour) before gently prompting for a GitHub Star.
+pub const STAR_PROMPT_USAGE_THRESHOLD_SECS: u64 = 3600;
+/// Built-in 2K seamless-loop default wallpaper (Sunset Ocean Waves, 2560x1440 @ 30fps, H.264, no audio).
+pub const DEFAULT_WALLPAPER_BYTES: &[u8] = include_bytes!("../assets/default_sunset_waves_2k.mp4");
+pub const DEFAULT_WALLPAPER_FILENAME: &str = "TinyFlow_Sunset_Waves_2K.mp4";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScaleMode {
     Cover,
@@ -323,6 +329,14 @@ pub struct AppConfig {
     pub manual_paused: bool,
     /// Hide the portable-mode install prompt banner after user dismisses it.
     pub dismiss_install_banner: bool,
+    /// Cumulative active usage duration in seconds across sessions.
+    pub usage_seconds: u64,
+    /// Permanently suppress the GitHub Star modal (after user starred or chose "Don't ask again").
+    pub star_prompt_dismissed: bool,
+    /// Cumulative `usage_seconds` threshold at which to show the GitHub Star prompt next time Settings opens.
+    pub star_prompt_next_secs: u64,
+    /// True once the built-in 2K default wallpaper has been extracted & offered (respects user removal afterwards).
+    pub default_wallpaper_seeded: bool,
 }
 
 impl Default for AppConfig {
@@ -363,6 +377,10 @@ impl Default for AppConfig {
             autostart: false,
             manual_paused: false,
             dismiss_install_banner: false,
+            usage_seconds: 0,
+            star_prompt_dismissed: false,
+            star_prompt_next_secs: STAR_PROMPT_USAGE_THRESHOLD_SECS,
+            default_wallpaper_seeded: false,
         }
     }
 }
@@ -381,6 +399,68 @@ impl AppConfig {
 
     pub fn config_path() -> PathBuf {
         Self::config_dir().join("config.ini")
+    }
+
+    /// Path where the built-in 2K seamless-loop default wallpaper is extracted on disk.
+    pub fn default_wallpaper_path() -> PathBuf {
+        Self::config_dir().join(DEFAULT_WALLPAPER_FILENAME)
+    }
+
+    /// Extracts the embedded 2K seamless-loop default wallpaper into `%LOCALAPPDATA%\TinyFlow`
+    /// if missing or size-mismatched, returning its path on success.
+    pub fn ensure_default_wallpaper_file() -> Option<String> {
+        let dir = Self::config_dir();
+        fs::create_dir_all(&dir).ok()?;
+        let dst = Self::default_wallpaper_path();
+        let needs_write = match fs::metadata(&dst) {
+            Ok(meta) => meta.len() != DEFAULT_WALLPAPER_BYTES.len() as u64,
+            Err(_) => true,
+        };
+        if needs_write {
+            let tmp = dir.join(format!("{}.{}.tmp", DEFAULT_WALLPAPER_FILENAME, std::process::id()));
+            fs::write(&tmp, DEFAULT_WALLPAPER_BYTES).ok()?;
+            atomic_replace_file(&tmp, &dst).ok()?;
+        }
+        Some(dst.to_string_lossy().to_string())
+    }
+
+    /// Seeds the built-in 2K default wallpaper once (or whenever both active video and library are empty).
+    /// Existing users keep their current active wallpaper untouched while receiving the built-in
+    /// 2K loop in their library; if they later remove it, `default_wallpaper_seeded` prevents re-adding.
+    /// If the built-in wallpaper is still present in the library/active slot, upgrades automatically
+    /// refresh the on-disk file when the embedded asset changes.
+    pub fn seed_builtin_default_wallpaper(&mut self) -> bool {
+        let completely_empty = self.video_path.is_empty() && self.library.is_empty();
+        let default_str = Self::default_wallpaper_path().to_string_lossy().to_string();
+        let referenced = self.video_path.eq_ignore_ascii_case(&default_str)
+            || self
+                .library
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(&default_str));
+
+        if self.default_wallpaper_seeded && !completely_empty {
+            if referenced {
+                let _ = Self::ensure_default_wallpaper_file();
+            }
+            return false;
+        }
+        let Some(path) = Self::ensure_default_wallpaper_file() else {
+            return false;
+        };
+        let mut changed = false;
+        if !self.default_wallpaper_seeded {
+            self.default_wallpaper_seeded = true;
+            changed = true;
+        }
+        if !self.library.iter().any(|p| p.eq_ignore_ascii_case(&path)) {
+            self.library.push(path.clone());
+            changed = true;
+        }
+        if self.video_path.is_empty() {
+            self.video_path = path;
+            changed = true;
+        }
+        changed
     }
 
     pub fn load() -> Self {
@@ -505,6 +585,21 @@ impl AppConfig {
                     "dismiss_install_banner" => {
                         cfg.dismiss_install_banner = parse_bool(val, false)
                     }
+                    "usage_seconds" => {
+                        cfg.usage_seconds = val.parse::<u64>().unwrap_or(0);
+                    }
+                    "star_prompt_dismissed" => {
+                        cfg.star_prompt_dismissed = parse_bool(val, false);
+                    }
+                    "star_prompt_next_secs" => {
+                        cfg.star_prompt_next_secs = val
+                            .parse::<u64>()
+                            .unwrap_or(STAR_PROMPT_USAGE_THRESHOLD_SECS)
+                            .max(STAR_PROMPT_USAGE_THRESHOLD_SECS);
+                    }
+                    "default_wallpaper_seeded" => {
+                        cfg.default_wallpaper_seeded = parse_bool(val, false);
+                    }
                     "library" => {
                         if !val.is_empty()
                             && !cfg.library.iter().any(|x| x.eq_ignore_ascii_case(val))
@@ -624,6 +719,19 @@ impl AppConfig {
             "dismiss_install_banner={}\n",
             bool_str(self.dismiss_install_banner)
         ));
+        out.push_str(&format!("usage_seconds={}\n", self.usage_seconds));
+        out.push_str(&format!(
+            "star_prompt_dismissed={}\n",
+            bool_str(self.star_prompt_dismissed)
+        ));
+        out.push_str(&format!(
+            "star_prompt_next_secs={}\n",
+            self.star_prompt_next_secs
+        ));
+        out.push_str(&format!(
+            "default_wallpaper_seeded={}\n",
+            bool_str(self.default_wallpaper_seeded)
+        ));
 
         for (dev, path) in &self.monitor_videos {
             out.push_str(&format!("monitor.{}={}\n", dev, path));
@@ -644,6 +752,26 @@ impl AppConfig {
         fs::write(&tmp, out)?;
         atomic_replace_file(&tmp, &path)?;
         Ok(())
+    }
+
+    /// Returns true if cumulative active usage has reached the GitHub Star prompt threshold
+    /// and the user has neither starred nor permanently dismissed the prompt.
+    pub fn should_show_star_prompt(&self, live_usage_secs: u64) -> bool {
+        if self.star_prompt_dismissed {
+            return false;
+        }
+        let effective = self.usage_seconds.max(live_usage_secs);
+        let threshold = self
+            .star_prompt_next_secs
+            .max(STAR_PROMPT_USAGE_THRESHOLD_SECS);
+        effective >= threshold
+    }
+
+    /// Snoozes the GitHub Star prompt until the user accumulates another hour of active usage.
+    pub fn snooze_star_prompt(&mut self, live_usage_secs: u64) {
+        let effective = self.usage_seconds.max(live_usage_secs);
+        self.usage_seconds = effective;
+        self.star_prompt_next_secs = effective.saturating_add(STAR_PROMPT_USAGE_THRESHOLD_SECS);
     }
 
     pub fn video_for_monitor(&self, device_name: &str) -> &str {
@@ -1142,5 +1270,33 @@ mod tests {
         assert_eq!(UiLayout::from_str(UiLayout::List.as_str()), UiLayout::List);
         assert_eq!(UiLayout::from_str("LIST"), UiLayout::List);
         assert_eq!(UiLayout::from_str("unknown"), UiLayout::Grid);
+    }
+
+    #[test]
+    fn star_prompt_triggers_after_one_hour_and_respects_snooze_and_dismiss() {
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.should_show_star_prompt(0));
+        assert!(!cfg.should_show_star_prompt(3599));
+        assert!(cfg.should_show_star_prompt(3600));
+        assert!(cfg.should_show_star_prompt(5400));
+
+        // Snoozing at 3700s waits another full hour (7300s) before prompting again.
+        cfg.snooze_star_prompt(3700);
+        assert_eq!(cfg.usage_seconds, 3700);
+        assert_eq!(cfg.star_prompt_next_secs, 7300);
+        assert!(!cfg.should_show_star_prompt(3700));
+        assert!(!cfg.should_show_star_prompt(7299));
+        assert!(cfg.should_show_star_prompt(7300));
+
+        // Dismissing permanently suppresses future prompts regardless of usage.
+        cfg.star_prompt_dismissed = true;
+        assert!(!cfg.should_show_star_prompt(999_999));
+    }
+
+    #[test]
+    fn embedded_default_2k_wallpaper_is_valid_mp4() {
+        assert!(DEFAULT_WALLPAPER_BYTES.len() > 1_000_000);
+        // ISO Base Media File Format header (`....ftyp`)
+        assert_eq!(&DEFAULT_WALLPAPER_BYTES[4..8], b"ftyp");
     }
 }
