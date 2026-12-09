@@ -1568,7 +1568,7 @@ impl SettingsApp {
 
     fn draw_flow_progress_card(&self, x: f32, y: f32, w: f32) -> f32 {
         let p = self.palette;
-        let card_h = 44.0;
+        let card_h = 48.0;
         let crc = rect(x, y, x + w, y + card_h);
         self.renderer.fill_glass(crc, 8.0, p.card_bg, p.glass_rim);
         self.renderer
@@ -1611,7 +1611,7 @@ impl SettingsApp {
             true,
         );
 
-        let track = rect(x + 12.0, y + 25.0, x + w - 12.0, y + 36.0);
+        let track = rect(x + 12.0, y + 24.0, x + w - 12.0, y + 40.0);
         self.renderer
             .draw_flow_progress(track, frac, self.wave_phase, &p);
 
