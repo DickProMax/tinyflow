@@ -1,6 +1,6 @@
 # TinyFlow
 
-> 面向 **Windows 11** 的极致省电、零外部依赖视频动态壁纸引擎（纯 Rust + Win32 / Media Foundation / DirectComposition，单文件约 **646 KB**，内置 **中文 / 日本語 / English / Español / Français** 五国语言）。
+> 面向 **Windows 11** 的极致省电、零外部依赖视频动态壁纸引擎（纯 Rust + Win32 / Media Foundation / DirectComposition，单文件约 **645 KB**，内置 **中文 / 日本語 / English / Español / Français** 五国语言）。
 
 [![Platform](https://img.shields.io/badge/Windows-11%2022H2--25H2-0078D4?logo=windows11)](https://github.com/DickProMax/tinyflow/releases)
 [![Release](https://img.shields.io/github/v/release/DickProMax/tinyflow?label=Download)](https://github.com/DickProMax/tinyflow/releases/latest)
@@ -16,7 +16,7 @@ TinyFlow 采用 **单文件自安装架构**（绿色免安装 + 内置规范安
 
 ### 方式 1：直接下载单文件（最简单 · 推荐）
 
-1. 前往 [**Releases 最新版本页**](https://github.com/DickProMax/tinyflow/releases/latest)，下载 **`tinyflow-x86_64-windows.exe`**（仅约 646 KB）。
+1. 前往 [**Releases 最新版本页**](https://github.com/DickProMax/tinyflow/releases/latest)，下载 **`tinyflow-x86_64-windows.exe`**（仅约 645 KB）。
 2. 直接双击运行：
    - **首次运行**会自动检测 Windows 系统显示语言（支持中/日/英/西/法）并弹出紧凑型 Win11 Mica 引导界面，**直接把本地 MP4 / MOV / MKV / WebM 视频拖进窗口**即可立即播放。
    - 若从「下载」文件夹运行，顶部会提示 **「一键安装」**，点击即可安装到 `%LOCALAPPDATA%\TinyFlow\tinyflow.exe`，同时自动创建 **开始菜单快捷方式** 与 **Windows「应用和功能」标准卸载项**。
@@ -45,7 +45,12 @@ cargo build --release
 
 ---
 
-## 二、核心特性（v0.5.0）
+## 二、核心特性（v0.6.0）
+
+### 极端场景视觉稳定性（合盖/开盖、锁屏、现代待机与驱动重置）
+- **零黑屏/绿屏原子首帧提交**：新建或重建硬件交换链时，先完成首帧解码拷贝与非阻塞 `Present(0)` 发布，再一次性原子挂接 DirectComposition 视觉树并启动 250ms 硬件淡入，彻底消除合盖唤醒、解锁或切换壁纸时的 1–2 帧黑屏/绿屏闪变；同时杜绝 `Present(1)` 在合盖或动态刷新率（DRR `60↔120Hz`）下的 VBlank 阻塞。
+- **Win11 现代待机（S0ix）全事件自愈**：完整监听 `GUID_LIDSWITCH_STATE_CHANGE`（合盖/开盖，且兼容外接显示器合盖模式不误休眠）、`GUID_SESSION_DISPLAY_STATUS`（现代待机亮息屏）、`WTS_SESSION_UNLOCK`（Windows Hello 解锁）、`PBT_APMRESUMEAUTOMATIC` 与 `WM_DWMCOMPOSITIONCHANGED`。
+- **静默 Z-Order 与拓扑防遮挡自愈**：唤醒/解锁/Explorer 重启后自动执行 350ms 快速检验 + 1500ms 稳态二次检验；若系统将 `WorkerW` 重插到壁纸之上或移动虚拟桌面原点，原地静默修正 Z-Order 与坐标（不重启解码器、0 闪烁）；搭配 `GetDeviceRemovedReason` 主动探活与连续 3 帧异常看门狗，驱动重置时防风暴冷却重建并自动重试。
 
 ### 全链路分辨率自动适应
 - **零中断原地分辨率 / DPI / 旋转自适应**：监听 `WM_DISPLAYCHANGE`、`WM_DPICHANGED` 与 `WM_SETTINGCHANGE`（含任务栏工作区变化与缩放比例调整），采用 250ms 快速响应 + 850ms 拓扑稳定双阶段防抖；同屏分辨率切换时**原地调整宿主窗口与 GPU 交换链，不销毁解码器、不从头重启播放**；外接显示器热插拔自动重构拓扑。

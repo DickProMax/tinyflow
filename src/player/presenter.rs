@@ -233,8 +233,10 @@ impl DirectCompPresenter {
         }
     }
 
-    /// Runs hardware DWM opacity fade-in (0% CPU) and cleans up once complete to keep pure MPO.
-    fn sync_fade_animation(&mut self, gpu: &GpuContext) {
+    /// Arms or detaches the hardware DWM opacity fade-in (0% CPU).
+    /// When `commit_now` is false, the caller commits atomically alongside newly attached frame-0
+    /// swapchain content so DWM never renders an empty/black buffer.
+    fn sync_fade_animation(&mut self, gpu: &GpuContext, commit_now: bool) {
         if self.pending_fade_in {
             self.pending_fade_in = false;
             unsafe {
@@ -242,8 +244,6 @@ impl DirectCompPresenter {
                     gpu.dcomp.CreateEffectGroup(),
                     gpu.dcomp.CreateAnimation(),
                 ) {
-                    // Cubic ease-out from 0.0 -> 1.0 over T = 0.25s:
-                    // f(t) = 1 - (1 - t/T)^3 = (3/T)t - (3/T^2)t^2 + (1/T^3)t^3
                     const T: f32 = 0.25;
                     let c1 = 3.0 / T;
                     let c2 = -3.0 / (T * T);
@@ -254,7 +254,9 @@ impl DirectCompPresenter {
                     if self.root_visual.SetEffect(&group).is_ok() {
                         self.fade_effect = Some(group);
                         self.fade_started_at = Some(Instant::now());
-                        let _ = gpu.dcomp.Commit();
+                        if commit_now {
+                            let _ = gpu.dcomp.Commit();
+                        }
                     }
                 }
             }
@@ -264,7 +266,9 @@ impl DirectCompPresenter {
                 self.fade_effect = None;
                 unsafe {
                     let _ = self.root_visual.SetEffect(None);
-                    let _ = gpu.dcomp.Commit();
+                    if commit_now {
+                        let _ = gpu.dcomp.Commit();
+                    }
                 }
             }
         }
@@ -348,7 +352,6 @@ impl DirectCompPresenter {
         if self.dim_percent > 0 && self.dim_state.is_none() {
             self.update_dim_overlay(gpu);
         }
-        self.sync_fade_animation(gpu);
 
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe {
@@ -365,6 +368,7 @@ impl DirectCompPresenter {
             match self.present_decode_swapchain(gpu, frame, &desc) {
                 Ok(()) => {
                     self.active_path = RenderPath::DecodeSwapChainMpo;
+                    self.sync_fade_animation(gpu, true);
                     return Ok(());
                 }
                 Err(e) => {
@@ -389,6 +393,7 @@ impl DirectCompPresenter {
                 Ok(()) => {
                     self.active_path = RenderPath::Nv12DirectMpo;
                     self.last_mpo_fallback_reason = None;
+                    self.sync_fade_animation(gpu, true);
                     return Ok(());
                 }
                 Err(e) => {
@@ -405,6 +410,7 @@ impl DirectCompPresenter {
         // Tier 3 (Path C): Hardware D3D11 VideoProcessorBlt -> BGRA Flip Composition SwapChain.
         self.present_video_processor(gpu, frame, &desc)?;
         self.active_path = RenderPath::VideoProcessorBlt;
+        self.sync_fade_animation(gpu, true);
         Ok(())
     }
 
@@ -472,8 +478,14 @@ impl DirectCompPresenter {
                 swapchain.SetTargetRect(&dst_rect)?;
                 swapchain.SetDestSize(self.dst_w, self.dst_h)?;
 
+                // Publish frame 0 BEFORE attaching to the DComp visual tree (zero black flash).
+                swapchain
+                    .PresentBuffer(frame.subresource_index, 0, DXGI_PRESENT(0))
+                    .ok()?;
+
                 let dcomp_surface = gpu.dcomp.CreateSurfaceFromHandle(surface_handle)?;
                 self.visual.SetContent(&dcomp_surface)?;
+                self.sync_fade_animation(gpu, false);
                 gpu.dcomp.Commit()?;
 
                 self.decode_sc = Some(DecodeSwapChainState {
@@ -488,13 +500,14 @@ impl DirectCompPresenter {
                     dst_h: self.dst_h,
                     scale_mode: self.scale_mode,
                 });
+                return Ok(());
             }
         }
 
         if let Some(ref st) = self.decode_sc {
             unsafe {
                 st.swapchain
-                    .PresentBuffer(frame.subresource_index, 1, DXGI_PRESENT(0))
+                    .PresentBuffer(frame.subresource_index, 0, DXGI_PRESENT(0))
                     .ok()?;
             }
         }
@@ -577,6 +590,28 @@ impl DirectCompPresenter {
                     let _ = sc3.SetColorSpace1(frame.color_space.to_dxgi_ycbcr());
                 }
 
+                // Copy & present frame 0 BEFORE attaching swapchain to DComp (eliminates black/green YUV flash!).
+                let backbuffer: ID3D11Texture2D = swapchain.GetBuffer(0)?;
+                let src_box = D3D11_BOX {
+                    left: src_rect.left as u32,
+                    top: src_rect.top as u32,
+                    front: 0,
+                    right: src_rect.right as u32,
+                    bottom: src_rect.bottom as u32,
+                    back: 1,
+                };
+                gpu.context.CopySubresourceRegion(
+                    &backbuffer,
+                    0,
+                    0,
+                    0,
+                    0,
+                    &frame.texture,
+                    frame.subresource_index,
+                    Some(&src_box),
+                );
+                swapchain.Present(0, DXGI_PRESENT(0)).ok()?;
+
                 let dcomp_surface = gpu.dcomp.CreateSurfaceFromHandle(surface_handle)?;
                 let scale = gpu.dcomp.CreateScaleTransform()?;
                 let sx = (dst_rect.right - dst_rect.left) as f32 / crop_w as f32;
@@ -588,6 +623,7 @@ impl DirectCompPresenter {
                 self.visual.SetOffsetY2(dst_rect.top as f32)?;
                 self.visual.SetTransform(&scale)?;
                 self.visual.SetContent(&dcomp_surface)?;
+                self.sync_fade_animation(gpu, false);
                 gpu.dcomp.Commit()?;
 
                 self.nv12_direct = Some(Nv12DirectState {
@@ -602,6 +638,7 @@ impl DirectCompPresenter {
                     dst_h: self.dst_h,
                     scale_mode: self.scale_mode,
                 });
+                return Ok(());
             }
         }
 
@@ -626,7 +663,8 @@ impl DirectCompPresenter {
                 frame.subresource_index,
                 Some(&src_box),
             );
-            st.swapchain.Present(1, DXGI_PRESENT(0)).ok()?;
+            // DirectComposition flip-model is always VSync'd by DWM; SyncInterval 0 avoids VBlank hangs on lid-close/DRR.
+            st.swapchain.Present(0, DXGI_PRESENT(0)).ok()?;
         }
         Ok(())
     }
@@ -702,9 +740,6 @@ impl DirectCompPresenter {
                     },
                 };
                 video_context.VideoProcessorSetOutputBackgroundColor(&processor, false, &bg_black);
-
-                self.visual.SetContent(&swapchain)?;
-                gpu.dcomp.Commit()?;
 
                 self.vp_state = Some(VideoProcessorState {
                     swapchain,
@@ -804,7 +839,19 @@ impl DirectCompPresenter {
             std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface);
             blt_res?;
 
-            st.swapchain.Present(1, DXGI_PRESENT(0)).ok()?;
+            st.swapchain.Present(0, DXGI_PRESENT(0)).ok()?;
+
+            // Attach & commit to DComp ONLY AFTER frame 0 has been blitted & presented (zero black flash!).
+            if needs_rebuild {
+                self.visual.SetContent(&st.swapchain)?;
+            }
+        }
+
+        if needs_rebuild {
+            self.sync_fade_animation(gpu, false);
+            unsafe {
+                gpu.dcomp.Commit()?;
+            }
         }
 
         Ok(())

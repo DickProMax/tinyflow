@@ -31,13 +31,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, PostQuitMessage,
     RegisterClassExW, RegisterWindowMessageW, SetTimer, TranslateMessage, MSG, WM_APP, WM_COMMAND,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-    WM_MBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
-    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_OVERLAPPED,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOMPOSITIONCHANGED, WM_HOTKEY,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_OVERLAPPED,
 };
 
 use config::{AppConfig, MultiMonitorMode};
-use desktop::host::{probe_desktop_anchor, DesktopTopology, WallpaperHostWindow};
+use desktop::host::{probe_desktop_anchor, DesktopTopology, HostHealth, WallpaperHostWindow};
 use desktop::static_wall::{
     capture_original_wallpaper, restore_original_wallpaper, sync_first_frames_async,
     StaticSyncTarget,
@@ -67,6 +67,9 @@ const TIMER_RESUME_HEAL: usize = 4;
 const TIMER_PLAYLIST: usize = 5;
 const TIMER_DISPLAY_SYNC: usize = 6;
 const TIMER_DISPLAY_SETTLE: usize = 7;
+const TIMER_WAKE_HEAL_FAST: usize = 8;
+const TIMER_WAKE_HEAL_SETTLE: usize = 9;
+const TIMER_GPU_RETRY: usize = 10;
 
 const HOTKEY_PAUSE_ID: i32 = 1;
 const HOTKEY_NEXT_ID: i32 = 2;
@@ -96,6 +99,7 @@ struct DaemonState {
     hotkeys_registered: bool,
     system_dark: bool,
     last_static_synced: String,
+    last_gpu_recovery: Option<Instant>,
 }
 
 thread_local! {
@@ -391,6 +395,7 @@ fn run_daemon() {
             hotkeys_registered: false,
             system_dark,
             last_static_synced: String::new(),
+            last_gpu_recovery: None,
         };
         state.sync_hotkeys();
         state.sync_playlist_timer();
@@ -421,6 +426,9 @@ fn run_daemon() {
         let _ = KillTimer(ctrl_hwnd, TIMER_PLAYLIST);
         let _ = KillTimer(ctrl_hwnd, TIMER_DISPLAY_SYNC);
         let _ = KillTimer(ctrl_hwnd, TIMER_DISPLAY_SETTLE);
+        let _ = KillTimer(ctrl_hwnd, TIMER_WAKE_HEAL_FAST);
+        let _ = KillTimer(ctrl_hwnd, TIMER_WAKE_HEAL_SETTLE);
+        let _ = KillTimer(ctrl_hwnd, TIMER_GPU_RETRY);
         DAEMON.with(|cell| {
             if let Some(mut st) = cell.borrow_mut().take() {
                 st.unregister_hotkeys();
@@ -818,19 +826,131 @@ impl DaemonState {
         self.refresh_telemetry();
     }
 
-    /// Full GPU device-lost / driver-reset recovery (rebuilds D3D11 + MF DXGI Manager + DComp + Hosts).
-    fn recover_gpu_and_hosts(&mut self) {
-        self.slots.clear();
-        if let Ok(new_gpu) = GpuContext::new(self.config.prefer_igpu) {
-            self.gpu = Arc::new(new_gpu);
+    /// Schedules two-stage non-destructive visual-stability healing after lid open, Modern
+    /// Standby display wake, Windows Hello unlock, or DWM composition change.
+    fn schedule_wake_heal(&self) {
+        unsafe {
+            let _ = SetTimer(self.ctrl_hwnd, TIMER_WAKE_HEAL_FAST, 350, None);
+            let _ = SetTimer(self.ctrl_hwnd, TIMER_WAKE_HEAL_SETTLE, 1500, None);
         }
-        let (topology, slots) =
-            build_monitor_slots(&self.gpu, &self.config, self.ctrl_hwnd, self.system_dark);
-        self.topology = topology;
-        self.slots = slots;
-        self.maybe_sync_static_wallpaper();
-        self.evaluate_all_monitors();
-        self.refresh_telemetry();
+    }
+
+    /// Checks GPU health, desktop topology, host Z-order, parent, and bounds.
+    /// Repairs Z-order/position silently in-place (0 flash) or rebuilds only if truly detached.
+    fn verify_and_heal_hosts(&mut self) {
+        if self.gpu.is_device_lost() {
+            self.recover_gpu_and_hosts();
+            return;
+        }
+
+        let anchor = probe_desktop_anchor();
+        let monitors = enumerate_monitors();
+
+        let same_topology = anchor.topology == self.topology;
+        let same_monitors = monitors.len() == self.slots.len()
+            && monitors
+                .iter()
+                .zip(self.slots.iter())
+                .all(|(m, s)| m.device_name.eq_ignore_ascii_case(&s.desc.device_name));
+
+        if !same_topology || !same_monitors {
+            self.rebuild_hosts();
+            return;
+        }
+
+        let mut any_repaired = false;
+        let mut any_geom_changed = false;
+        for (slot, new_desc) in self.slots.iter_mut().zip(monitors.into_iter()) {
+            match slot.host.verify_and_repair(&anchor, &new_desc) {
+                HostHealth::NeedsRebuild => {
+                    self.rebuild_hosts();
+                    return;
+                }
+                HostHealth::RepairedInPlace => {
+                    any_repaired = true;
+                }
+                HostHealth::Healthy => {}
+            }
+
+            let geom_changed = slot.desc.rect.left != new_desc.rect.left
+                || slot.desc.rect.top != new_desc.rect.top
+                || slot.desc.rect.right != new_desc.rect.right
+                || slot.desc.rect.bottom != new_desc.rect.bottom
+                || slot.desc.work_rect.left != new_desc.work_rect.left
+                || slot.desc.work_rect.top != new_desc.work_rect.top
+                || slot.desc.work_rect.right != new_desc.work_rect.right
+                || slot.desc.work_rect.bottom != new_desc.work_rect.bottom
+                || slot.desc.dpi != new_desc.dpi;
+            if geom_changed {
+                any_geom_changed = true;
+                slot.desc = new_desc;
+            }
+        }
+
+        if any_geom_changed {
+            let state = if self.config.manual_paused {
+                PlaybackState::Paused
+            } else {
+                PlaybackState::Active
+            };
+            for slot in &self.slots {
+                let video = self
+                    .config
+                    .video_for_monitor(&slot.desc.device_name, self.system_dark)
+                    .to_string();
+                slot.player.update(
+                    video,
+                    self.config.scale_mode,
+                    self.config.dim_percent,
+                    state,
+                    self.config.fps_cap,
+                    self.config.speed_percent,
+                    slot.desc.width() as u32,
+                    slot.desc.height() as u32,
+                );
+            }
+            self.maybe_sync_static_wallpaper();
+        }
+
+        if any_repaired || any_geom_changed {
+            self.evaluate_all_monitors();
+            self.refresh_telemetry();
+        } else {
+            // Still ensure players aren't stuck hibernated after unlock/lid-open.
+            self.evaluate_all_monitors();
+        }
+    }
+
+    /// Full GPU device-lost / driver-reset recovery (rebuilds D3D11 + MF DXGI Manager + DComp + Hosts).
+    /// Cooldown-guarded against multi-monitor error storms and auto-retries if driver is mid-reset.
+    fn recover_gpu_and_hosts(&mut self) {
+        let now = Instant::now();
+        if let Some(prev) = self.last_gpu_recovery {
+            if now.duration_since(prev) < std::time::Duration::from_millis(800) {
+                return;
+            }
+        }
+        self.last_gpu_recovery = Some(now);
+        self.slots.clear();
+
+        match GpuContext::new(self.config.prefer_igpu) {
+            Ok(new_gpu) => {
+                self.gpu = Arc::new(new_gpu);
+                let (topology, slots) =
+                    build_monitor_slots(&self.gpu, &self.config, self.ctrl_hwnd, self.system_dark);
+                self.topology = topology;
+                self.slots = slots;
+                self.maybe_sync_static_wallpaper();
+                self.evaluate_all_monitors();
+                self.refresh_telemetry();
+            }
+            Err(_) => {
+                // Display driver is still resetting (e.g. mid-TDR or slow wake) -> retry in 1.5s.
+                unsafe {
+                    let _ = SetTimer(self.ctrl_hwnd, TIMER_GPU_RETRY, 1500, None);
+                }
+            }
+        }
     }
 
     fn handle_pick_video(&mut self) {
@@ -979,6 +1099,8 @@ unsafe extern "system" fn ctrl_wnd_proc(
             let lang = state.config.language.resolve();
             state.tray.re_add(lang);
             state.rebuild_hosts();
+            // Explorer's Progman/SHELLDLL_DefView may finish initializing slightly after TaskbarCreated.
+            let _ = SetTimer(hwnd, TIMER_WAKE_HEAL_SETTLE, 1200, None);
             return true;
         }
 
@@ -1055,6 +1177,10 @@ unsafe extern "system" fn ctrl_wnd_proc(
                 state.schedule_display_sync();
                 true
             }
+            WM_DWMCOMPOSITIONCHANGED => {
+                state.schedule_wake_heal();
+                true
+            }
             WM_POWERBROADCAST | WM_WTSSESSION_CHANGE => {
                 match state.power_watcher.handle_message(msg, wparam, lparam) {
                     PowerEvent::SystemSuspend => {
@@ -1063,11 +1189,24 @@ unsafe extern "system" fn ctrl_wnd_proc(
                         state.refresh_telemetry();
                     }
                     PowerEvent::SystemResume => {
-                        // Delay 1.2s after wake so Explorer & display adapters settle before reattaching.
-                        let _ = SetTimer(hwnd, TIMER_RESUME_HEAL, 1200, None);
+                        // Two-stage wake heal: fast check at 900ms + dock/Explorer settle at 2200ms.
+                        let _ = SetTimer(hwnd, TIMER_RESUME_HEAL, 900, None);
+                        let _ = SetTimer(hwnd, TIMER_WAKE_HEAL_SETTLE, 2200, None);
+                    }
+                    PowerEvent::WakeHeal => {
+                        // Lid opened, Modern Standby display turned on, or Windows Hello unlocked:
+                        // immediately resume playback cleanly, then verify Z-order/GPU at 350ms & 1500ms.
+                        state.evaluate_all_monitors();
+                        state.schedule_wake_heal();
+                        state.refresh_telemetry();
                     }
                     PowerEvent::StateChanged => {
                         state.evaluate_all_monitors();
+                        if state.power_watcher.state.display_off
+                            || state.power_watcher.state.session_locked
+                        {
+                            state.gpu.trim_vram();
+                        }
                         state.refresh_telemetry();
                     }
                     PowerEvent::None => {}
@@ -1088,6 +1227,19 @@ unsafe extern "system" fn ctrl_wnd_proc(
                     }
                     TIMER_RESUME_HEAL => {
                         let _ = KillTimer(hwnd, TIMER_RESUME_HEAL);
+                        state.verify_and_heal_hosts();
+                    }
+                    TIMER_WAKE_HEAL_FAST => {
+                        let _ = KillTimer(hwnd, TIMER_WAKE_HEAL_FAST);
+                        state.verify_and_heal_hosts();
+                    }
+                    TIMER_WAKE_HEAL_SETTLE => {
+                        let _ = KillTimer(hwnd, TIMER_WAKE_HEAL_SETTLE);
+                        state.verify_and_heal_hosts();
+                    }
+                    TIMER_GPU_RETRY => {
+                        let _ = KillTimer(hwnd, TIMER_GPU_RETRY);
+                        state.last_gpu_recovery = None;
                         state.recover_gpu_and_hosts();
                     }
                     TIMER_DISPLAY_SYNC => {

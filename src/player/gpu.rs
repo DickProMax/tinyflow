@@ -123,6 +123,11 @@ impl GpuContext {
         }
     }
 
+    /// Returns true if the D3D11 device has been removed/reset (driver TDR, Modern Standby, dock swap).
+    pub fn is_device_lost(&self) -> bool {
+        unsafe { self.device.GetDeviceRemovedReason().is_err() }
+    }
+
     /// Reclaims cached driver VRAM and trims process working set (called on Hibernate).
     pub fn trim_vram(&self) {
         unsafe {

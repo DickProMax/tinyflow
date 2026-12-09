@@ -5,11 +5,12 @@ use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, FindWindowExW, FindWindowW,
-    GetWindowLongPtrW, GetWindowRect, RegisterClassExW, SendMessageTimeoutW, SetParent,
-    SetWindowPos, ShowWindow, GWL_EXSTYLE, HTTRANSPARENT, HWND_BOTTOM, SMTO_NORMAL,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WM_ERASEBKGND, WM_NCHITTEST, WNDCLASSEXW,
-    WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    GetClassNameW, GetParent, GetWindow, GetWindowLongPtrW, GetWindowRect, IsWindow,
+    IsWindowVisible, RegisterClassExW, SendMessageTimeoutW, SetParent, SetWindowPos, ShowWindow, GWL_EXSTYLE,
+    GW_HWNDNEXT, HTTRANSPARENT, HWND_BOTTOM, SMTO_NORMAL, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SW_SHOWNOACTIVATE, WM_ERASEBKGND, WM_NCHITTEST, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 
 use super::MonitorDescriptor;
@@ -154,6 +155,13 @@ pub fn probe_desktop_anchor() -> DesktopAnchor {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostHealth {
+    Healthy,
+    RepairedInPlace,
+    NeedsRebuild,
+}
+
 pub struct WallpaperHostWindow {
     pub hwnd: HWND,
 }
@@ -263,6 +271,87 @@ impl WallpaperHostWindow {
                 h,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+
+    /// Verifies window handle validity, parent ownership, visibility, screen bounds, and exact
+    /// Z-order beneath `SHELLDLL_DefView`. Repairs Z-order/bounds silently in-place (zero flash)
+    /// when drifted after lid open / Windows Hello unlock / Win+D, or requests rebuild if detached.
+    pub fn verify_and_repair(
+        &self,
+        anchor: &DesktopAnchor,
+        monitor: &MonitorDescriptor,
+    ) -> HostHealth {
+        unsafe {
+            if self.hwnd.0.is_null() || !IsWindow(self.hwnd).as_bool() {
+                return HostHealth::NeedsRebuild;
+            }
+
+            if matches!(
+                anchor.topology,
+                DesktopTopology::RaisedDesktop | DesktopTopology::LegacyWorkerW
+            ) {
+                if anchor.parent.0.is_null() {
+                    return HostHealth::NeedsRebuild;
+                }
+                let parent = GetParent(self.hwnd).unwrap_or_default();
+                if parent != anchor.parent {
+                    return HostHealth::NeedsRebuild;
+                }
+            }
+
+            let mut needs_repair = !IsWindowVisible(self.hwnd).as_bool();
+
+            if !needs_repair {
+                let mut wr = RECT::default();
+                if GetWindowRect(self.hwnd, &mut wr).is_ok() {
+                    if wr.left != monitor.rect.left
+                        || wr.top != monitor.rect.top
+                        || wr.right != monitor.rect.right
+                        || wr.bottom != monitor.rect.bottom
+                    {
+                        needs_repair = true;
+                    }
+                } else {
+                    needs_repair = true;
+                }
+            }
+
+            // In Win11 24H2+ RaisedDesktop, verify our host sits strictly ABOVE WorkerW (directly
+            // beneath SHELLDLL_DefView). Stop immediately if WorkerW appears before our host!
+            if !needs_repair
+                && anchor.topology == DesktopTopology::RaisedDesktop
+                && !anchor.insert_after.0.is_null()
+            {
+                let mut cursor = GetWindow(anchor.insert_after, GW_HWNDNEXT).unwrap_or_default();
+                let mut found_before_workerw = false;
+                let mut cls_buf = [0u16; 32];
+                for _ in 0..16 {
+                    if cursor.0.is_null() {
+                        break;
+                    }
+                    if cursor == self.hwnd {
+                        found_before_workerw = true;
+                        break;
+                    }
+                    let n = GetClassNameW(cursor, &mut cls_buf) as usize;
+                    if n > 0 && String::from_utf16_lossy(&cls_buf[..n]) == "WorkerW" {
+                        break;
+                    }
+                    cursor = GetWindow(cursor, GW_HWNDNEXT).unwrap_or_default();
+                }
+                if !found_before_workerw {
+                    needs_repair = true;
+                }
+            }
+
+            if needs_repair {
+                self.reposition(anchor, monitor);
+                HostHealth::RepairedInPlace
+            } else {
+                HostHealth::Healthy
+            }
         }
     }
 }

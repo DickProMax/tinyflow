@@ -231,6 +231,7 @@ fn run_worker_loop(
     let mut measured_fps = 0.0f32;
     let mut frame_skip_accum = 0.0f32;
     let mut failed_path = String::new();
+    let mut consecutive_errors = 0u32;
 
     loop {
         let cfg = {
@@ -388,7 +389,10 @@ fn run_worker_loop(
         match dec.read_next_frame(&gpu) {
             Ok(Some(frame)) => {
                 if let Err(e) = presenter.present(&gpu, &frame) {
-                    if is_device_lost(&e) && !notify_ctrl_hwnd.0.is_null() {
+                    consecutive_errors += 1;
+                    if (is_device_lost(&e) || gpu.is_device_lost() || consecutive_errors >= 3)
+                        && !notify_ctrl_hwnd.0.is_null()
+                    {
                         unsafe {
                             let _ = PostMessageW(
                                 notify_ctrl_hwnd,
@@ -411,6 +415,7 @@ fn run_worker_loop(
                         Some(format!("Present error: {e}")),
                     );
                 } else {
+                    consecutive_errors = 0;
                     fps_frames += 1;
                     let elapsed = fps_window_start.elapsed().as_secs_f32();
                     if elapsed >= 1.0 {
@@ -436,7 +441,10 @@ fn run_worker_loop(
                 continue;
             }
             Err(e) => {
-                if is_device_lost(&e) && !notify_ctrl_hwnd.0.is_null() {
+                consecutive_errors += 1;
+                if (is_device_lost(&e) || gpu.is_device_lost() || consecutive_errors >= 3)
+                    && !notify_ctrl_hwnd.0.is_null()
+                {
                     unsafe {
                         let _ = PostMessageW(
                             notify_ctrl_hwnd,

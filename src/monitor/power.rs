@@ -14,15 +14,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WTS_SESSION_UNLOCK,
 };
 
-// Standard Windows Power Setting GUIDs (winnt.h / poclass.h)
+// Standard Windows 11 Power & Modern Standby (S0ix) Setting GUIDs (winnt.h)
 const GUID_ACDC_POWER_SOURCE: GUID = GUID::from_u128(0x5D3E9A59_E9D5_4B00_A6BD_FF34FF516548);
 const GUID_POWER_SAVING_STATUS: GUID = GUID::from_u128(0xE00958C0_C213_4ACE_AC77_FECCED2EEEA5);
 const GUID_CONSOLE_DISPLAY_STATE: GUID = GUID::from_u128(0x6FE69556_704A_47A0_8F24_C28D936FDA47);
+const GUID_SESSION_DISPLAY_STATUS: GUID = GUID::from_u128(0x2B84C20E_AD23_4DDF_93DB_05FFBD7EFCA5);
+const GUID_LIDSWITCH_STATE_CHANGE: GUID = GUID::from_u128(0xBA3E0F4D_B817_4094_A2D1_D56379E6A0F3);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerEvent {
     None,
     StateChanged,
+    /// Lid opened, Modern Standby display woke, or Windows Hello session unlocked ->
+    /// run non-destructive Z-order/host/GPU verification + settle pass.
+    WakeHeal,
     SystemSuspend,
     SystemResume,
 }
@@ -32,6 +37,7 @@ pub struct PowerSessionState {
     pub on_battery: bool,
     pub battery_saver: bool,
     pub display_off: bool,
+    pub lid_closed: bool,
     pub session_locked: bool,
     pub remote_session: bool,
     pub system_suspended: bool,
@@ -49,54 +55,124 @@ impl PowerSessionState {
         }
         st
     }
+
+    /// Pure state machine for `PBT_POWERSETTINGCHANGE` (tested independently of Win32 HWND).
+    pub fn apply_power_setting(&mut self, guid: GUID, val: u32) -> PowerEvent {
+        if guid == GUID_ACDC_POWER_SOURCE {
+            self.on_battery = val != 0;
+            return PowerEvent::StateChanged;
+        }
+        if guid == GUID_POWER_SAVING_STATUS {
+            self.battery_saver = val != 0;
+            return PowerEvent::StateChanged;
+        }
+        if guid == GUID_CONSOLE_DISPLAY_STATE || guid == GUID_SESSION_DISPLAY_STATUS {
+            let was_off = self.display_off;
+            let now_off = val == 0;
+            self.display_off = now_off;
+            return if was_off && !now_off {
+                PowerEvent::WakeHeal
+            } else {
+                PowerEvent::StateChanged
+            };
+        }
+        if guid == GUID_LIDSWITCH_STATE_CHANGE {
+            let was_closed = self.lid_closed;
+            let now_closed = val == 0;
+            self.lid_closed = now_closed;
+            // Clamshell-safe: closing the lid does NOT force `display_off` (docked external monitors
+            // stay active!), while opening the lid always triggers a visual-stability wake heal.
+            if was_closed && !now_closed {
+                self.display_off = false;
+                return PowerEvent::WakeHeal;
+            }
+            return PowerEvent::StateChanged;
+        }
+        PowerEvent::None
+    }
+
+    /// Pure state machine for `WM_WTSSESSION_CHANGE`.
+    pub fn apply_wts_event(&mut self, code: u32) -> PowerEvent {
+        match code {
+            WTS_SESSION_LOCK => {
+                self.session_locked = true;
+                PowerEvent::StateChanged
+            }
+            WTS_SESSION_UNLOCK => {
+                let was_locked = self.session_locked;
+                self.session_locked = false;
+                self.display_off = false;
+                if was_locked {
+                    PowerEvent::WakeHeal
+                } else {
+                    PowerEvent::StateChanged
+                }
+            }
+            WTS_REMOTE_CONNECT => {
+                self.remote_session = true;
+                PowerEvent::StateChanged
+            }
+            WTS_REMOTE_DISCONNECT | WTS_CONSOLE_CONNECT => {
+                let was_away = self.remote_session || self.session_locked;
+                self.remote_session = false;
+                self.session_locked = false;
+                if was_away {
+                    PowerEvent::WakeHeal
+                } else {
+                    PowerEvent::StateChanged
+                }
+            }
+            WTS_CONSOLE_DISCONNECT => {
+                self.session_locked = true;
+                PowerEvent::StateChanged
+            }
+            _ => PowerEvent::None,
+        }
+    }
 }
 
-/// Manages zero-polling Win32 power, sleep/resume, and lock-screen notifications.
+/// Manages zero-polling Win32 power, Modern Standby (S0ix) lid/display, sleep/resume, and lock events.
 pub struct PowerWatcher {
     hwnd: HWND,
-    h_acdc: Option<HPOWERNOTIFY>,
-    h_saver: Option<HPOWERNOTIFY>,
-    h_display: Option<HPOWERNOTIFY>,
+    handles: Vec<HPOWERNOTIFY>,
     wts_registered: bool,
     pub state: PowerSessionState,
 }
 
 impl PowerWatcher {
     pub fn register(hwnd: HWND) -> Self {
+        let guids = [
+            GUID_ACDC_POWER_SOURCE,
+            GUID_POWER_SAVING_STATUS,
+            GUID_CONSOLE_DISPLAY_STATE,
+            GUID_SESSION_DISPLAY_STATUS,
+            GUID_LIDSWITCH_STATE_CHANGE,
+        ];
+        let mut handles = Vec::with_capacity(guids.len());
         unsafe {
-            let h_acdc = RegisterPowerSettingNotification(
-                windows::Win32::Foundation::HANDLE(hwnd.0),
-                &GUID_ACDC_POWER_SOURCE,
-                DEVICE_NOTIFY_WINDOW_HANDLE,
-            )
-            .ok();
-            let h_saver = RegisterPowerSettingNotification(
-                windows::Win32::Foundation::HANDLE(hwnd.0),
-                &GUID_POWER_SAVING_STATUS,
-                DEVICE_NOTIFY_WINDOW_HANDLE,
-            )
-            .ok();
-            let h_display = RegisterPowerSettingNotification(
-                windows::Win32::Foundation::HANDLE(hwnd.0),
-                &GUID_CONSOLE_DISPLAY_STATE,
-                DEVICE_NOTIFY_WINDOW_HANDLE,
-            )
-            .ok();
+            for guid in &guids {
+                if let Ok(h) = RegisterPowerSettingNotification(
+                    windows::Win32::Foundation::HANDLE(hwnd.0),
+                    guid,
+                    DEVICE_NOTIFY_WINDOW_HANDLE,
+                ) {
+                    handles.push(h);
+                }
+            }
             let wts_registered =
                 WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION).is_ok();
 
             Self {
                 hwnd,
-                h_acdc,
-                h_saver,
-                h_display,
+                handles,
                 wts_registered,
                 state: PowerSessionState::query_initial(),
             }
         }
     }
 
-    /// Processes WM_POWERBROADCAST (including sleep/resume) and WM_WTSSESSION_CHANGE.
+    /// Processes WM_POWERBROADCAST (including Modern Standby lid/display & sleep/resume)
+    /// and WM_WTSSESSION_CHANGE (lock/unlock/console switch).
     pub fn handle_message(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> PowerEvent {
         match msg {
             WM_POWERBROADCAST => {
@@ -118,47 +194,13 @@ impl PowerWatcher {
                         let setting = &*(lparam.0 as *const POWERBROADCAST_SETTING);
                         if setting.DataLength >= 4 {
                             let val = std::ptr::read_unaligned(setting.Data.as_ptr() as *const u32);
-                            if setting.PowerSetting == GUID_ACDC_POWER_SOURCE {
-                                self.state.on_battery = val != 0;
-                                return PowerEvent::StateChanged;
-                            } else if setting.PowerSetting == GUID_POWER_SAVING_STATUS {
-                                self.state.battery_saver = val != 0;
-                                return PowerEvent::StateChanged;
-                            } else if setting.PowerSetting == GUID_CONSOLE_DISPLAY_STATE {
-                                self.state.display_off = val == 0;
-                                return PowerEvent::StateChanged;
-                            }
+                            return self.state.apply_power_setting(setting.PowerSetting, val);
                         }
                     }
                 }
                 PowerEvent::None
             }
-            WM_WTSSESSION_CHANGE => {
-                let code = wparam.0 as u32;
-                match code {
-                    WTS_SESSION_LOCK => {
-                        self.state.session_locked = true;
-                        PowerEvent::StateChanged
-                    }
-                    WTS_SESSION_UNLOCK => {
-                        self.state.session_locked = false;
-                        PowerEvent::StateChanged
-                    }
-                    WTS_REMOTE_CONNECT => {
-                        self.state.remote_session = true;
-                        PowerEvent::StateChanged
-                    }
-                    WTS_REMOTE_DISCONNECT | WTS_CONSOLE_CONNECT => {
-                        self.state.remote_session = false;
-                        PowerEvent::StateChanged
-                    }
-                    WTS_CONSOLE_DISCONNECT => {
-                        self.state.session_locked = true;
-                        PowerEvent::StateChanged
-                    }
-                    _ => PowerEvent::None,
-                }
-            }
+            WM_WTSSESSION_CHANGE => self.state.apply_wts_event(wparam.0 as u32),
             _ => PowerEvent::None,
         }
     }
@@ -167,18 +209,54 @@ impl PowerWatcher {
 impl Drop for PowerWatcher {
     fn drop(&mut self) {
         unsafe {
-            if let Some(h) = self.h_acdc.take() {
-                let _ = UnregisterPowerSettingNotification(h);
-            }
-            if let Some(h) = self.h_saver.take() {
-                let _ = UnregisterPowerSettingNotification(h);
-            }
-            if let Some(h) = self.h_display.take() {
+            for h in self.handles.drain(..) {
                 let _ = UnregisterPowerSettingNotification(h);
             }
             if self.wts_registered {
                 let _ = WTSUnRegisterSessionNotification(self.hwnd);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lid_close_is_clamshell_safe_and_lid_open_triggers_wake_heal() {
+        let mut st = PowerSessionState::default();
+        let ev_close = st.apply_power_setting(GUID_LIDSWITCH_STATE_CHANGE, 0);
+        assert_eq!(ev_close, PowerEvent::StateChanged);
+        assert!(st.lid_closed);
+        assert!(!st.display_off, "docked clamshell external monitors must not be forced off");
+
+        let ev_open = st.apply_power_setting(GUID_LIDSWITCH_STATE_CHANGE, 1);
+        assert_eq!(ev_open, PowerEvent::WakeHeal);
+        assert!(!st.lid_closed);
+    }
+
+    #[test]
+    fn modern_standby_session_display_off_then_on_triggers_wake_heal() {
+        let mut st = PowerSessionState::default();
+        assert_eq!(
+            st.apply_power_setting(GUID_SESSION_DISPLAY_STATUS, 0),
+            PowerEvent::StateChanged
+        );
+        assert!(st.display_off);
+        assert_eq!(
+            st.apply_power_setting(GUID_SESSION_DISPLAY_STATUS, 1),
+            PowerEvent::WakeHeal
+        );
+        assert!(!st.display_off);
+    }
+
+    #[test]
+    fn session_unlock_triggers_wake_heal() {
+        let mut st = PowerSessionState::default();
+        assert_eq!(st.apply_wts_event(WTS_SESSION_LOCK), PowerEvent::StateChanged);
+        assert!(st.session_locked);
+        assert_eq!(st.apply_wts_event(WTS_SESSION_UNLOCK), PowerEvent::WakeHeal);
+        assert!(!st.session_locked);
     }
 }
