@@ -1,4 +1,6 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 
 use windows::core::{Interface, HSTRING};
 use windows::Win32::Foundation::RECT;
@@ -152,19 +154,63 @@ pub fn needs_mp4_conversion(input_path: &str) -> bool {
     !is_mp4_file(Path::new(input_path))
 }
 
+/// Lock-free real-time transcode progress shared between the background GPU encoder thread
+/// and the Direct2D Ukiyo-e flowing-water progress bar UI.
+pub struct TranscodeProgress {
+    /// Overall progress in basis points (`0..=10000` => `0.00%..=100.00%`).
+    pub permille: AtomicU32,
+    /// Current 1-based file index in a batch.
+    pub file_idx: AtomicU32,
+    /// Total files in this batch.
+    pub file_total: AtomicU32,
+}
+
+impl TranscodeProgress {
+    pub fn new(file_total: u32) -> Arc<Self> {
+        Arc::new(Self {
+            permille: AtomicU32::new(0),
+            file_idx: AtomicU32::new(1),
+            file_total: AtomicU32::new(file_total.max(1)),
+        })
+    }
+
+    pub fn fraction(&self) -> f32 {
+        (self.permille.load(Ordering::Relaxed).min(10_000) as f32) / 10_000.0
+    }
+
+    pub fn set_file_progress(&self, zero_based_idx: u32, file_frac: f64) {
+        let total = self.file_total.load(Ordering::Relaxed).max(1) as f64;
+        let clamped = file_frac.clamp(0.0, 1.0);
+        let overall = ((zero_based_idx as f64 + clamped) / total).clamp(0.0, 1.0);
+        self.file_idx.store(zero_based_idx + 1, Ordering::Relaxed);
+        self.permille
+            .store((overall * 10_000.0).round() as u32, Ordering::Relaxed);
+    }
+}
+
 /// Zero-dependency GPU-accelerated Windows Media Foundation offline H.264 MP4 converter &
 /// resolution compressor:
 /// 1. Decodes via `VideoDecoder` (D3D11VA NV12 / 10-bit P010 HEVC/H.264/AV1/VP9, zero audio).
 /// 2. Scales & color-normalizes full-frame on GPU via `ID3D11VideoProcessor` into exact
 ///    `(dst_w, dst_h)` 8-bit NV12 BT.709 Studio (eliminating MF SourceReader crop/stride bugs!).
 /// 3. Encodes via `IMFSinkWriter` (GPU Direct DXGI surface first, tightly-packed CPU NV12 fallback)
-///    and atomically writes to `%LOCALAPPDATA%\TinyFlow\optimized\`.
+///    and atomically writes right alongside the source file.
 pub fn transcode_to_mp4(input_path: &str, preset: ImportResolution) -> Result<PathBuf, String> {
+    transcode_to_mp4_with_progress(input_path, preset, None, 0)
+}
+
+/// Same as `transcode_to_mp4`, streaming real frame-by-frame progress into `progress`.
+pub fn transcode_to_mp4_with_progress(
+    input_path: &str,
+    preset: ImportResolution,
+    progress: Option<&Arc<TranscodeProgress>>,
+    batch_idx: u32,
+) -> Result<PathBuf, String> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let mf_ok = MFStartup(MF_VERSION, MFSTARTUP_LITE).is_ok();
         let res = if mf_ok {
-            let r = transcode_inner(input_path, preset);
+            let r = transcode_inner(input_path, preset, progress, batch_idx);
             let _ = MFShutdown();
             r
         } else {
@@ -586,7 +632,12 @@ pub fn compute_output_path(in_p: &Path, preset: ImportResolution) -> PathBuf {
     }
 }
 
-unsafe fn transcode_inner(input_path: &str, preset: ImportResolution) -> Result<PathBuf, String> {
+unsafe fn transcode_inner(
+    input_path: &str,
+    preset: ImportResolution,
+    progress: Option<&Arc<TranscodeProgress>>,
+    batch_idx: u32,
+) -> Result<PathBuf, String> {
     let in_p = Path::new(input_path);
     if !in_p.exists() {
         return Err("source video does not exist".to_string());
@@ -626,6 +677,7 @@ unsafe fn transcode_inner(input_path: &str, preset: ImportResolution) -> Result<
 
     let mut decoder =
         VideoDecoder::open(input_path, &gpu).map_err(|e| format!("open source failed: {e}"))?;
+    let total_dur_hns = decoder.duration_hns();
     let src_w = decoder.width.max(2);
     let src_h = decoder.height.max(2);
     let src_fps = (decoder.native_fps as f64).clamp(1.0, 240.0);
@@ -708,8 +760,19 @@ unsafe fn transcode_inner(input_path: &str, preset: ImportResolution) -> Result<
             sink.WriteSample(stream_idx, &sample)
                 .map_err(|e| format!("WriteSample failed: {e}"))?;
             written_frames += 1;
+
+            if let Some(p) = progress {
+                let frac = match total_dur_hns {
+                    Some(dur) if dur > 0 => (frame.timestamp_hns.max(0) as f64 / dur as f64).clamp(0.0, 0.97),
+                    _ => (1.0 - (-(written_frames as f64) / 240.0).exp()) * 0.94,
+                };
+                p.set_file_progress(batch_idx, frac);
+            }
         }
 
+        if let Some(p) = progress {
+            p.set_file_progress(batch_idx, 0.98);
+        }
         sink.Finalize()
             .map_err(|e| format!("Finalize failed: {e}"))?;
         Ok(())
@@ -726,6 +789,9 @@ unsafe fn transcode_inner(input_path: &str, preset: ImportResolution) -> Result<
 
     atomic_replace_file(&tmp_path, &out_path).map_err(|e| format!("replace failed: {e}"))?;
     tmp_guard.disarm();
+    if let Some(p) = progress {
+        p.set_file_progress(batch_idx, 1.0);
+    }
     Ok(out_path)
 }
 
@@ -867,5 +933,19 @@ mod tests {
             compute_output_path(Path::new(r"D:\app\scene_2k.mp4"), ImportResolution::P1440),
             PathBuf::from(r"D:\app\scene_2k_copy.mp4")
         );
+    }
+
+    #[test]
+    fn transcode_progress_tracks_single_and_batch_fractions_monotonically() {
+        let p = TranscodeProgress::new(2);
+        assert_eq!(p.fraction(), 0.0);
+        p.set_file_progress(0, 0.5);
+        assert!((p.fraction() - 0.25).abs() < 0.001);
+        p.set_file_progress(0, 1.0);
+        assert!((p.fraction() - 0.5).abs() < 0.001);
+        p.set_file_progress(1, 0.5);
+        assert!((p.fraction() - 0.75).abs() < 0.001);
+        p.set_file_progress(1, 1.0);
+        assert!((p.fraction() - 1.0).abs() < 0.001);
     }
 }

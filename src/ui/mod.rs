@@ -1,11 +1,14 @@
 pub mod renderer;
 pub mod theme;
 pub mod thumbnails;
+pub mod ukiyoe_wave;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -56,6 +59,7 @@ use thumbnails::{ThumbnailLoader, WM_THUMBNAIL_READY};
 const SETTINGS_CLASS: PCWSTR = w!("TinyFlowSettingsWindow");
 const BRAND_ICON_KEY: &str = "__tinyflow_brand_icon__";
 const TIMER_TELEMETRY_POLL: usize = 101;
+const TIMER_WAVE_ANIM: usize = 102;
 const WM_OPTIMIZE_DONE: u32 = WM_APP + 41;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const DEFAULT_W_DIP: i32 = 620;
@@ -170,6 +174,9 @@ struct SettingsApp {
     confirm_uninstall: bool,
     optimizing: bool,
     optimize_rx: Option<Receiver<TranscodeJobResult>>,
+    optimize_progress: Option<Arc<crate::player::transcode::TranscodeProgress>>,
+    optimize_label: String,
+    wave_phase: f32,
     oversize_prompt: Option<OversizePrompt>,
     missing_paths: HashSet<String>,
     running_apps: Vec<String>,
@@ -355,6 +362,9 @@ pub fn run_settings_window(auto_start_daemon: bool) {
             confirm_uninstall: false,
             optimizing: false,
             optimize_rx: None,
+            optimize_progress: None,
+            optimize_label: String::new(),
+            wave_phase: 0.0,
             oversize_prompt: None,
             missing_paths,
             running_apps,
@@ -656,13 +666,27 @@ impl SettingsApp {
             return;
         }
         let (tx, rx) = mpsc::channel();
+        let progress = crate::player::transcode::TranscodeProgress::new(paths.len() as u32);
+        let first_name = paths
+            .first()
+            .and_then(|p| Path::new(p).file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("video")
+            .to_string();
+        let tag = preset.file_tag().to_ascii_uppercase();
         self.optimize_rx = Some(rx);
+        self.optimize_progress = Some(Arc::clone(&progress));
+        self.optimize_label = format!("{} → {} MP4", first_name, tag);
+        self.wave_phase = 0.0;
         self.optimizing = true;
+        unsafe {
+            let _ = SetTimer(self.hwnd, TIMER_WAVE_ANIM, 33, None);
+        }
         let s = tr(self.lang);
         self.toast = Some(if was_import {
-            format!("{} ({})", s.toast_converting_mp4, preset.file_tag().to_ascii_uppercase())
+            format!("{} ({})", s.toast_converting_mp4, tag)
         } else {
-            format!("{} ({})", s.toast_optimizing, preset.file_tag().to_ascii_uppercase())
+            format!("{} ({})", s.toast_optimizing, tag)
         });
         self.request_repaint();
 
@@ -670,8 +694,13 @@ impl SettingsApp {
         std::thread::spawn(move || {
             let mut converted = Vec::new();
             let mut errors = Vec::new();
-            for p in paths {
-                match crate::player::transcode::transcode_to_mp4(&p, preset) {
+            for (idx, p) in paths.iter().enumerate() {
+                match crate::player::transcode::transcode_to_mp4_with_progress(
+                    p,
+                    preset,
+                    Some(&progress),
+                    idx as u32,
+                ) {
                     Ok(out) => converted.push(out),
                     Err(e) => errors.push(e),
                 }
@@ -695,6 +724,11 @@ impl SettingsApp {
 
     fn handle_optimize_done(&mut self) {
         self.optimizing = false;
+        self.optimize_progress = None;
+        self.optimize_label.clear();
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_WAVE_ANIM);
+        }
         let Some(rx) = self.optimize_rx.take() else {
             return;
         };
@@ -1244,10 +1278,15 @@ impl SettingsApp {
         let pad_x = 14.0;
         let content_w = (w - pad_x * 2.0).max(260.0);
         let y_start = body_top + 9.0 - self.scroll_y;
+        let y_body = if self.optimizing {
+            self.draw_ukiyoe_progress_card(pad_x, y_start, content_w)
+        } else {
+            y_start
+        };
         let end_y = match self.tab {
-            Tab::Wallpapers => self.draw_wallpapers_page(pad_x, y_start, content_w),
-            Tab::EcoPlayback => self.draw_eco_playback_page(pad_x, y_start, content_w),
-            Tab::SystemDiag => self.draw_system_diag_page(pad_x, y_start, content_w),
+            Tab::Wallpapers => self.draw_wallpapers_page(pad_x, y_body, content_w),
+            Tab::EcoPlayback => self.draw_eco_playback_page(pad_x, y_body, content_w),
+            Tab::SystemDiag => self.draw_system_diag_page(pad_x, y_body, content_w),
         };
 
         // Clip all scrolled-body hit regions strictly to `[body_top + 1, body_bottom]` so invisible
@@ -1286,6 +1325,58 @@ impl SettingsApp {
             // Re-render once with the newly clamped scroll_y so content, hits, and thumb stay aligned.
             self.request_repaint();
         }
+    }
+
+    fn draw_ukiyoe_progress_card(&self, x: f32, y: f32, w: f32) -> f32 {
+        let p = self.palette;
+        let card_h = 54.0;
+        let crc = rect(x, y, x + w, y + card_h);
+        self.renderer.fill_glass(crc, 8.0, p.card_bg, p.glass_rim);
+        self.renderer
+            .stroke_round_rect(crc, 8.0, p.accent, 1.0);
+
+        let (frac, idx, total) = self
+            .optimize_progress
+            .as_ref()
+            .map(|pr| {
+                (
+                    pr.fraction(),
+                    pr.file_idx.load(Ordering::Relaxed),
+                    pr.file_total.load(Ordering::Relaxed),
+                )
+            })
+            .unwrap_or((0.0, 1, 1));
+        let pct = (frac * 100.0).round().clamp(0.0, 100.0) as u32;
+
+        let title = if total > 1 {
+            format!("{}  ({}/{})", self.optimize_label, idx, total)
+        } else {
+            self.optimize_label.clone()
+        };
+        self.renderer.draw_text(
+            &title,
+            rect(x + 12.0, y + 4.0, x + w - 58.0, y + 22.0),
+            &self.renderer.font_small,
+            p.text_primary,
+            false,
+            false,
+            true,
+        );
+        self.renderer.draw_text(
+            &format!("{}%", pct),
+            rect(x + w - 56.0, y + 4.0, x + w - 12.0, y + 22.0),
+            &self.renderer.font_body_semi,
+            p.accent,
+            false,
+            true,
+            true,
+        );
+
+        let track = rect(x + 10.0, y + 24.0, x + w - 10.0, y + 47.0);
+        self.renderer
+            .draw_ukiyoe_wave_progress(track, frac, self.wave_phase, &p);
+
+        y + card_h + 8.0
     }
 
     fn draw_header(&mut self, w: f32) {
@@ -4114,7 +4205,17 @@ unsafe extern "system" fn settings_wnd_proc(
                 true
             }
             WM_TIMER => {
-                if wparam.0 == TIMER_TELEMETRY_POLL
+                if wparam.0 == TIMER_WAVE_ANIM {
+                    if app.optimizing
+                        && IsWindowVisible(hwnd).as_bool()
+                        && !IsIconic(hwnd).as_bool()
+                    {
+                        app.wave_phase = (app.wave_phase + 0.11) % (std::f32::consts::TAU * 64.0);
+                        app.request_repaint();
+                    } else if !app.optimizing {
+                        let _ = KillTimer(hwnd, TIMER_WAVE_ANIM);
+                    }
+                } else if wparam.0 == TIMER_TELEMETRY_POLL
                     && IsWindowVisible(hwnd).as_bool()
                     && !IsIconic(hwnd).as_bool()
                 {
@@ -4127,6 +4228,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 true
             }
             WM_DESTROY => {
+                let _ = KillTimer(hwnd, TIMER_WAVE_ANIM);
                 PostQuitMessage(0);
                 true
             }

@@ -15,10 +15,10 @@ use windows::Win32::Media::MediaFoundation::{
     MFVideoTransFunc_2084, MFVideoTransferMatrix_BT2020_10, MFVideoTransferMatrix_BT2020_12,
     MFVideoTransferMatrix_BT601, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
     MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-    MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX,
+    MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_PD_DURATION,
     MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
     MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
-    MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
 };
 
 use super::gpu::GpuContext;
@@ -171,6 +171,23 @@ impl VideoDecoder {
                 sw_upload_w: 0,
                 sw_upload_h: 0,
             })
+        }
+    }
+
+    /// Queries total media duration in 100-nanosecond ticks (`MF_PD_DURATION`), if available.
+    pub fn duration_hns(&self) -> Option<i64> {
+        unsafe {
+            let val = self
+                .reader
+                .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
+                .ok()?;
+            let raw = &(*val.as_raw()).Anonymous.Anonymous;
+            let hns = match raw.vt {
+                20 => raw.Anonymous.hVal,        // VT_I8
+                21 => raw.Anonymous.uhVal as i64, // VT_UI8
+                _ => 0,
+            };
+            if hns > 0 { Some(hns) } else { None }
         }
     }
 
