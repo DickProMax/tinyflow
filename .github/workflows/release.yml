@@ -35,9 +35,20 @@ jobs:
           $h2 = (Get-FileHash dist/tinyflow-x86_64-windows.zip -Algorithm SHA256).Hash.ToLowerInvariant()
           "$h1  tinyflow-x86_64-windows.exe`n$h2  tinyflow-x86_64-windows.zip`n" | Set-Content -NoNewline -Encoding ascii dist/SHA256SUMS.txt
 
+      - name: Detect release channel (prerelease vs stable)
+        id: channel
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $isPre = $tag.Contains("-")
+          "prerelease=$($isPre.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "make_latest=$(if ($isPre) { 'false' } else { 'true' })" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          prerelease: ${{ steps.channel.outputs.prerelease }}
+          make_latest: ${{ steps.channel.outputs.make_latest }}
           files: |
             dist/tinyflow-x86_64-windows.exe
             dist/tinyflow-x86_64-windows.zip
