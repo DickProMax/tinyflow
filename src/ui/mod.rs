@@ -3593,7 +3593,7 @@ impl SettingsApp {
             };
 
             if is_active && !is_missing {
-                let act_w = (estimate_text_width_dip(s.badge_active) + 12.0).clamp(40.0, 58.0);
+                let act_w = (estimate_text_width_dip(s.badge_active) + 12.0).clamp(40.0, 64.0);
                 let badge = rect(left_badge_x, cy + 7.0, (left_badge_x + act_w).min(top_badge_limit), cy + 25.0);
                 self.renderer.fill_round_rect_gradient(
                     badge,
