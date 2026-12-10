@@ -2,6 +2,7 @@ use std::sync::Once;
 
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, FindWindowExW, FindWindowW,
@@ -221,6 +222,16 @@ impl WallpaperHostWindow {
                 hinst,
                 None,
             )?;
+
+            // Disable Windows 11 DWM default window-open zoom/fade animations on the wallpaper host
+            // so waking from Zero-VRAM Deep Sleep never triggers a brief scale jump.
+            let disable_transitions: BOOL = BOOL(1);
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                &disable_transitions as *const _ as *const _,
+                std::mem::size_of::<BOOL>() as u32,
+            );
 
             if let Some(parent) = parent_opt {
                 let _ = SetParent(hwnd, parent);

@@ -8,8 +8,9 @@ use std::thread;
 use windows::core::{HSTRING, Interface, PCWSTR, PWSTR};
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer, IMFAttributes, IMFMediaType, IMFSample, MFCreateAttributes, MFCreateMediaType,
-    MFCreateSourceReaderFromURL, MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_RGB32,
-    MFSTARTUP_LITE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+    MFCreateSourceReaderFromURL, MFMediaType_Video, MFShutdown, MFStartup, MFVideoArea,
+    MFVideoFormat_RGB32, MFSTARTUP_LITE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
+    MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
     MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_VERSION,
 };
@@ -260,11 +261,43 @@ unsafe fn extract_first_frame_bmp(
     let cur_mt = reader
         .GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)
         .map_err(|e| e.to_string())?;
+    let native_mt = reader
+        .GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, 0)
+        .ok();
     let packed = cur_mt
         .GetUINT64(&MF_MT_FRAME_SIZE)
         .unwrap_or((1920u64 << 32) | 1080);
     let width = ((packed >> 32) as u32).max(2);
     let height = ((packed & 0xFFFF_FFFF) as u32).max(2);
+
+    // Match `VideoDecoder` + `DirectCompPresenter` 1:1 by reading `MF_MT_MINIMUM_DISPLAY_APERTURE`
+    // (stripping H.264 16px macroblock padding such as 1088 -> 1080!) and pixel aspect ratio (PAR).
+    let (ap_x, ap_y, ap_w, ap_h) = read_display_aperture(&cur_mt)
+        .or_else(|| native_mt.as_ref().and_then(|mt| read_display_aperture(mt)))
+        .unwrap_or((0, 0, width, height));
+    let ap_x = ap_x.min(width.saturating_sub(2));
+    let ap_y = ap_y.min(height.saturating_sub(2));
+    let ap_w = ap_w.min(width.saturating_sub(ap_x)).max(2);
+    let ap_h = ap_h.min(height.saturating_sub(ap_y)).max(2);
+
+    let par = read_par(&cur_mt)
+        .or_else(|| native_mt.as_ref().and_then(|mt| read_par(mt)))
+        .unwrap_or(1.0);
+
+    let mon_dims = crate::desktop::primary_monitor()
+        .map(|m| (m.width().max(2) as u32, m.height().max(2) as u32));
+    let (crop_x, crop_y, out_w, out_h) = compute_static_crop_rect(
+        width,
+        height,
+        ap_x,
+        ap_y,
+        ap_w,
+        ap_h,
+        par,
+        mon_dims,
+        scale_mode,
+        cover_offset_x,
+    );
 
     let buffer = sample
         .ConvertToContiguousBuffer()
@@ -273,37 +306,21 @@ unsafe fn extract_first_frame_bmp(
         let _ = std::fs::create_dir_all(parent);
     }
 
-    // If Cover mode uses a custom horizontal framing offset, crop the saved BMP horizontally
-    // to match the primary monitor's aspect ratio so the static fallback aligns seamlessly.
-    let (crop_x, out_w) = if scale_mode == ScaleMode::Cover && cover_offset_x != 50 {
-        if let Some(mon) = crate::desktop::primary_monitor() {
-            let mon_w = mon.width().max(2) as f64;
-            let mon_h = mon.height().max(2) as f64;
-            let src_ar = width as f64 / height as f64;
-            let dst_ar = mon_w / mon_h;
-            if src_ar > dst_ar {
-                let cw = ((height as f64 * dst_ar).round() as u32).clamp(2, width);
-                let extra = width.saturating_sub(cw);
-                let cx = ((extra as f64 * (cover_offset_x.min(100) as f64 / 100.0)).round() as u32)
-                    .min(extra);
-                (cx, cw)
-            } else {
-                (0, width)
-            }
-        } else {
-            (0, width)
-        }
-    } else {
-        (0, width)
-    };
-
     let mut written = false;
     if let Ok(buf2d) = buffer.cast::<IMF2DBuffer>() {
         let mut scan0 = std::ptr::null_mut();
         let mut pitch = 0i32;
         if buf2d.Lock2D(&mut scan0, &mut pitch).is_ok() {
             if !scan0.is_null() && pitch != 0 {
-                let _ = write_bgra_bmp(bmp_path, out_w, height, scan0.add(crop_x as usize * 4), pitch);
+                let _ = write_bgra_bmp_region(
+                    bmp_path,
+                    out_w,
+                    out_h,
+                    scan0,
+                    pitch,
+                    crop_x,
+                    crop_y,
+                );
                 written = true;
             }
             let _ = buf2d.Unlock2D();
@@ -315,7 +332,15 @@ unsafe fn extract_first_frame_bmp(
         if buffer.Lock(&mut ptr, None, Some(&mut cur_len)).is_ok() {
             let stride = (width * 4) as i32;
             if !ptr.is_null() && cur_len >= width * height * 4 {
-                let _ = write_bgra_bmp(bmp_path, out_w, height, ptr.add(crop_x as usize * 4), stride);
+                let _ = write_bgra_bmp_region(
+                    bmp_path,
+                    out_w,
+                    out_h,
+                    ptr,
+                    stride,
+                    crop_x,
+                    crop_y,
+                );
                 written = true;
             }
             let _ = buffer.Unlock();
@@ -354,13 +379,100 @@ unsafe fn pwstr_to_string_and_free(pw: PWSTR) -> String {
     s
 }
 
-/// Writes a standard bottom-up 24-bit BMP (universally supported by Windows wallpaper loaders).
-unsafe fn write_bgra_bmp(
+unsafe fn read_display_aperture(mt: &IMFMediaType) -> Option<(u32, u32, u32, u32)> {
+    let mut area_bytes = [0u8; std::mem::size_of::<MFVideoArea>()];
+    let mut blob_size = 0u32;
+    if mt
+        .GetBlob(
+            &MF_MT_MINIMUM_DISPLAY_APERTURE,
+            &mut area_bytes,
+            Some(&mut blob_size),
+        )
+        .is_ok()
+        && blob_size as usize == std::mem::size_of::<MFVideoArea>()
+    {
+        let area: MFVideoArea = std::ptr::read_unaligned(area_bytes.as_ptr() as *const _);
+        if area.Area.cx >= 2 && area.Area.cy >= 2 {
+            return Some((
+                area.OffsetX.value.max(0) as u32,
+                area.OffsetY.value.max(0) as u32,
+                area.Area.cx as u32,
+                area.Area.cy as u32,
+            ));
+        }
+    }
+    None
+}
+
+unsafe fn read_par(mt: &IMFMediaType) -> Option<f64> {
+    let packed = mt.GetUINT64(&MF_MT_PIXEL_ASPECT_RATIO).ok()?;
+    let num = (packed >> 32) as u32;
+    let den = (packed & 0xFFFF_FFFF) as u32;
+    if num > 0 && den > 0 {
+        Some(num as f64 / den as f64)
+    } else {
+        None
+    }
+}
+
+/// Computes the exact even-aligned crop rectangle `(x, y, w, h)` for `static_fallback.bmp`
+/// matching `DirectCompPresenter::compute_layout_rects_par` pixel-for-pixel so waking from
+/// Zero-VRAM Deep Sleep produces 0.00% zoom/scale jump.
+#[allow(clippy::too_many_arguments)]
+fn compute_static_crop_rect(
+    coded_w: u32,
+    coded_h: u32,
+    ap_x: u32,
+    ap_y: u32,
+    ap_w: u32,
+    ap_h: u32,
+    par: f64,
+    mon_dims: Option<(u32, u32)>,
+    scale_mode: ScaleMode,
+    cover_offset_x: u8,
+) -> (u32, u32, u32, u32) {
+    let mut x = ap_x;
+    let mut y = ap_y;
+    let mut w = ap_w;
+    let mut h = ap_h;
+
+    if scale_mode == ScaleMode::Cover {
+        if let Some((mw, mh)) = mon_dims {
+            let src_ar = (ap_w as f64 * par) / ap_h.max(2) as f64;
+            let dst_ar = mw.max(2) as f64 / mh.max(2) as f64;
+            if src_ar > dst_ar {
+                let cw = (((ap_h as f64 * dst_ar / par).round() as u32).clamp(2, ap_w) & !1).max(2);
+                let extra = ap_w.saturating_sub(cw);
+                let frac = cover_offset_x.min(100) as f64 / 100.0;
+                let left = (ap_x + ((extra as f64 * frac).round() as u32).min(extra)) & !1;
+                x = left;
+                w = cw;
+            } else {
+                let ch = (((ap_w as f64 * par / dst_ar).round() as u32).clamp(2, ap_h) & !1).max(2);
+                let top = (ap_y + ap_h.saturating_sub(ch) / 2) & !1;
+                y = top;
+                h = ch;
+            }
+        }
+    }
+
+    let x = x.min(coded_w.saturating_sub(2));
+    let y = y.min(coded_h.saturating_sub(2));
+    let w = w.min(coded_w.saturating_sub(x)).max(2);
+    let h = h.min(coded_h.saturating_sub(y)).max(2);
+    (x, y, w, h)
+}
+
+/// Writes a standard bottom-up 24-bit BMP of sub-region `(crop_x, crop_y, width, height)`
+/// (universally supported by Windows wallpaper loaders).
+unsafe fn write_bgra_bmp_region(
     path: &PathBuf,
     width: u32,
     height: u32,
     scan0: *const u8,
     pitch: i32,
+    crop_x: u32,
+    crop_y: u32,
 ) -> std::io::Result<()> {
     let row_bytes = ((width * 3 + 3) & !3) as usize;
     let img_size = row_bytes * height as usize;
@@ -385,8 +497,11 @@ unsafe fn write_bgra_bmp(
     writer.write_all(&header)?;
 
     let mut row = vec![0u8; row_bytes];
+    let x_byte_off = crop_x as usize * 4;
     for y in (0..height as isize).rev() {
-        let src_row = scan0.offset(y * pitch as isize);
+        let src_row = scan0
+            .offset((crop_y as isize + y) * pitch as isize)
+            .add(x_byte_off);
         for x in 0..width as usize {
             let p = src_row.add(x * 4);
             row[x * 3] = *p;
@@ -416,5 +531,28 @@ mod tests {
         assert!(!is_tinyflow_fallback_path(
             r"C:\Windows\Web\Wallpaper\Windows\img0.jpg"
         ));
+    }
+
+    #[test]
+    fn static_crop_strips_1088_padding_and_matches_live_cover_crop_exactly() {
+        // 2560x1080 display inside 2560x1088 coded H.264 buffer on 3200x2000 (16:10) display:
+        // must crop to 1728x1080 (NOT 2560x1088) so live video & static fallback have 0% scale jump!
+        assert_eq!(
+            compute_static_crop_rect(2560, 1088, 0, 0, 2560, 1080, 1.0, Some((3200, 2000)), ScaleMode::Cover, 50),
+            (416, 0, 1728, 1080)
+        );
+        assert_eq!(
+            compute_static_crop_rect(2560, 1088, 0, 0, 2560, 1080, 1.0, Some((3200, 2000)), ScaleMode::Cover, 0),
+            (0, 0, 1728, 1080)
+        );
+        assert_eq!(
+            compute_static_crop_rect(2560, 1088, 0, 0, 2560, 1080, 1.0, Some((3200, 2000)), ScaleMode::Cover, 100),
+            (832, 0, 1728, 1080)
+        );
+        // Contain mode still strips the 8px bottom macroblock padding (1088 -> 1080)
+        assert_eq!(
+            compute_static_crop_rect(2560, 1088, 0, 0, 2560, 1080, 1.0, Some((3200, 2000)), ScaleMode::Contain, 50),
+            (0, 0, 2560, 1080)
+        );
     }
 }
