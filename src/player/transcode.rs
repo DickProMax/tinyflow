@@ -6,7 +6,7 @@ use windows::core::{GUID, Interface, HSTRING};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice,
-    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, D3D11_BIND_RENDER_TARGET,
+    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, D3D11_BIND_RENDER_TARGET, D3D11_BOX,
     D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEX2D_VPIV,
     D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
     D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
@@ -44,19 +44,32 @@ const NOMINAL_RANGE_STUDIO: u32 = 2;
 /// H.264 Level 5.2 practical maximum frame dimensions (`4096x2304`).
 const H264_MAX_LONG: u32 = 4096;
 const H264_MAX_SHORT: u32 = 2304;
-/// Standard Win32 `codecapi.h` GUIDs for Micro-DPB low-VRAM wallpaper bitstream encoding:
+/// Standard Win32 `codecapi.h` GUIDs for high-quality Micro-DPB low-VRAM wallpaper encoding:
 /// - `CODECAPI_AVEncMPVDefaultBPictureCount` = 0 (zero B-frame reorder buffer slices in D3D11VA)
-/// - `CODECAPI_AVEncVideoMaxNumRefFrame` = 1 (caps reference DPB to 1 frame -> slashes 4K VRAM by ~70%!)
-/// - `CODECAPI_AVEncCommonLowLatency` = 1 (minimal MFT pipeline depth)
-/// - `CODECAPI_AVEncMPVGOPSize` = 2s keyframe cadence (fast loop wrap & instant pause-resume seek)
+/// - `CODECAPI_AVEncVideoMaxNumRefFrame` = 1 (caps reference DPB to 1 frame -> slashes 4K VRAM!)
+/// - `CODECAPI_AVEncMPVGOPSize` = 2s–3s keyframe cadence (fast loop wrap & pause-resume seek)
+/// - `CODECAPI_AVEncCommonRateControlMode` = `PeakConstrainedVBR (1)` (never CBR / never LowLatency!)
+/// - `CODECAPI_AVEncCommonQualityVsSpeed` = 100 (Intel QSV TU1 / NVENC HQ / AMD Quality)
+/// - `CODECAPI_AVEncCommonMeanBitRate` / `MaxBitRate` (generous VBR peak headroom to prevent smearing)
+/// - `CODECAPI_AVEncH264CABACEnable` = 1 (High Profile CABAC entropy coding for crisp fine detail)
 const CODECAPI_AVENC_MPV_DEFAULT_B_PICTURE_COUNT: GUID =
     GUID::from_u128(0x8d390aac_dc5c_4200_b57f_814d04babab2);
 const CODECAPI_AVENC_VIDEO_MAX_NUM_REF_FRAME: GUID =
     GUID::from_u128(0x964829ed_94f9_43b4_b74d_ef40944b69a0);
-const CODECAPI_AVENC_COMMON_LOW_LATENCY: GUID =
-    GUID::from_u128(0x9d3ecd55_89e8_490a_970a_0c9548d5a56e);
 const CODECAPI_AVENC_MPV_GOP_SIZE: GUID =
     GUID::from_u128(0x95f31b26_95a4_41aa_9303_246a7fc6eef1);
+const CODECAPI_AVENC_COMMON_RATE_CONTROL_MODE: GUID =
+    GUID::from_u128(0x1c0608e9_370c_4710_8a58_cb6181c42423);
+const CODECAPI_AVENC_COMMON_QUALITY_VS_SPEED: GUID =
+    GUID::from_u128(0x98332df8_03cd_476b_89fa_3f9e442dec9f);
+const CODECAPI_AVENC_COMMON_MEAN_BIT_RATE: GUID =
+    GUID::from_u128(0xf7222374_2144_4815_b550_a37f8e12ee52);
+const CODECAPI_AVENC_COMMON_MAX_BIT_RATE: GUID =
+    GUID::from_u128(0x9651eae4_39b9_4ebf_85ef_d7f444ec7465);
+const CODECAPI_AVENC_H264_CABAC_ENABLE: GUID =
+    GUID::from_u128(0xee6cad62_d305_4248_a50e_e1b255f7caf8);
+/// `eAVEncCommonRateControlMode_PeakConstrainedVBR = 1`.
+const RATE_CONTROL_PEAK_CONSTRAINED_VBR: u32 = 1;
 
 /// RAII cleanup guard ensuring no half-written or 0-byte `.tmp.mp4` ever remains on disk.
 struct TempFileGuard {
@@ -384,14 +397,12 @@ unsafe fn try_open_sink_writer(
     for with_profile in [true, false] {
         let _ = std::fs::remove_file(tmp_path);
         let mut w_attrs: Option<IMFAttributes> = None;
-        MFCreateAttributes(&mut w_attrs, 5).map_err(|e| e.to_string())?;
+        MFCreateAttributes(&mut w_attrs, 4).map_err(|e| e.to_string())?;
         let w_attrs = w_attrs.unwrap();
         let _ = w_attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
         let _ = w_attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1);
-        let _ = w_attrs.SetUINT32(
-            &windows::Win32::Media::MediaFoundation::MF_LOW_LATENCY,
-            1,
-        );
+        // IMPORTANT: NEVER set `MF_LOW_LATENCY = 1` on the offline encoder — hardware MFTs
+        // (Intel QSV / NVENC / AMF) interpret it as WebRTC ultra-fast TU7 CBR mode and smear detail!
         if let Some(g) = gpu {
             let _ = w_attrs.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, &g.dxgi_manager);
         }
@@ -414,22 +425,33 @@ unsafe fn try_open_sink_writer(
         };
 
         let enc_in = build_nv12_type(dst_w, dst_h, dst_fps)?;
-        // Apply Micro-DPB encoding parameters (`0 B-frames` + `MaxNumRefFrame = 1` + `LowLatency` + `2s GOP`)
-        // first, falling back gracefully to 3-attr or driver defaults if a legacy hardware MFT is picky.
+        let gop_size = dst_fps.saturating_mul(2).max(24);
+        let max_bitrate = ((bitrate as f64) * 1.75).min(130_000_000.0) as u32;
+
+        // Progressive 3-tier HQ Micro-DPB negotiation:
+        // Tier 1: Full HQ PeakConstrainedVBR + QualityVsSpeed=100 + CABAC + 0 B-frames + MaxNumRefFrame=1
+        // Tier 2: Compat HQ VBR + 0 B-frames (for MFTs that reject MaxNumRefFrame or CABAC attribute)
+        // Tier 3: Minimal Micro-DPB (0 B-frames + GOP only)
         let mut micro_dpb_applied = false;
-        for include_max_ref in [true, false] {
+        for tier in 0..3u8 {
             let mut enc_params: Option<IMFAttributes> = None;
-            if MFCreateAttributes(&mut enc_params, 4).is_ok() {
+            if MFCreateAttributes(&mut enc_params, 8).is_ok() {
                 if let Some(ref attrs) = enc_params {
                     let _ = attrs.SetUINT32(&CODECAPI_AVENC_MPV_DEFAULT_B_PICTURE_COUNT, 0);
-                    if include_max_ref {
-                        let _ = attrs.SetUINT32(&CODECAPI_AVENC_VIDEO_MAX_NUM_REF_FRAME, 1);
+                    let _ = attrs.SetUINT32(&CODECAPI_AVENC_MPV_GOP_SIZE, gop_size);
+                    if tier <= 1 {
+                        let _ = attrs.SetUINT32(
+                            &CODECAPI_AVENC_COMMON_RATE_CONTROL_MODE,
+                            RATE_CONTROL_PEAK_CONSTRAINED_VBR,
+                        );
+                        let _ = attrs.SetUINT32(&CODECAPI_AVENC_COMMON_MEAN_BIT_RATE, bitrate);
+                        let _ = attrs.SetUINT32(&CODECAPI_AVENC_COMMON_MAX_BIT_RATE, max_bitrate);
+                        let _ = attrs.SetUINT32(&CODECAPI_AVENC_COMMON_QUALITY_VS_SPEED, 100);
                     }
-                    let _ = attrs.SetUINT32(&CODECAPI_AVENC_COMMON_LOW_LATENCY, 1);
-                    let _ = attrs.SetUINT32(
-                        &CODECAPI_AVENC_MPV_GOP_SIZE,
-                        dst_fps.saturating_mul(2).max(24),
-                    );
+                    if tier == 0 {
+                        let _ = attrs.SetUINT32(&CODECAPI_AVENC_VIDEO_MAX_NUM_REF_FRAME, 1);
+                        let _ = attrs.SetUINT32(&CODECAPI_AVENC_H264_CABAC_ENABLE, 1);
+                    }
                     if sink
                         .SetInputMediaType(stream_idx, &enc_in, Some(attrs))
                         .is_ok()
@@ -583,6 +605,8 @@ impl GpuScaler {
             right: self.dst_w as i32,
             bottom: self.dst_h as i32,
         };
+        self.video_ctx
+            .VideoProcessorSetStreamAutoProcessingMode(&self.processor, 0, false);
         self.video_ctx
             .VideoProcessorSetStreamSourceRect(&self.processor, 0, true, Some(&src_rc));
         self.video_ctx
@@ -898,17 +922,49 @@ unsafe fn transcode_inner(
 
             let sample = if use_gpu_direct {
                 let out_tex = create_nv12_rt_texture(&gpu, dst_w, dst_h)?;
-                scaler.blit_frame_to_nv12(
-                    &frame.texture,
-                    frame.subresource_index,
-                    frame.display_offset_x,
-                    frame.display_offset_y,
-                    frame.display_width,
-                    frame.display_height,
-                    frame.color_space,
-                    &out_tex,
-                    written_frames as u32,
-                )?;
+                let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+                frame.texture.GetDesc(&mut src_desc);
+                let can_direct_copy = src_desc.Format == DXGI_FORMAT_NV12
+                    && frame.color_space == crate::player::decoder::VideoColorSpace::Bt709Studio
+                    && frame.display_width == dst_w
+                    && frame.display_height == dst_h
+                    && (frame.display_offset_x & 1) == 0
+                    && (frame.display_offset_y & 1) == 0
+                    && frame.display_offset_x.saturating_add(dst_w) <= src_desc.Width
+                    && frame.display_offset_y.saturating_add(dst_h) <= src_desc.Height;
+                if can_direct_copy {
+                    // Bit-exact NV12 copy: bypasses VideoProcessor chroma/spatial filtering completely!
+                    let src_box = D3D11_BOX {
+                        left: frame.display_offset_x,
+                        top: frame.display_offset_y,
+                        front: 0,
+                        right: frame.display_offset_x + dst_w,
+                        bottom: frame.display_offset_y + dst_h,
+                        back: 1,
+                    };
+                    gpu.context.CopySubresourceRegion(
+                        &out_tex,
+                        0,
+                        0,
+                        0,
+                        0,
+                        &frame.texture,
+                        frame.subresource_index,
+                        Some(&src_box),
+                    );
+                } else {
+                    scaler.blit_frame_to_nv12(
+                        &frame.texture,
+                        frame.subresource_index,
+                        frame.display_offset_x,
+                        frame.display_offset_y,
+                        frame.display_width,
+                        frame.display_height,
+                        frame.color_space,
+                        &out_tex,
+                        written_frames as u32,
+                    )?;
+                }
                 gpu.context.Flush();
                 build_gpu_dxgi_nv12_sample(&out_tex, out_ts, frame_dur_hns)?
             } else {
@@ -978,17 +1034,14 @@ pub fn strip_resolution_suffix(stem: &str) -> &str {
     stem
 }
 
-/// Returns `true` if `path` is a downscaled/compressed MP4 copy (`_720p`, `_1080p`, `_2k`, `_eco`, `_copy`).
-/// Original-resolution converted MP4s (`<name>.mp4` or `<name>_orig.mp4`) are NOT counted as copies.
+/// Returns `true` if `path` is a TinyFlow-generated copy (`_orig`, `_2k`, `_1080p`, `_720p`, `_eco`, `_copy`).
+/// Non-MP4 files imported directly as `<name>.mp4` (no suffix) are treated as primary originals.
 pub fn is_compressed_copy_path(path: &Path) -> bool {
     let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
         return false;
     };
     let lower = stem.to_ascii_lowercase();
-    if lower.ends_with("_orig") {
-        return false;
-    }
-    if ["_720p", "_1080p", "_2k", "_eco", "_copy"]
+    if ["_orig", "_720p", "_1080p", "_2k", "_eco", "_copy"]
         .iter()
         .any(|suf| lower.ends_with(suf) && lower.len() > suf.len())
     {
@@ -1070,9 +1123,10 @@ pub fn compute_target_size_for_preset(
     (dst_w, dst_h, bitrate)
 }
 
-/// Computes a zero-quality-loss target bitrate for `ImportResolution::Original` Micro-DPB remastering:
-/// matches 108% of the source file's true average bitrate (compensating for `0 B-frames` + `1 ref frame`
-/// so image fidelity is identical at slightly larger file size, clamped between the resolution floor and 85 Mbps).
+/// Computes a visually-lossless target bitrate for `ImportResolution::Original` Micro-DPB remastering:
+/// allocates `135%` of the source file's average bitrate (compensating cleanly for `0 B-frames` +
+/// `1 ref frame` H.264 re-encoding, including HEVC/AV1 sources, so fine detail never smears),
+/// clamped between a generous resolution-aware floor and 100 Mbps (4K) / 65 Mbps (<= 2K).
 pub fn compute_original_matched_bitrate(
     dst_w: u32,
     dst_h: u32,
@@ -1080,20 +1134,30 @@ pub fn compute_original_matched_bitrate(
     total_dur_hns: Option<i64>,
     floor_bitrate: u32,
 ) -> u32 {
-    let max_cap: u32 = if dst_w.max(dst_h) >= 3200 {
-        85_000_000
+    let long = dst_w.max(dst_h);
+    let orig_floor: u32 = if long >= 3200 {
+        floor_bitrate.max(36_000_000)
+    } else if long > 2000 {
+        floor_bitrate.max(18_000_000)
+    } else if long >= 1600 {
+        floor_bitrate.max(10_000_000)
     } else {
-        50_000_000
+        floor_bitrate.max(6_000_000)
+    };
+    let max_cap: u32 = if long >= 3200 {
+        100_000_000
+    } else {
+        65_000_000
     };
     if let Some(dur_hns) = total_dur_hns {
         if dur_hns >= 1_000_000 && src_file_bytes > 0 {
             let secs = dur_hns as f64 / 10_000_000.0;
             let src_bps = (src_file_bytes as f64 * 8.0) / secs;
-            let matched = (src_bps * 1.08).round() as u64;
-            return (matched.clamp(floor_bitrate as u64, max_cap as u64)) as u32;
+            let matched = (src_bps * 1.35).round() as u64;
+            return (matched.clamp(orig_floor as u64, max_cap as u64)) as u32;
         }
     }
-    floor_bitrate
+    orig_floor
 }
 
 #[cfg(test)]
@@ -1127,8 +1191,8 @@ mod tests {
             (3840, 2160, 24_000_000)
         );
 
-        // High-bitrate 4K 50 Mbps source (62.5 MB over 10s) must preserve full bitrate (+8% = 54 Mbps)
-        // during Micro-DPB Low-VRAM remastering instead of clamping down!
+        // High-bitrate 4K 50 Mbps source (62.5 MB over 10s) must receive 1.35x (67.5 Mbps) headroom
+        // during 0-B-frame single-ref Micro-DPB remastering so fine textures never smear!
         let matched = compute_original_matched_bitrate(
             3840,
             2160,
@@ -1136,7 +1200,7 @@ mod tests {
             Some(100_000_000),
             24_000_000,
         );
-        assert_eq!(matched, 54_000_000);
+        assert_eq!(matched, 67_500_000);
     }
 
     #[test]
@@ -1231,7 +1295,11 @@ mod tests {
 
     #[test]
     fn detects_compressed_copy_paths_and_formats_hover_meta() {
-        // Lower-res copies ARE copies
+        // TinyFlow-generated copies (including `_orig` low-VRAM remasters and lower-res copies) ARE copies
+        assert!(is_compressed_copy_path(Path::new(r"D:\app\scene_orig.mp4")));
+        assert!(is_compressed_copy_path(Path::new(
+            r"C:\Users\1\AppData\Local\TinyFlow\optimized\scene_orig.mp4"
+        )));
         assert!(is_compressed_copy_path(Path::new(r"D:\app\scene_2k.mp4")));
         assert!(is_compressed_copy_path(Path::new(r"D:\app\scene_1080p.mp4")));
         assert!(is_compressed_copy_path(Path::new(r"D:\app\scene_720p.mp4")));
@@ -1239,11 +1307,7 @@ mod tests {
         assert!(is_compressed_copy_path(Path::new(
             r"C:\Users\1\AppData\Local\TinyFlow\optimized\foo_eco.mp4"
         )));
-        // Original-resolution MP4s (including converted `_orig.mp4` and `<name>.mp4`) are NOT copies
-        assert!(!is_compressed_copy_path(Path::new(r"D:\app\scene_orig.mp4")));
-        assert!(!is_compressed_copy_path(Path::new(
-            r"C:\Users\1\AppData\Local\TinyFlow\optimized\scene_orig.mp4"
-        )));
+        // Plain original MP4s (`<name>.mp4` without TinyFlow copy suffix) are NOT copies
         assert!(!is_compressed_copy_path(Path::new(r"D:\app\original_wallpaper.mp4")));
 
         // Strictly lower compression options
