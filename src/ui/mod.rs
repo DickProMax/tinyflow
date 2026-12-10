@@ -25,7 +25,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VK_CONTROL, VK_ESCAPE,
+    VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, SHFileOperationW, FOF_ALLOWUNDO,
@@ -36,12 +36,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetMessageW, IsIconic, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW,
     PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
     SetWindowPos, ShowWindow, TranslateMessage, HICON, HTCLIENT, ICON_BIG, ICON_SMALL, IDC_ARROW,
-    IDC_HAND, MINMAXINFO, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, WA_INACTIVE,
-    WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON,
-    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_EX_NOREDIRECTIONBITMAP,
-    WS_OVERLAPPEDWINDOW,
+    IDC_HAND, IDC_IBEAM, MINMAXINFO, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW,
+    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+    WS_EX_ACCEPTFILES, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::config::{
@@ -275,6 +275,10 @@ struct SettingsApp {
     library_items: Vec<LibraryItemGeom>,
     drag_wallpaper: Option<LibraryDragState>,
     cover_preview: Option<CoverPreviewGeom>,
+    cover_input_rect: Option<D2D_RECT_F>,
+    cover_input_focused: bool,
+    cover_input_buf: String,
+    cover_input_replace_on_type: bool,
     dragging_cover_pos: bool,
     cover_drag_grab_x: f32,
     cover_last_push: Option<std::time::Instant>,
@@ -474,6 +478,10 @@ pub fn run_settings_window(auto_start_daemon: bool) {
             library_items: Vec::new(),
             drag_wallpaper: None,
             cover_preview: None,
+            cover_input_rect: None,
+            cover_input_focused: false,
+            cover_input_buf: String::new(),
+            cover_input_replace_on_type: false,
             dragging_cover_pos: false,
             cover_drag_grab_x: 0.0,
             cover_last_push: None,
@@ -1866,6 +1874,7 @@ impl SettingsApp {
         self.hits.clear();
         self.library_items.clear();
         self.cover_preview = None;
+        self.cover_input_rect = None;
         self.renderer.begin_frame();
         self.renderer
             .draw_ambient_flow_backdrop(w, h, HEADER_H, &self.palette);
@@ -3872,108 +3881,227 @@ impl SettingsApp {
         }
     }
 
-    /// Interactive Cover framing panel shown inline beneath "Fill Mode -> Cover":
-    /// Left: quick alignment presets (Far Left / Left / Center / Right / Far Right) + live percentage.
+    fn focus_cover_input(&mut self) {
+        self.cover_input_focused = true;
+        self.cover_input_buf = self.config.active_cover_offset_x().to_string();
+        self.cover_input_replace_on_type = true;
+        self.active_info = None;
+        self.request_repaint();
+    }
+
+    fn commit_cover_input(&mut self) {
+        if !self.cover_input_focused {
+            return;
+        }
+        self.cover_input_focused = false;
+        self.cover_input_replace_on_type = false;
+        let cur = self.config.active_cover_offset_x();
+        let next = parse_cover_coord_input(&self.cover_input_buf, cur);
+        self.cover_input_buf.clear();
+        let active_path = self.config.video_path.clone();
+        if !active_path.is_empty() && next != cur {
+            self.config.set_cover_offset_for(&active_path, next);
+            self.push_cover_offset_live(true);
+        } else {
+            self.push_cover_offset_live(true);
+        }
+        self.request_repaint();
+    }
+
+    fn cancel_cover_input(&mut self) {
+        if self.cover_input_focused {
+            self.cover_input_focused = false;
+            self.cover_input_replace_on_type = false;
+            self.cover_input_buf.clear();
+            self.request_repaint();
+        }
+    }
+
+    fn nudge_cover_offset(&mut self, delta: i32) {
+        let active_path = self.config.video_path.clone();
+        if active_path.is_empty() {
+            return;
+        }
+        let cur = self.config.active_cover_offset_x() as i32;
+        let next = (cur + delta).clamp(0, 100) as u8;
+        if next as i32 != cur {
+            self.config.set_cover_offset_for(&active_path, next);
+            if self.cover_input_focused {
+                self.cover_input_buf = next.to_string();
+                self.cover_input_replace_on_type = false;
+            }
+            self.push_cover_offset_live(false);
+            self.request_repaint();
+        }
+    }
+
+    /// Minimalist, elegant Cover framing panel shown inline beneath "Scaling Mode -> Crop to Fill":
+    /// Left: clean numeric coordinate input (`X [ 50 ] %`) with optional `↺ 50` center reset.
     /// Right: real-aspect-ratio visual preview of the active wallpaper with darkened cropped wings
-    /// and a draggable viewfinder box illustrating the exact portion displayed on the primary screen.
+    /// and a draggable viewfinder frame illustrating the exact portion shown on the primary monitor.
     fn draw_cover_framing_row(&mut self, x: f32, y: f32, w: f32, row_h: f32) {
         let p = self.palette;
         let s = tr(self.lang);
         let offset_x = self.config.active_cover_offset_x();
 
-        let preview_slot_w = (w * 0.36).clamp(164.0, 224.0);
-        let preview_slot_h = (row_h - 18.0).max(68.0);
+        let preview_slot_w = (w * 0.36).clamp(168.0, 218.0);
+        let preview_slot_h = (row_h - 16.0).max(62.0);
         let preview_slot_r = x + w - 12.0;
         let preview_slot_l = preview_slot_r - preview_slot_w;
         let preview_slot_t = y + (row_h - preview_slot_h) * 0.5;
 
         let left_l = x + 12.0;
-        let left_r = (preview_slot_l - 14.0).max(left_l + 180.0);
+        let left_r = (preview_slot_l - 14.0).max(left_l + 160.0);
 
-        // Row 1 (left): label + info icon + live framing badge
-        let lbl_w = estimate_text_width_dip(s.lbl_cover_pos).min(130.0);
+        // Row 1 (left): crisp title + info icon
+        let lbl_w = estimate_text_width_dip(s.lbl_cover_pos).min(136.0);
         self.renderer.draw_text(
             s.lbl_cover_pos,
-            rect(left_l, y + 8.0, left_l + lbl_w + 4.0, y + 28.0),
+            rect(left_l, y + 9.0, left_l + lbl_w + 4.0, y + 29.0),
             &self.renderer.font_body_semi,
             p.text_primary,
             false,
             false,
             true,
         );
-        let info_x = left_l + lbl_w + 13.0;
-        self.draw_info_button(info_x, y + 18.0, s.sub_cover_pos);
+        self.draw_info_button(left_l + lbl_w + 13.0, y + 19.0, s.sub_cover_pos);
 
-        let pos_tag = if offset_x <= 2 {
-            format!("{} 0%", s.opt_pos_far_left)
-        } else if offset_x >= 98 {
-            format!("{} 100%", s.opt_pos_far_right)
-        } else if (48..=52).contains(&offset_x) {
-            format!("{} {}%", s.opt_pos_center, offset_x)
-        } else if offset_x < 50 {
-            format!("{} {}%", s.opt_pos_left, offset_x)
-        } else {
-            format!("{} {}%", s.opt_pos_right, offset_x)
-        };
-        let tag_w = (estimate_text_width_dip(&pos_tag) + 14.0).clamp(58.0, 96.0);
-        let tag_rc = rect(left_r - tag_w, y + 9.0, left_r, y + 27.0);
-        self.renderer.fill_round_rect(tag_rc, 5.0, p.mint_soft);
-        self.renderer
-            .stroke_round_rect(tag_rc, 5.0, p.accent, 0.8);
+        // Row 2 (left): sleek numeric coordinate input (`X  [ 50 ]  %`) + optional `↺ 50` reset pill
+        let input_rc = rect(left_l, y + 34.0, left_l + 114.0, y + 60.0);
+        let input_hov = self.card_menu.is_none() && pt_in_rect(self.mouse_x, self.mouse_y, input_rc);
+        if self.cover_input_focused {
+            self.renderer.fill_round_rect(
+                rect(
+                    input_rc.left - 1.5,
+                    input_rc.top - 1.5,
+                    input_rc.right + 1.5,
+                    input_rc.bottom + 1.5,
+                ),
+                7.5,
+                D2D1_COLOR_F {
+                    a: if p.dark { 0.22 } else { 0.16 },
+                    ..p.accent
+                },
+            );
+        }
+        self.renderer.fill_round_rect(
+            input_rc,
+            6.5,
+            if self.cover_input_focused {
+                p.card_bg
+            } else if input_hov {
+                p.nav_hover
+            } else {
+                p.control_bg
+            },
+        );
+        self.renderer.stroke_round_rect(
+            input_rc,
+            6.5,
+            if self.cover_input_focused {
+                p.accent
+            } else if input_hov {
+                p.text_secondary
+            } else {
+                p.control_border
+            },
+            if self.cover_input_focused { 1.5 } else { 0.9 },
+        );
+
+        // Prefix `X`
         self.renderer.draw_text(
-            &pos_tag,
-            tag_rc,
+            "X",
+            rect(input_rc.left + 8.0, input_rc.top, input_rc.left + 24.0, input_rc.bottom),
             &self.renderer.font_caption,
-            p.accent,
+            p.text_secondary,
+            true,
+            false,
+            true,
+        );
+        // Vertical hairline separator after `X`
+        self.renderer.fill_round_rect(
+            rect(input_rc.left + 25.0, input_rc.top + 6.0, input_rc.left + 26.0, input_rc.bottom - 6.0),
+            0.5,
+            p.control_border,
+        );
+
+        // Editable coordinate text (`0`..`100`)
+        let val_rc = rect(input_rc.left + 28.0, input_rc.top + 2.0, input_rc.right - 26.0, input_rc.bottom - 2.0);
+        let display_val = if self.cover_input_focused {
+            if self.cover_input_replace_on_type {
+                self.cover_input_buf.clone()
+            } else {
+                format!("{}|", self.cover_input_buf)
+            }
+        } else {
+            offset_x.to_string()
+        };
+        if self.cover_input_focused && self.cover_input_replace_on_type {
+            self.renderer.fill_round_rect(
+                rect(val_rc.left + 6.0, val_rc.top + 2.0, val_rc.right - 6.0, val_rc.bottom - 2.0),
+                3.5,
+                D2D1_COLOR_F {
+                    a: if p.dark { 0.30 } else { 0.22 },
+                    ..p.accent
+                },
+            );
+        }
+        self.renderer.draw_text(
+            &display_val,
+            val_rc,
+            &self.renderer.font_body_semi,
+            if self.cover_input_focused { p.accent } else { p.text_primary },
             true,
             false,
             true,
         );
 
-        // Row 2 (left): 5 quick alignment preset buttons
-        let presets: &[(&str, u8)] = &[
-            (s.opt_pos_far_left, 0),
-            (s.opt_pos_left, 25),
-            (s.opt_pos_center, 50),
-            (s.opt_pos_right, 75),
-            (s.opt_pos_far_right, 100),
-        ];
-        let seg_rc = rect(left_l, y + 36.0, left_r, y + 61.0);
-        self.renderer.fill_round_rect(seg_rc, 6.0, p.control_bg);
-        self.renderer
-            .stroke_round_rect(seg_rc, 6.0, p.control_border, 0.8);
-        let seg_w = (seg_rc.right - seg_rc.left - 4.0) / presets.len() as f32;
-        for (i, &(label, val)) in presets.iter().enumerate() {
-            let b_l = seg_rc.left + 2.0 + i as f32 * seg_w;
-            let b_rc = rect(b_l, seg_rc.top + 2.0, b_l + seg_w, seg_rc.bottom - 2.0);
-            let active = offset_x.abs_diff(val) <= 2;
-            let hov = self.card_menu.is_none()
-                && !self.dragging_cover_pos
-                && pt_in_rect(self.mouse_x, self.mouse_y, b_rc);
-            if active {
-                self.renderer.fill_round_rect_gradient(
-                    b_rc,
-                    4.5,
-                    p.accent_start,
-                    p.accent_mid,
-                    p.accent_end,
-                );
-            } else if hov {
-                self.renderer.fill_round_rect(b_rc, 4.5, p.nav_hover);
-            }
+        // Suffix `%`
+        self.renderer.draw_text(
+            "%",
+            rect(input_rc.right - 24.0, input_rc.top, input_rc.right - 6.0, input_rc.bottom),
+            &self.renderer.font_caption,
+            p.text_secondary,
+            true,
+            false,
+            true,
+        );
+        self.cover_input_rect = Some(input_rc);
+
+        // Range hint `0–100` or one-click `↺ 50` center reset pill
+        if offset_x != 50 {
+            let rst_rc = rect(input_rc.right + 8.0, input_rc.top, input_rc.right + 56.0, input_rc.bottom);
+            let rst_hov = self.card_menu.is_none() && pt_in_rect(self.mouse_x, self.mouse_y, rst_rc);
+            self.renderer.fill_round_rect(
+                rst_rc,
+                6.0,
+                if rst_hov { p.nav_hover } else { p.control_bg },
+            );
+            self.renderer
+                .stroke_round_rect(rst_rc, 6.0, p.control_border, 0.8);
             self.renderer.draw_text(
-                label,
-                b_rc,
+                "↺ 50",
+                rst_rc,
                 &self.renderer.font_caption,
-                if active { p.accent_text } else { p.text_primary },
+                if rst_hov { p.accent } else { p.text_secondary },
                 true,
                 false,
                 true,
             );
             self.hits.push(HitRegion {
-                rect: b_rc,
-                action: Action::SetCoverOffsetX(val),
+                rect: rst_rc,
+                action: Action::SetCoverOffsetX(50),
             });
+        } else {
+            self.renderer.draw_text(
+                "0 – 100",
+                rect(input_rc.right + 10.0, input_rc.top, left_r, input_rc.bottom),
+                &self.renderer.font_caption,
+                p.text_secondary,
+                false,
+                false,
+                true,
+            );
         }
 
         // Compute real video vs primary monitor aspect ratios for the visual framing box
@@ -4001,30 +4129,29 @@ impl SettingsApp {
         let (vid_rc, crop_rc, has_horiz_crop) =
             compute_cover_preview_rects(slot_rc, vid_ar, mon_ar, offset_x);
 
-        // Row 3 (left): helpful ratio readout or no-crop hint
+        // Row 3 (left): concise resolution / crop status caption
         let hint_text = if has_horiz_crop {
             let crop_pct = ((1.0 - (mon_ar / vid_ar)).max(0.0) * 100.0).round() as u32;
-            format!("{}×{} → {}×{} · ±{}%", vw, vh, mw, mh, crop_pct)
+            format!("{}×{} → {}×{}  ·  ±{}%", vw, vh, mw, mh, crop_pct)
         } else {
             s.cover_pos_no_crop_hint.to_string()
         };
         self.renderer.draw_text(
             &hint_text,
-            rect(left_l, y + 66.0, left_r, y + row_h - 4.0),
+            rect(left_l, y + 64.0, left_r, y + row_h - 4.0),
             &self.renderer.font_caption,
             p.text_secondary,
             false,
-            true,
             false,
+            true,
         );
 
-        // Right column: visual framing preview box
+        // Right column: refined visual viewfinder box
         self.renderer
-            .fill_round_rect(slot_rc, 6.5, rgba(8, 13, 24, if p.dark { 0.55 } else { 0.10 }));
+            .fill_round_rect(slot_rc, 6.5, rgba(8, 13, 24, if p.dark { 0.50 } else { 0.08 }));
         self.renderer
             .stroke_round_rect(slot_rc, 6.5, p.control_border, 0.8);
 
-        // Video full canvas background + actual active wallpaper thumbnail
         self.renderer
             .fill_round_rect(vid_rc, 5.0, rgba(16, 24, 40, 0.92));
         if !self.config.video_path.is_empty() {
@@ -4037,8 +4164,8 @@ impl SettingsApp {
             );
         }
 
-        // Darken excluded left/right (or top/bottom) cropped regions outside the viewfinder box
-        let scrim = rgba(4, 8, 18, 0.66);
+        // Darken excluded regions outside the viewfinder box
+        let scrim = rgba(4, 8, 18, 0.65);
         if crop_rc.left > vid_rc.left + 0.5 {
             self.renderer.fill_round_rect(
                 rect(vid_rc.left, vid_rc.top, crop_rc.left, vid_rc.bottom),
@@ -4068,18 +4195,16 @@ impl SettingsApp {
             );
         }
 
-        // Subtle outer border around full video area
         self.renderer
-            .stroke_round_rect(vid_rc, 5.0, rgba(255, 255, 255, 0.25), 1.0);
+            .stroke_round_rect(vid_rc, 5.0, rgba(255, 255, 255, 0.22), 0.9);
 
-        // Bright camera-style viewfinder frame indicating exact screen coverage
         let box_hov = self.dragging_cover_pos
             || (self.card_menu.is_none() && pt_in_rect(self.mouse_x, self.mouse_y, vid_rc));
         self.renderer.stroke_round_rect(
             crop_rc,
             4.0,
             if box_hov { p.accent_hover_start } else { p.accent },
-            if box_hov { 2.4 } else { 2.0 },
+            if box_hov { 2.2 } else { 1.8 },
         );
         self.renderer.stroke_round_rect(
             rect(
@@ -4090,43 +4215,42 @@ impl SettingsApp {
             ),
             3.0,
             rgba(255, 255, 255, 0.72),
-            0.9,
+            0.85,
         );
 
-        // 4 crisp corner brackets + center drag handle indicator inside the viewfinder box
-        let brk = 8.0f32.min((crop_rc.right - crop_rc.left) * 0.25);
-        let brk_c = rgba(255, 255, 255, 0.95);
+        let brk = 7.0f32.min((crop_rc.right - crop_rc.left) * 0.24);
+        let brk_c = rgba(255, 255, 255, 0.94);
         self.renderer.fill_round_rect(
-            rect(crop_rc.left + 3.0, crop_rc.top + 3.0, crop_rc.left + 3.0 + brk, crop_rc.top + 5.0),
-            1.0,
+            rect(crop_rc.left + 3.0, crop_rc.top + 3.0, crop_rc.left + 3.0 + brk, crop_rc.top + 4.8),
+            0.9,
             brk_c,
         );
         self.renderer.fill_round_rect(
-            rect(crop_rc.right - 3.0 - brk, crop_rc.top + 3.0, crop_rc.right - 3.0, crop_rc.top + 5.0),
-            1.0,
+            rect(crop_rc.right - 3.0 - brk, crop_rc.top + 3.0, crop_rc.right - 3.0, crop_rc.top + 4.8),
+            0.9,
             brk_c,
         );
         self.renderer.fill_round_rect(
-            rect(crop_rc.left + 3.0, crop_rc.bottom - 5.0, crop_rc.left + 3.0 + brk, crop_rc.bottom - 3.0),
-            1.0,
+            rect(crop_rc.left + 3.0, crop_rc.bottom - 4.8, crop_rc.left + 3.0 + brk, crop_rc.bottom - 3.0),
+            0.9,
             brk_c,
         );
         self.renderer.fill_round_rect(
-            rect(crop_rc.right - 3.0 - brk, crop_rc.bottom - 5.0, crop_rc.right - 3.0, crop_rc.bottom - 3.0),
-            1.0,
+            rect(crop_rc.right - 3.0 - brk, crop_rc.bottom - 4.8, crop_rc.right - 3.0, crop_rc.bottom - 3.0),
+            0.9,
             brk_c,
         );
 
         let mid_x = (crop_rc.left + crop_rc.right) * 0.5;
         let mid_y = (crop_rc.top + crop_rc.bottom) * 0.5;
-        let pill_rc = rect(mid_x - 16.0, mid_y - 9.0, mid_x + 16.0, mid_y + 9.0);
+        let pill_rc = rect(mid_x - 14.0, mid_y - 8.0, mid_x + 14.0, mid_y + 8.0);
         self.renderer
-            .fill_round_rect(pill_rc, 4.5, rgba(8, 16, 30, 0.78));
+            .fill_round_rect(pill_rc, 4.0, rgba(8, 16, 30, 0.74));
         self.renderer.draw_text(
             if has_horiz_crop { "↔" } else { "□" },
             pill_rc,
             &self.renderer.font_caption,
-            rgba(255, 255, 255, 0.96),
+            rgba(255, 255, 255, 0.95),
             true,
             false,
             true,
@@ -4147,7 +4271,7 @@ impl SettingsApp {
         // Section 1: Display, Color & Pacing (4 rows, + inline Cover framing box when Cover is active)
         y = self.draw_section_label(x, y, w, s.sec_playback);
         let show_cover_box = self.config.scale_mode == ScaleMode::Cover;
-        let cover_box_h = if show_cover_box { 104.0 } else { 0.0 };
+        let cover_box_h = if show_cover_box { 88.0 } else { 0.0 };
         let grp1_h = row_h * 4.0 + cover_box_h;
         let grp1 = rect(x, y, x + w, y + grp1_h);
         self.renderer.fill_glass(grp1, 8.0, self.palette.card_bg, self.palette.glass_rim);
@@ -6093,10 +6217,15 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             WM_SETCURSOR => {
                 if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                    let over_cover_input = app
+                        .cover_input_rect
+                        .is_some_and(|rc| pt_in_rect(app.mouse_x, app.mouse_y, rc));
                     let over_cover_box = app
                         .cover_preview
                         .is_some_and(|cp| pt_in_rect(app.mouse_x, app.mouse_y, cp.vid_rect));
-                    let cursor_id = if app.last_hover_idx.is_some()
+                    let cursor_id = if over_cover_input {
+                        IDC_IBEAM
+                    } else if app.last_hover_idx.is_some()
                         || app.scrollbar_hovered
                         || app.dragging_scrollbar
                         || app.drag_wallpaper.is_some()
@@ -6264,6 +6393,7 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             WM_ACTIVATE => {
                 if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                    app.commit_cover_input();
                     let had_state = app.active_info.is_some()
                         || app.card_menu.is_some()
                         || app.last_hover_idx.is_some()
@@ -6322,6 +6452,21 @@ unsafe extern "system" fn settings_wnd_proc(
                             app.request_repaint();
                             return (true, None);
                         }
+                    }
+
+                    // Clicking inside the numeric `X [ 50 ] %` coordinate input focuses it for direct typing.
+                    if let Some(in_rc) = app.cover_input_rect {
+                        let (vp_top, vp_bottom) = app.body_bounds;
+                        if app.mouse_y >= vp_top
+                            && app.mouse_y <= vp_bottom
+                            && pt_in_rect(app.mouse_x, app.mouse_y, in_rc)
+                        {
+                            app.focus_cover_input();
+                            return (true, None);
+                        }
+                    }
+                    if app.cover_input_focused {
+                        app.commit_cover_input();
                     }
 
                     // Dragging inside the Cover visual framing preview box pans Cover framing live.
@@ -6487,9 +6632,80 @@ unsafe extern "system" fn settings_wnd_proc(
                 }
                 true
             }
+            WM_CHAR => {
+                if app.cover_input_focused {
+                    let ch = (wparam.0 & 0xFFFF) as u32;
+                    if let Some(c) = char::from_u32(ch) {
+                        if c.is_ascii_digit() {
+                            if app.cover_input_replace_on_type {
+                                app.cover_input_buf.clear();
+                                app.cover_input_replace_on_type = false;
+                            }
+                            if app.cover_input_buf.len() < 3 {
+                                app.cover_input_buf.push(c);
+                            }
+                            let cur = app.config.active_cover_offset_x();
+                            let val = parse_cover_coord_input(&app.cover_input_buf, cur);
+                            if app.cover_input_buf.parse::<u32>().is_ok_and(|n| n > 100) {
+                                app.cover_input_buf = "100".to_string();
+                            }
+                            let active_path = app.config.video_path.clone();
+                            if !active_path.is_empty() && val != cur {
+                                app.config.set_cover_offset_for(&active_path, val);
+                                app.push_cover_offset_live(false);
+                            }
+                            app.request_repaint();
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
             WM_KEYDOWN => {
                 let vk = wparam.0 as u16;
                 let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                if app.cover_input_focused {
+                    match vk {
+                        x if x == VK_RETURN.0 => {
+                            app.commit_cover_input();
+                            return (true, None);
+                        }
+                        x if x == VK_ESCAPE.0 => {
+                            app.cancel_cover_input();
+                            return (true, None);
+                        }
+                        x if x == VK_BACK.0 => {
+                            if app.cover_input_replace_on_type {
+                                app.cover_input_buf.clear();
+                                app.cover_input_replace_on_type = false;
+                            } else {
+                                app.cover_input_buf.pop();
+                            }
+                            if !app.cover_input_buf.is_empty() {
+                                let cur = app.config.active_cover_offset_x();
+                                let val = parse_cover_coord_input(&app.cover_input_buf, cur);
+                                let active_path = app.config.video_path.clone();
+                                if !active_path.is_empty() && val != cur {
+                                    app.config.set_cover_offset_for(&active_path, val);
+                                    app.push_cover_offset_live(false);
+                                }
+                            }
+                            app.request_repaint();
+                            return (true, None);
+                        }
+                        x if x == VK_LEFT.0 || x == VK_DOWN.0 => {
+                            app.nudge_cover_offset(if shift { -5 } else { -1 });
+                            return (true, None);
+                        }
+                        x if x == VK_RIGHT.0 || x == VK_UP.0 => {
+                            app.nudge_cover_offset(if shift { 5 } else { 1 });
+                            return (true, None);
+                        }
+                        _ => {}
+                    }
+                }
                 if vk == VK_ESCAPE.0 {
                     if app.dragging_cover_pos {
                         app.dragging_cover_pos = false;
@@ -6516,6 +6732,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     };
                     if let Some(t) = next_tab {
                         if app.tab != t {
+                            app.commit_cover_input();
                             app.tab = t;
                             app.scroll_y = 0.0;
                             app.active_info = None;
@@ -6538,7 +6755,21 @@ unsafe extern "system" fn settings_wnd_proc(
                 if app.star_prompt_open {
                     return (true, None);
                 }
-                let delta = ((wparam.0 >> 16) as u16) as i16 as f32;
+                let raw_delta = ((wparam.0 >> 16) as u16) as i16;
+                let over_cover_ctrl = app
+                    .cover_input_rect
+                    .is_some_and(|rc| pt_in_rect(app.mouse_x, app.mouse_y, rc))
+                    || app
+                        .cover_preview
+                        .is_some_and(|cp| pt_in_rect(app.mouse_x, app.mouse_y, cp.vid_rect));
+                if over_cover_ctrl && app.card_menu.is_none() && !app.dragging_scrollbar {
+                    let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                    let step = if shift { 5 } else { 2 };
+                    let delta = if raw_delta > 0 { step } else { -step };
+                    app.nudge_cover_offset(delta);
+                    return (true, None);
+                }
+                let delta = raw_delta as f32;
                 app.scroll_y = (app.scroll_y - delta * 0.42).clamp(0.0, app.max_scroll);
                 app.active_info = None;
                 app.card_menu = None;
@@ -6642,6 +6873,19 @@ fn compute_scroll_from_drag(
     let desired_thumb_top = mouse_y - grab_offset;
     let frac = ((desired_thumb_top - track_top) / travel).clamp(0.0, 1.0);
     frac * max_scroll
+}
+
+/// Parses user-typed horizontal Cover coordinate text into `0..=100` (clamping `> 100` to `100`,
+/// and falling back to `fallback` when empty or invalid).
+fn parse_cover_coord_input(text: &str, fallback: u8) -> u8 {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return fallback.min(100);
+    }
+    match trimmed.parse::<u32>() {
+        Ok(v) => v.min(100) as u8,
+        Err(_) => fallback.min(100),
+    }
 }
 
 /// Computes the full video canvas rect (`vid_rc`), the visible screen viewfinder rect (`crop_rc`),
@@ -6962,5 +7206,12 @@ mod tests {
             50
         );
         assert_eq!(compute_cover_offset_from_drag(vid_c.right, vid_c, crop_c, cw * 0.5, true), 100);
+
+        // Coordinate numeric text parser clamps cleanly to 0..=100
+        assert_eq!(parse_cover_coord_input("0", 50), 0);
+        assert_eq!(parse_cover_coord_input("37", 50), 37);
+        assert_eq!(parse_cover_coord_input("100", 50), 100);
+        assert_eq!(parse_cover_coord_input("250", 50), 100);
+        assert_eq!(parse_cover_coord_input("", 42), 42);
     }
 }
