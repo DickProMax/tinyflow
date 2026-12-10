@@ -258,9 +258,10 @@ pub struct AppConfig {
     pub library: Vec<String>,
     /// Aspect ratio scaling mode.
     pub scale_mode: ScaleMode,
-    /// Horizontal framing offset (`0..=100`, default `50` = center) when `scale_mode == Cover`
-    /// and the video is wider than the primary monitor (`0` = far left, `100` = far right).
-    pub cover_offset_x: u8,
+    /// Per-wallpaper horizontal Cover framing offsets (`(video_path, 0..=100)`, default `50` = center;
+    /// `0` = far left, `100` = far right). Stored independently per video path so switching wallpapers
+    /// automatically restores each video's own framing.
+    pub video_cover_offsets: Vec<(String, u8)>,
     /// Active FPS cap (0 = follow native video FPS, 24, 30, 60).
     pub fps_cap: u32,
     /// Playback speed multiplier (50 = 0.5x, 75 = 0.75x, 100 = 1.0x, 125 = 1.25x).
@@ -328,7 +329,7 @@ impl Default for AppConfig {
             video_path: String::new(),
             library: Vec::new(),
             scale_mode: ScaleMode::Cover,
-            cover_offset_x: 50,
+            video_cover_offsets: Vec::new(),
             fps_cap: 30,
             speed_percent: 100,
             dim_percent: 0,
@@ -470,6 +471,7 @@ impl AppConfig {
     pub fn load() -> Self {
         let mut cfg = Self::default();
         let mut ignore_loaded = false;
+        let mut legacy_cover_offset_x: Option<u8> = None;
         let path = Self::config_path();
         if let Ok(text) = fs::read_to_string(&path) {
             for raw_line in text.lines() {
@@ -489,8 +491,19 @@ impl AppConfig {
                     "video_path" => cfg.video_path = val.to_string(),
                     "scale_mode" => cfg.scale_mode = ScaleMode::from_str(val),
                     "cover_offset_x" => {
+                        // Legacy beta.2 global offset: migrated onto `video_path` below if non-50.
                         if let Ok(v) = val.parse::<u8>() {
-                            cfg.cover_offset_x = v.min(100);
+                            legacy_cover_offset_x = Some(v.min(100));
+                        }
+                    }
+                    "cover_offset" => {
+                        if let Some((vpath, off_s)) = val.rsplit_once('|') {
+                            let vpath = vpath.trim();
+                            if !vpath.is_empty() {
+                                if let Ok(v) = off_s.trim().parse::<u8>() {
+                                    cfg.set_cover_offset_for(vpath, v);
+                                }
+                            }
                         }
                     }
                     "fps_cap" => cfg.fps_cap = val.parse().unwrap_or(30),
@@ -620,6 +633,12 @@ impl AppConfig {
         cfg.autostart = is_autostart_enabled();
         if !cfg.video_path.is_empty() {
             cfg.add_to_library(&cfg.video_path.clone());
+            if let Some(leg) = legacy_cover_offset_x {
+                if leg != 50 && cfg.video_cover_offsets.is_empty() {
+                    let active = cfg.video_path.clone();
+                    cfg.set_cover_offset_for(&active, leg);
+                }
+            }
         }
         cfg
     }
@@ -635,7 +654,6 @@ impl AppConfig {
         out.push_str(&format!("ui_layout={}\n", self.ui_layout.as_str()));
         out.push_str(&format!("video_path={}\n", self.video_path));
         out.push_str(&format!("scale_mode={}\n", self.scale_mode.as_str()));
-        out.push_str(&format!("cover_offset_x={}\n", self.cover_offset_x.min(100)));
         out.push_str(&format!("fps_cap={}\n", self.fps_cap));
         out.push_str(&format!("speed_percent={}\n", self.speed_percent));
         out.push_str(&format!("dim_percent={}\n", self.dim_percent));
@@ -727,6 +745,11 @@ impl AppConfig {
         for item in &self.library {
             out.push_str(&format!("library={}\n", item));
         }
+        for (vpath, off) in &self.video_cover_offsets {
+            if !vpath.is_empty() && *off != 50 {
+                out.push_str(&format!("cover_offset={}|{}\n", vpath, (*off).min(100)));
+            }
+        }
         for group in &self.groups {
             let safe_name = group.name.replace(['|', '\r', '\n'], " ");
             out.push_str(&format!("group_def={}\n", safe_name));
@@ -774,8 +797,50 @@ impl AppConfig {
         }
     }
 
+    /// Returns the independent horizontal Cover framing offset (`0..=100`, default `50`) for `path`.
+    pub fn cover_offset_for(&self, path: &str) -> u8 {
+        if path.is_empty() {
+            return 50;
+        }
+        self.video_cover_offsets
+            .iter()
+            .find(|(p, _)| p.eq_ignore_ascii_case(path))
+            .map(|(_, off)| (*off).min(100))
+            .unwrap_or(50)
+    }
+
+    /// Returns the horizontal Cover framing offset for the currently active wallpaper.
+    pub fn active_cover_offset_x(&self) -> u8 {
+        self.cover_offset_for(&self.video_path)
+    }
+
+    /// Saves an independent horizontal Cover framing offset (`0..=100`) for `path`.
+    /// Setting back to `50` (center default) removes the entry to keep `config.ini` clean.
+    pub fn set_cover_offset_for(&mut self, path: &str, offset: u8) {
+        if path.is_empty() {
+            return;
+        }
+        let clamped = offset.min(100);
+        if clamped == 50 {
+            self.video_cover_offsets
+                .retain(|(p, _)| !p.eq_ignore_ascii_case(path));
+            return;
+        }
+        if let Some((_, existing)) = self
+            .video_cover_offsets
+            .iter_mut()
+            .find(|(p, _)| p.eq_ignore_ascii_case(path))
+        {
+            *existing = clamped;
+        } else {
+            self.video_cover_offsets.push((path.to_string(), clamped));
+        }
+    }
+
     pub fn remove_from_library(&mut self, path: &str) {
         self.library.retain(|x| !x.eq_ignore_ascii_case(path));
+        self.video_cover_offsets
+            .retain(|(p, _)| !p.eq_ignore_ascii_case(path));
         for g in &mut self.groups {
             g.videos.retain(|x| !x.eq_ignore_ascii_case(path));
         }
@@ -784,6 +849,8 @@ impl AppConfig {
     pub fn prune_missing_library(&mut self) -> usize {
         let before = self.library.len();
         self.library.retain(|p| Path::new(p).exists());
+        self.video_cover_offsets
+            .retain(|(p, _)| Path::new(p).exists());
         for g in &mut self.groups {
             g.videos.retain(|p| Path::new(p).exists());
         }
@@ -1490,5 +1557,37 @@ mod tests {
         assert!(inspect_exe_trailer(&stripped_exe).is_none());
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn per_video_cover_offsets_are_independent_and_cleaned_on_removal() {
+        let mut cfg = AppConfig::default();
+        let a = r"D:\wall\cyberpunk.mp4";
+        let b = r"D:\wall\anime.mp4";
+        cfg.add_to_library(a);
+        cfg.add_to_library(b);
+
+        // Default is 50 (center) for every wallpaper
+        assert_eq!(cfg.cover_offset_for(a), 50);
+        assert_eq!(cfg.cover_offset_for(b), 50);
+
+        // Setting A to 85 and B to 15 keeps them completely independent (case-insensitive)
+        cfg.set_cover_offset_for(a, 85);
+        cfg.set_cover_offset_for(b, 15);
+        assert_eq!(cfg.cover_offset_for(r"d:\wall\CYBERPUNK.mp4"), 85);
+        assert_eq!(cfg.cover_offset_for(b), 15);
+
+        // Active offset follows whichever wallpaper is currently selected
+        cfg.video_path = a.to_string();
+        assert_eq!(cfg.active_cover_offset_x(), 85);
+        cfg.video_path = b.to_string();
+        assert_eq!(cfg.active_cover_offset_x(), 15);
+
+        // Resetting back to 50 removes the stored entry; removing from library cleans up too
+        cfg.set_cover_offset_for(a, 50);
+        assert_eq!(cfg.cover_offset_for(a), 50);
+        assert_eq!(cfg.video_cover_offsets.len(), 1);
+        cfg.remove_from_library(b);
+        assert!(cfg.video_cover_offsets.is_empty());
     }
 }

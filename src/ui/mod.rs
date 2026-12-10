@@ -1574,8 +1574,11 @@ impl SettingsApp {
                 self.save_and_reload(s.toast_saved);
             }
             Action::SetCoverOffsetX(v) => {
-                self.config.cover_offset_x = v.min(100);
-                self.save_and_reload(s.toast_saved);
+                let active_path = self.config.video_path.clone();
+                if !active_path.is_empty() {
+                    self.config.set_cover_offset_for(&active_path, v);
+                    self.save_and_reload(s.toast_saved);
+                }
             }
             Action::SetFpsCap(fps) => {
                 self.config.fps_cap = fps;
@@ -3876,7 +3879,7 @@ impl SettingsApp {
     fn draw_cover_framing_row(&mut self, x: f32, y: f32, w: f32, row_h: f32) {
         let p = self.palette;
         let s = tr(self.lang);
-        let offset_x = self.config.cover_offset_x.min(100);
+        let offset_x = self.config.active_cover_offset_x();
 
         let preview_slot_w = (w * 0.36).clamp(164.0, 224.0);
         let preview_slot_h = (row_h - 18.0).max(68.0);
@@ -6152,17 +6155,20 @@ unsafe extern "system" fn settings_wnd_proc(
 
                 if app.dragging_cover_pos {
                     if let Some(cp) = app.cover_preview {
-                        let new_off = compute_cover_offset_from_drag(
-                            app.mouse_x,
-                            cp.vid_rect,
-                            cp.crop_rect,
-                            app.cover_drag_grab_x,
-                            cp.has_horiz_crop,
-                        );
-                        if new_off != app.config.cover_offset_x {
-                            app.config.cover_offset_x = new_off;
-                            app.push_cover_offset_live(false);
-                            app.request_repaint();
+                        let active_path = app.config.video_path.clone();
+                        if !active_path.is_empty() {
+                            let new_off = compute_cover_offset_from_drag(
+                                app.mouse_x,
+                                cp.vid_rect,
+                                cp.crop_rect,
+                                app.cover_drag_grab_x,
+                                cp.has_horiz_crop,
+                            );
+                            if new_off != app.config.active_cover_offset_x() {
+                                app.config.set_cover_offset_for(&active_path, new_off);
+                                app.push_cover_offset_live(false);
+                                app.request_repaint();
+                            }
                         }
                     }
                     return (true, None);
@@ -6335,16 +6341,19 @@ unsafe extern "system" fn settings_wnd_proc(
                             } else {
                                 crop_w * 0.5
                             };
-                            let new_off = compute_cover_offset_from_drag(
-                                app.mouse_x,
-                                cp.vid_rect,
-                                cp.crop_rect,
-                                app.cover_drag_grab_x,
-                                cp.has_horiz_crop,
-                            );
-                            if new_off != app.config.cover_offset_x {
-                                app.config.cover_offset_x = new_off;
-                                app.push_cover_offset_live(false);
+                            let active_path = app.config.video_path.clone();
+                            if !active_path.is_empty() {
+                                let new_off = compute_cover_offset_from_drag(
+                                    app.mouse_x,
+                                    cp.vid_rect,
+                                    cp.crop_rect,
+                                    app.cover_drag_grab_x,
+                                    cp.has_horiz_crop,
+                                );
+                                if new_off != app.config.active_cover_offset_x() {
+                                    app.config.set_cover_offset_for(&active_path, new_off);
+                                    app.push_cover_offset_live(false);
+                                }
                             }
                             let _ = SetCapture(hwnd);
                             app.request_repaint();
