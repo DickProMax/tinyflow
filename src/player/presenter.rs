@@ -101,6 +101,7 @@ struct DecodeSwapChainState {
     dst_h: u32,
     color_space: VideoColorSpace,
     scale_mode: ScaleMode,
+    cover_offset_x: u8,
 }
 
 impl Drop for DecodeSwapChainState {
@@ -209,6 +210,7 @@ pub struct DirectCompPresenter {
     dst_w: u32,
     dst_h: u32,
     scale_mode: ScaleMode,
+    cover_offset_x: u8,
     dim_percent: u8,
     pending_fade_in: bool,
     fade_started_at: Option<Instant>,
@@ -251,6 +253,7 @@ impl DirectCompPresenter {
                 dst_w: dst_w.max(2),
                 dst_h: dst_h.max(2),
                 scale_mode,
+                cover_offset_x: 50,
                 dim_percent: 0,
                 pending_fade_in: true,
                 fade_started_at: None,
@@ -278,6 +281,12 @@ impl DirectCompPresenter {
                 self.nv12_direct_blocked = false;
             }
         }
+    }
+
+    /// Updates horizontal Cover framing offset (`0..=100`, `50` = center) in-place across all 4
+    /// render tiers with zero swapchain rebuild and zero flicker!
+    pub fn set_cover_offset_x(&mut self, offset_x: u8) {
+        self.cover_offset_x = offset_x.min(100);
     }
 
     /// Re-enables higher-tier probing when switching to a new video so an unsupported 8K/HDR clip
@@ -697,8 +706,27 @@ impl DirectCompPresenter {
                 Ok(())
             }
             StagedPresent::DeferredZeroCopy(frame) => {
-                let res = if let Some(ref st) = self.decode_sc {
+                let target_offset = self.cover_offset_x;
+                let dst_w = self.dst_w;
+                let dst_h = self.dst_h;
+                let scale_mode = self.scale_mode;
+                let res = if let Some(ref mut st) = self.decode_sc {
                     unsafe {
+                        if st.cover_offset_x != target_offset {
+                            let mut desc = D3D11_TEXTURE2D_DESC::default();
+                            frame.texture.GetDesc(&mut desc);
+                            let (src_rect, _) = compute_frame_layout(
+                                &frame,
+                                &desc,
+                                dst_w,
+                                dst_h,
+                                scale_mode,
+                                target_offset,
+                                true,
+                            );
+                            let _ = st.swapchain.SetSourceRect(&src_rect);
+                            st.cover_offset_x = target_offset;
+                        }
                         st.swapchain
                             .PresentBuffer(frame.subresource_index, 0, DXGI_PRESENT(0))
                             .ok()
@@ -815,6 +843,7 @@ impl DirectCompPresenter {
                     self.dst_w,
                     self.dst_h,
                     self.scale_mode,
+                    self.cover_offset_x,
                     true,
                 );
 
@@ -860,13 +889,31 @@ impl DirectCompPresenter {
                     dst_h: self.dst_h,
                     color_space: frame.color_space,
                     scale_mode: self.scale_mode,
+                    cover_offset_x: self.cover_offset_x,
                 });
                 return Ok(());
             }
         }
 
-        if let Some(ref st) = self.decode_sc {
+        let target_offset = self.cover_offset_x;
+        let dst_w = self.dst_w;
+        let dst_h = self.dst_h;
+        let scale_mode = self.scale_mode;
+        if let Some(ref mut st) = self.decode_sc {
             unsafe {
+                if st.cover_offset_x != target_offset {
+                    let (src_rect, _) = compute_frame_layout(
+                        frame,
+                        desc,
+                        dst_w,
+                        dst_h,
+                        scale_mode,
+                        target_offset,
+                        true,
+                    );
+                    let _ = st.swapchain.SetSourceRect(&src_rect);
+                    st.cover_offset_x = target_offset;
+                }
                 st.swapchain
                     .PresentBuffer(frame.subresource_index, 0, DXGI_PRESENT(0))
                     .ok()?;
@@ -889,6 +936,7 @@ impl DirectCompPresenter {
             self.dst_w,
             self.dst_h,
             self.scale_mode,
+            self.cover_offset_x,
             true,
         );
         let crop_w = (((src_rect.right - src_rect.left) as u32) & !1).max(2);
@@ -1154,6 +1202,7 @@ impl DirectCompPresenter {
             self.dst_w,
             self.dst_h,
             self.scale_mode,
+            self.cover_offset_x,
             false,
         );
         let out_rect = RECT {
@@ -1387,6 +1436,7 @@ impl DirectCompPresenter {
             self.dst_w,
             self.dst_h,
             self.scale_mode,
+            self.cover_offset_x,
             true,
         );
 
@@ -1590,6 +1640,7 @@ fn compute_frame_layout(
     dst_w: u32,
     dst_h: u32,
     mode: ScaleMode,
+    cover_offset_x: u8,
     even_align: bool,
 ) -> (RECT, RECT) {
     let max_w = if even_align {
@@ -1607,8 +1658,18 @@ fn compute_frame_layout(
     let sw = frame.display_width.min(max_w.saturating_sub(ox)).max(2);
     let sh = frame.display_height.min(max_h.saturating_sub(oy)).max(2);
     let par = (frame.par_num.max(1) as f64) / (frame.par_den.max(1) as f64);
-    let (mut src, dst) =
-        compute_layout_rects_par(ox, oy, sw, sh, par, dst_w, dst_h, mode, even_align);
+    let (mut src, dst) = compute_layout_rects_par(
+        ox,
+        oy,
+        sw,
+        sh,
+        par,
+        dst_w,
+        dst_h,
+        mode,
+        cover_offset_x,
+        even_align,
+    );
     if even_align {
         clamp_even_to_texture(&mut src, max_w as i32, max_h as i32);
     }
@@ -1625,6 +1686,7 @@ fn compute_layout_rects_par(
     dst_w: u32,
     dst_h: u32,
     mode: ScaleMode,
+    cover_offset_x: u8,
     even_align: bool,
 ) -> (RECT, RECT) {
     let sw = src_w.max(2) as f64;
@@ -1654,7 +1716,9 @@ fn compute_layout_rects_par(
         ScaleMode::Cover => {
             if src_ar > dst_ar {
                 let crop_w = ((sh * dst_ar / par).round() as i32).clamp(2, src_w as i32);
-                let left = ox + ((src_w as i32 - crop_w) / 2).max(0);
+                let extra_w = (src_w as i32 - crop_w).max(0);
+                let frac = (cover_offset_x.min(100) as f64) / 100.0;
+                let left = ox + ((extra_w as f64 * frac).round() as i32).clamp(0, extra_w);
                 (
                     RECT {
                         left,
@@ -1758,8 +1822,18 @@ mod tests {
 
     #[test]
     fn cover_crops_wide_video_to_16_9_and_even_aligns() {
-        let (src, dst) =
-            compute_layout_rects_par(0, 0, 2560, 1080, 1.0, 1920, 1080, ScaleMode::Cover, true);
+        let (src, dst) = compute_layout_rects_par(
+            0,
+            0,
+            2560,
+            1080,
+            1.0,
+            1920,
+            1080,
+            ScaleMode::Cover,
+            50,
+            true,
+        );
         assert_eq!(dst.left, 0);
         assert_eq!(dst.top, 0);
         assert_eq!(dst.right, 1920);
@@ -1768,13 +1842,54 @@ mod tests {
         assert_eq!(src.left, 320);
         assert_eq!(src.left % 2, 0);
         assert_eq!(src.right % 2, 0);
+
+        // Far-left (0) and far-right (100) horizontal Cover offsets crop exact edges
+        let (src_l, _) = compute_layout_rects_par(
+            0,
+            0,
+            2560,
+            1080,
+            1.0,
+            1920,
+            1080,
+            ScaleMode::Cover,
+            0,
+            true,
+        );
+        assert_eq!(src_l.left, 0);
+        assert_eq!(src_l.right, 1920);
+
+        let (src_r, _) = compute_layout_rects_par(
+            0,
+            0,
+            2560,
+            1080,
+            1.0,
+            1920,
+            1080,
+            ScaleMode::Cover,
+            100,
+            true,
+        );
+        assert_eq!(src_r.left, 640);
+        assert_eq!(src_r.right, 2560);
     }
 
     #[test]
     fn odd_dimension_texture_box_never_overflows_bounds() {
         // Simulate an odd-dimensioned 3839x2159 video -> clamped strictly inside 3838x2158 even bounds
-        let (mut src, _) =
-            compute_layout_rects_par(1, 1, 3839, 2159, 1.0, 3840, 2160, ScaleMode::Stretch, true);
+        let (mut src, _) = compute_layout_rects_par(
+            1,
+            1,
+            3839,
+            2159,
+            1.0,
+            3840,
+            2160,
+            ScaleMode::Stretch,
+            50,
+            true,
+        );
         clamp_even_to_texture(&mut src, 3838, 2158);
         assert!(src.left >= 0 && src.left % 2 == 0);
         assert!(src.top >= 0 && src.top % 2 == 0);

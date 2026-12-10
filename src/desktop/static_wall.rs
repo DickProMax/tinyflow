@@ -113,11 +113,12 @@ static SYNC_LOCK: Mutex<()> = Mutex::new(());
 /// Asynchronously extracts frame 0 of `video_path` into a standard 24-bit BMP and sets it
 /// as the underlying Windows static desktop wallpaper so Hibernate / sleep-wake / exit never flashes.
 /// Serialized with a generation counter so rapid wallpaper switching skips stale jobs cleanly.
-pub fn sync_first_frame_async(video_path: String, scale_mode: ScaleMode) {
+pub fn sync_first_frame_async(video_path: String, scale_mode: ScaleMode, cover_offset_x: u8) {
     if video_path.is_empty() {
         return;
     }
     let my_gen = SYNC_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let clamped_offset = cover_offset_x.min(100);
     thread::Builder::new()
         .name("tinyflow-static-sync".to_string())
         .stack_size(256 * 1024)
@@ -128,17 +129,21 @@ pub fn sync_first_frame_async(video_path: String, scale_mode: ScaleMode) {
             if SYNC_GEN.load(Ordering::Acquire) != my_gen {
                 return;
             };
-            let _ = sync_first_frame_blocking(&video_path, scale_mode);
+            let _ = sync_first_frame_blocking(&video_path, scale_mode, clamped_offset);
         })
         .ok();
 }
 
-fn sync_first_frame_blocking(video_path: &str, scale_mode: ScaleMode) -> Result<(), String> {
+fn sync_first_frame_blocking(
+    video_path: &str,
+    scale_mode: ScaleMode,
+    cover_offset_x: u8,
+) -> Result<(), String> {
     unsafe {
         let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
         let mf_ok = MFStartup(MF_VERSION, MFSTARTUP_LITE).is_ok();
         let res = if mf_ok {
-            let r = extract_and_apply(video_path, scale_mode);
+            let r = extract_and_apply(video_path, scale_mode, cover_offset_x);
             let _ = MFShutdown();
             r
         } else {
@@ -152,7 +157,11 @@ fn sync_first_frame_blocking(video_path: &str, scale_mode: ScaleMode) -> Result<
     }
 }
 
-unsafe fn extract_and_apply(video_path: &str, scale_mode: ScaleMode) -> Result<(), String> {
+unsafe fn extract_and_apply(
+    video_path: &str,
+    scale_mode: ScaleMode,
+    cover_offset_x: u8,
+) -> Result<(), String> {
     if video_path.is_empty() || !Path::new(video_path).exists() {
         return Ok(());
     }
@@ -168,7 +177,7 @@ unsafe fn extract_and_apply(video_path: &str, scale_mode: ScaleMode) -> Result<(
     }
 
     let bmp_path = AppConfig::config_dir().join("static_fallback.bmp");
-    extract_first_frame_bmp(video_path, &bmp_path)?;
+    extract_first_frame_bmp(video_path, &bmp_path, scale_mode, cover_offset_x)?;
 
     let bmp_h = HSTRING::from(bmp_path.as_os_str());
     let applied = if let Some(ref dw) = dw {
@@ -195,7 +204,12 @@ unsafe fn extract_and_apply(video_path: &str, scale_mode: ScaleMode) -> Result<(
     Ok(())
 }
 
-unsafe fn extract_first_frame_bmp(video_path: &str, bmp_path: &PathBuf) -> Result<(), String> {
+unsafe fn extract_first_frame_bmp(
+    video_path: &str,
+    bmp_path: &PathBuf,
+    scale_mode: ScaleMode,
+    cover_offset_x: u8,
+) -> Result<(), String> {
     let mut attrs: Option<IMFAttributes> = None;
     MFCreateAttributes(&mut attrs, 2).map_err(|e| e.to_string())?;
     let attrs = attrs.unwrap();
@@ -259,13 +273,37 @@ unsafe fn extract_first_frame_bmp(video_path: &str, bmp_path: &PathBuf) -> Resul
         let _ = std::fs::create_dir_all(parent);
     }
 
+    // If Cover mode uses a custom horizontal framing offset, crop the saved BMP horizontally
+    // to match the primary monitor's aspect ratio so the static fallback aligns seamlessly.
+    let (crop_x, out_w) = if scale_mode == ScaleMode::Cover && cover_offset_x != 50 {
+        if let Some(mon) = crate::desktop::primary_monitor() {
+            let mon_w = mon.width().max(2) as f64;
+            let mon_h = mon.height().max(2) as f64;
+            let src_ar = width as f64 / height as f64;
+            let dst_ar = mon_w / mon_h;
+            if src_ar > dst_ar {
+                let cw = ((height as f64 * dst_ar).round() as u32).clamp(2, width);
+                let extra = width.saturating_sub(cw);
+                let cx = ((extra as f64 * (cover_offset_x.min(100) as f64 / 100.0)).round() as u32)
+                    .min(extra);
+                (cx, cw)
+            } else {
+                (0, width)
+            }
+        } else {
+            (0, width)
+        }
+    } else {
+        (0, width)
+    };
+
     let mut written = false;
     if let Ok(buf2d) = buffer.cast::<IMF2DBuffer>() {
         let mut scan0 = std::ptr::null_mut();
         let mut pitch = 0i32;
         if buf2d.Lock2D(&mut scan0, &mut pitch).is_ok() {
             if !scan0.is_null() && pitch != 0 {
-                let _ = write_bgra_bmp(bmp_path, width, height, scan0, pitch);
+                let _ = write_bgra_bmp(bmp_path, out_w, height, scan0.add(crop_x as usize * 4), pitch);
                 written = true;
             }
             let _ = buf2d.Unlock2D();
@@ -277,7 +315,7 @@ unsafe fn extract_first_frame_bmp(video_path: &str, bmp_path: &PathBuf) -> Resul
         if buffer.Lock(&mut ptr, None, Some(&mut cur_len)).is_ok() {
             let stride = (width * 4) as i32;
             if !ptr.is_null() && cur_len >= width * height * 4 {
-                let _ = write_bgra_bmp(bmp_path, width, height, ptr, stride);
+                let _ = write_bgra_bmp(bmp_path, out_w, height, ptr.add(crop_x as usize * 4), stride);
                 written = true;
             }
             let _ = buffer.Unlock();

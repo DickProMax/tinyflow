@@ -123,6 +123,7 @@ impl Default for WorkerTelemetry {
 struct WorkerControl {
     video_path: String,
     scale_mode: ScaleMode,
+    cover_offset_x: u8,
     dim_percent: u8,
     desired_state: PlaybackState,
     fps_cap: u32,
@@ -154,6 +155,7 @@ impl MonitorPlayer {
         dst_h: u32,
         video_path: String,
         scale_mode: ScaleMode,
+        cover_offset_x: u8,
         dim_percent: u8,
         initial_state: PlaybackState,
         fps_cap: u32,
@@ -164,6 +166,7 @@ impl MonitorPlayer {
             Mutex::new(WorkerControl {
                 video_path: video_path.clone(),
                 scale_mode,
+                cover_offset_x: cover_offset_x.min(100),
                 dim_percent,
                 desired_state: initial_state,
                 fps_cap,
@@ -230,6 +233,7 @@ impl MonitorPlayer {
         &self,
         video_path: String,
         scale_mode: ScaleMode,
+        cover_offset_x: u8,
         dim_percent: u8,
         fps_cap: u32,
         speed_percent: u32,
@@ -239,10 +243,12 @@ impl MonitorPlayer {
         let (lock, cvar) = &*self.control;
         if let Ok(mut guard) = lock.lock() {
             let new_speed = speed_percent.clamp(25, 200);
+            let new_offset = cover_offset_x.min(100);
             let new_w = dst_w.max(2);
             let new_h = dst_h.max(2);
             let changed = guard.video_path != video_path
                 || guard.scale_mode != scale_mode
+                || guard.cover_offset_x != new_offset
                 || guard.dim_percent != dim_percent
                 || guard.fps_cap != fps_cap
                 || guard.speed_percent != new_speed
@@ -251,6 +257,7 @@ impl MonitorPlayer {
             if changed {
                 guard.video_path = video_path;
                 guard.scale_mode = scale_mode;
+                guard.cover_offset_x = new_offset;
                 guard.dim_percent = dim_percent;
                 guard.fps_cap = fps_cap;
                 guard.speed_percent = new_speed;
@@ -330,13 +337,14 @@ fn run_worker_loop(
     pacer: Option<Arc<HighResPacer>>,
     telemetry: Arc<RwLock<WorkerTelemetry>>,
 ) {
-    let (init_w, init_h, init_scale, init_dim) = {
+    let (init_w, init_h, init_scale, init_offset_x, init_dim) = {
         let g = control.0.lock().unwrap();
-        (g.dst_w, g.dst_h, g.scale_mode, g.dim_percent)
+        (g.dst_w, g.dst_h, g.scale_mode, g.cover_offset_x, g.dim_percent)
     };
 
     let mut presenter = match DirectCompPresenter::new(&gpu, hwnd, init_w, init_h, init_scale) {
         Ok(mut p) => {
+            p.set_cover_offset_x(init_offset_x);
             p.set_dim_percent(&gpu, init_dim);
             p
         }
@@ -488,6 +496,7 @@ fn run_worker_loop(
         }
 
         presenter.set_scale_mode(cfg.scale_mode);
+        presenter.set_cover_offset_x(cfg.cover_offset_x);
         presenter.resize(&gpu, cfg.dst_w, cfg.dst_h);
         presenter.set_dim_percent(&gpu, cfg.dim_percent);
 

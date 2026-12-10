@@ -107,6 +107,7 @@ enum Action {
     ConfirmCompressPrompt,
     DismissCompressPrompt,
     SetScaleMode(ScaleMode),
+    SetCoverOffsetX(u8),
     SetFpsCap(u32),
     SetSpeedPercent(u32),
     SetDimPercent(u8),
@@ -198,6 +199,13 @@ struct ScrollbarGeom {
     thumb_h: f32,
 }
 
+#[derive(Clone, Copy)]
+struct CoverPreviewGeom {
+    vid_rect: D2D_RECT_F,
+    crop_rect: D2D_RECT_F,
+    has_horiz_crop: bool,
+}
+
 #[derive(Clone)]
 struct LibraryItemGeom {
     index: usize,
@@ -266,6 +274,11 @@ struct SettingsApp {
     star_modal_rect: Option<D2D_RECT_F>,
     library_items: Vec<LibraryItemGeom>,
     drag_wallpaper: Option<LibraryDragState>,
+    cover_preview: Option<CoverPreviewGeom>,
+    dragging_cover_pos: bool,
+    cover_drag_grab_x: f32,
+    cover_last_push: Option<std::time::Instant>,
+    active_video_dims: Option<(String, u32, u32)>,
 }
 
 /// Modal dialogs and OS-blocking tasks MUST execute outside `SETTINGS_APP`'s `RefCell` borrow,
@@ -460,6 +473,11 @@ pub fn run_settings_window(auto_start_daemon: bool) {
             star_modal_rect: None,
             library_items: Vec::new(),
             drag_wallpaper: None,
+            cover_preview: None,
+            dragging_cover_pos: false,
+            cover_drag_grab_x: 0.0,
+            cover_last_push: None,
+            active_video_dims: None,
         };
         app.render();
         // Non-blocking startup sync: show window instantly and ensure daemon/telemetry asynchronously.
@@ -1555,6 +1573,10 @@ impl SettingsApp {
                 self.config.scale_mode = m;
                 self.save_and_reload(s.toast_saved);
             }
+            Action::SetCoverOffsetX(v) => {
+                self.config.cover_offset_x = v.min(100);
+                self.save_and_reload(s.toast_saved);
+            }
             Action::SetFpsCap(fps) => {
                 self.config.fps_cap = fps;
                 self.save_and_reload(s.toast_saved);
@@ -1840,6 +1862,7 @@ impl SettingsApp {
 
         self.hits.clear();
         self.library_items.clear();
+        self.cover_preview = None;
         self.renderer.begin_frame();
         self.renderer
             .draw_ambient_flow_backdrop(w, h, HEADER_H, &self.palette);
@@ -3813,21 +3836,325 @@ impl SettingsApp {
         y + rows as f32 * (card_h + gap) + 4.0
     }
 
+    fn resolve_active_video_dims(&mut self) -> (u32, u32) {
+        if let Some(primary) = self.telemetry.as_ref().and_then(|t| t.primary.as_ref()) {
+            if primary.video_w >= 2 && primary.video_h >= 2 {
+                return (primary.video_w, primary.video_h);
+            }
+        }
+        let path = self.config.video_path.clone();
+        if path.is_empty() {
+            return (2560, 1080);
+        }
+        if let Some((ref cached_path, w, h)) = self.active_video_dims {
+            if cached_path.eq_ignore_ascii_case(&path) {
+                return (w, h);
+            }
+        }
+        let probed = crate::player::transcode::probe_video_dimensions(&path).unwrap_or((2560, 1440));
+        self.active_video_dims = Some((path, probed.0.max(2), probed.1.max(2)));
+        (probed.0.max(2), probed.1.max(2))
+    }
+
+    fn push_cover_offset_live(&mut self, force: bool) {
+        let now = std::time::Instant::now();
+        let should_push = force
+            || self
+                .cover_last_push
+                .is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_millis(65));
+        if should_push {
+            self.cover_last_push = Some(now);
+            let _ = self.config.save();
+            self.send_ipc_async_and_refresh("RELOAD", false);
+        }
+    }
+
+    /// Interactive Cover framing panel shown inline beneath "Fill Mode -> Cover":
+    /// Left: quick alignment presets (Far Left / Left / Center / Right / Far Right) + live percentage.
+    /// Right: real-aspect-ratio visual preview of the active wallpaper with darkened cropped wings
+    /// and a draggable viewfinder box illustrating the exact portion displayed on the primary screen.
+    fn draw_cover_framing_row(&mut self, x: f32, y: f32, w: f32, row_h: f32) {
+        let p = self.palette;
+        let s = tr(self.lang);
+        let offset_x = self.config.cover_offset_x.min(100);
+
+        let preview_slot_w = (w * 0.36).clamp(164.0, 224.0);
+        let preview_slot_h = (row_h - 18.0).max(68.0);
+        let preview_slot_r = x + w - 12.0;
+        let preview_slot_l = preview_slot_r - preview_slot_w;
+        let preview_slot_t = y + (row_h - preview_slot_h) * 0.5;
+
+        let left_l = x + 12.0;
+        let left_r = (preview_slot_l - 14.0).max(left_l + 180.0);
+
+        // Row 1 (left): label + info icon + live framing badge
+        let lbl_w = estimate_text_width_dip(s.lbl_cover_pos).min(130.0);
+        self.renderer.draw_text(
+            s.lbl_cover_pos,
+            rect(left_l, y + 8.0, left_l + lbl_w + 4.0, y + 28.0),
+            &self.renderer.font_body_semi,
+            p.text_primary,
+            false,
+            false,
+            true,
+        );
+        let info_x = left_l + lbl_w + 13.0;
+        self.draw_info_button(info_x, y + 18.0, s.sub_cover_pos);
+
+        let pos_tag = if offset_x <= 2 {
+            format!("{} 0%", s.opt_pos_far_left)
+        } else if offset_x >= 98 {
+            format!("{} 100%", s.opt_pos_far_right)
+        } else if (48..=52).contains(&offset_x) {
+            format!("{} {}%", s.opt_pos_center, offset_x)
+        } else if offset_x < 50 {
+            format!("{} {}%", s.opt_pos_left, offset_x)
+        } else {
+            format!("{} {}%", s.opt_pos_right, offset_x)
+        };
+        let tag_w = (estimate_text_width_dip(&pos_tag) + 14.0).clamp(58.0, 96.0);
+        let tag_rc = rect(left_r - tag_w, y + 9.0, left_r, y + 27.0);
+        self.renderer.fill_round_rect(tag_rc, 5.0, p.mint_soft);
+        self.renderer
+            .stroke_round_rect(tag_rc, 5.0, p.accent, 0.8);
+        self.renderer.draw_text(
+            &pos_tag,
+            tag_rc,
+            &self.renderer.font_caption,
+            p.accent,
+            true,
+            false,
+            true,
+        );
+
+        // Row 2 (left): 5 quick alignment preset buttons
+        let presets: &[(&str, u8)] = &[
+            (s.opt_pos_far_left, 0),
+            (s.opt_pos_left, 25),
+            (s.opt_pos_center, 50),
+            (s.opt_pos_right, 75),
+            (s.opt_pos_far_right, 100),
+        ];
+        let seg_rc = rect(left_l, y + 36.0, left_r, y + 61.0);
+        self.renderer.fill_round_rect(seg_rc, 6.0, p.control_bg);
+        self.renderer
+            .stroke_round_rect(seg_rc, 6.0, p.control_border, 0.8);
+        let seg_w = (seg_rc.right - seg_rc.left - 4.0) / presets.len() as f32;
+        for (i, &(label, val)) in presets.iter().enumerate() {
+            let b_l = seg_rc.left + 2.0 + i as f32 * seg_w;
+            let b_rc = rect(b_l, seg_rc.top + 2.0, b_l + seg_w, seg_rc.bottom - 2.0);
+            let active = offset_x.abs_diff(val) <= 2;
+            let hov = self.card_menu.is_none()
+                && !self.dragging_cover_pos
+                && pt_in_rect(self.mouse_x, self.mouse_y, b_rc);
+            if active {
+                self.renderer.fill_round_rect_gradient(
+                    b_rc,
+                    4.5,
+                    p.accent_start,
+                    p.accent_mid,
+                    p.accent_end,
+                );
+            } else if hov {
+                self.renderer.fill_round_rect(b_rc, 4.5, p.nav_hover);
+            }
+            self.renderer.draw_text(
+                label,
+                b_rc,
+                &self.renderer.font_caption,
+                if active { p.accent_text } else { p.text_primary },
+                true,
+                false,
+                true,
+            );
+            self.hits.push(HitRegion {
+                rect: b_rc,
+                action: Action::SetCoverOffsetX(val),
+            });
+        }
+
+        // Compute real video vs primary monitor aspect ratios for the visual framing box
+        let (vw, vh) = self.resolve_active_video_dims();
+        let (mw, mh) = self
+            .telemetry
+            .as_ref()
+            .and_then(|t| t.primary.as_ref())
+            .filter(|m| m.width > 1 && m.height > 1)
+            .map(|m| (m.width as u32, m.height as u32))
+            .or_else(|| {
+                crate::desktop::primary_monitor()
+                    .map(|m| (m.width().max(2) as u32, m.height().max(2) as u32))
+            })
+            .unwrap_or((1920, 1080));
+
+        let vid_ar = (vw as f32 / vh as f32).clamp(0.65, 3.2);
+        let mon_ar = (mw as f32 / mh as f32).clamp(0.5, 3.6);
+        let slot_rc = rect(
+            preview_slot_l,
+            preview_slot_t,
+            preview_slot_r,
+            preview_slot_t + preview_slot_h,
+        );
+        let (vid_rc, crop_rc, has_horiz_crop) =
+            compute_cover_preview_rects(slot_rc, vid_ar, mon_ar, offset_x);
+
+        // Row 3 (left): helpful ratio readout or no-crop hint
+        let hint_text = if has_horiz_crop {
+            let crop_pct = ((1.0 - (mon_ar / vid_ar)).max(0.0) * 100.0).round() as u32;
+            format!("{}×{} → {}×{} · ±{}%", vw, vh, mw, mh, crop_pct)
+        } else {
+            s.cover_pos_no_crop_hint.to_string()
+        };
+        self.renderer.draw_text(
+            &hint_text,
+            rect(left_l, y + 66.0, left_r, y + row_h - 4.0),
+            &self.renderer.font_caption,
+            p.text_secondary,
+            false,
+            true,
+            false,
+        );
+
+        // Right column: visual framing preview box
+        self.renderer
+            .fill_round_rect(slot_rc, 6.5, rgba(8, 13, 24, if p.dark { 0.55 } else { 0.10 }));
+        self.renderer
+            .stroke_round_rect(slot_rc, 6.5, p.control_border, 0.8);
+
+        // Video full canvas background + actual active wallpaper thumbnail
+        self.renderer
+            .fill_round_rect(vid_rc, 5.0, rgba(16, 24, 40, 0.92));
+        if !self.config.video_path.is_empty() {
+            let _ = self.renderer.draw_thumbnail_rounded(
+                &self.config.video_path,
+                vid_rc,
+                5.0,
+                false,
+                false,
+            );
+        }
+
+        // Darken excluded left/right (or top/bottom) cropped regions outside the viewfinder box
+        let scrim = rgba(4, 8, 18, 0.66);
+        if crop_rc.left > vid_rc.left + 0.5 {
+            self.renderer.fill_round_rect(
+                rect(vid_rc.left, vid_rc.top, crop_rc.left, vid_rc.bottom),
+                2.0,
+                scrim,
+            );
+        }
+        if crop_rc.right < vid_rc.right - 0.5 {
+            self.renderer.fill_round_rect(
+                rect(crop_rc.right, vid_rc.top, vid_rc.right, vid_rc.bottom),
+                2.0,
+                scrim,
+            );
+        }
+        if crop_rc.top > vid_rc.top + 0.5 {
+            self.renderer.fill_round_rect(
+                rect(vid_rc.left, vid_rc.top, vid_rc.right, crop_rc.top),
+                2.0,
+                scrim,
+            );
+        }
+        if crop_rc.bottom < vid_rc.bottom - 0.5 {
+            self.renderer.fill_round_rect(
+                rect(vid_rc.left, crop_rc.bottom, vid_rc.right, vid_rc.bottom),
+                2.0,
+                scrim,
+            );
+        }
+
+        // Subtle outer border around full video area
+        self.renderer
+            .stroke_round_rect(vid_rc, 5.0, rgba(255, 255, 255, 0.25), 1.0);
+
+        // Bright camera-style viewfinder frame indicating exact screen coverage
+        let box_hov = self.dragging_cover_pos
+            || (self.card_menu.is_none() && pt_in_rect(self.mouse_x, self.mouse_y, vid_rc));
+        self.renderer.stroke_round_rect(
+            crop_rc,
+            4.0,
+            if box_hov { p.accent_hover_start } else { p.accent },
+            if box_hov { 2.4 } else { 2.0 },
+        );
+        self.renderer.stroke_round_rect(
+            rect(
+                crop_rc.left + 1.5,
+                crop_rc.top + 1.5,
+                crop_rc.right - 1.5,
+                crop_rc.bottom - 1.5,
+            ),
+            3.0,
+            rgba(255, 255, 255, 0.72),
+            0.9,
+        );
+
+        // 4 crisp corner brackets + center drag handle indicator inside the viewfinder box
+        let brk = 8.0f32.min((crop_rc.right - crop_rc.left) * 0.25);
+        let brk_c = rgba(255, 255, 255, 0.95);
+        self.renderer.fill_round_rect(
+            rect(crop_rc.left + 3.0, crop_rc.top + 3.0, crop_rc.left + 3.0 + brk, crop_rc.top + 5.0),
+            1.0,
+            brk_c,
+        );
+        self.renderer.fill_round_rect(
+            rect(crop_rc.right - 3.0 - brk, crop_rc.top + 3.0, crop_rc.right - 3.0, crop_rc.top + 5.0),
+            1.0,
+            brk_c,
+        );
+        self.renderer.fill_round_rect(
+            rect(crop_rc.left + 3.0, crop_rc.bottom - 5.0, crop_rc.left + 3.0 + brk, crop_rc.bottom - 3.0),
+            1.0,
+            brk_c,
+        );
+        self.renderer.fill_round_rect(
+            rect(crop_rc.right - 3.0 - brk, crop_rc.bottom - 5.0, crop_rc.right - 3.0, crop_rc.bottom - 3.0),
+            1.0,
+            brk_c,
+        );
+
+        let mid_x = (crop_rc.left + crop_rc.right) * 0.5;
+        let mid_y = (crop_rc.top + crop_rc.bottom) * 0.5;
+        let pill_rc = rect(mid_x - 16.0, mid_y - 9.0, mid_x + 16.0, mid_y + 9.0);
+        self.renderer
+            .fill_round_rect(pill_rc, 4.5, rgba(8, 16, 30, 0.78));
+        self.renderer.draw_text(
+            if has_horiz_crop { "↔" } else { "□" },
+            pill_rc,
+            &self.renderer.font_caption,
+            rgba(255, 255, 255, 0.96),
+            true,
+            false,
+            true,
+        );
+
+        self.cover_preview = Some(CoverPreviewGeom {
+            vid_rect: vid_rc,
+            crop_rect: crop_rc,
+            has_horiz_crop,
+        });
+    }
+
     /// Playback, Color, Pacing, Occlusion, Anti-Flash, Battery, Playlist & App Rules.
     fn draw_eco_playback_page(&mut self, x: f32, mut y: f32, w: f32) -> f32 {
         let s = tr(self.lang);
         let row_h = 34.0;
 
-        // Section 1: Display, Color & Pacing (4 rows)
+        // Section 1: Display, Color & Pacing (4 rows, + inline Cover framing box when Cover is active)
         y = self.draw_section_label(x, y, w, s.sec_playback);
-        let grp1 = rect(x, y, x + w, y + row_h * 4.0);
+        let show_cover_box = self.config.scale_mode == ScaleMode::Cover;
+        let cover_box_h = if show_cover_box { 104.0 } else { 0.0 };
+        let grp1_h = row_h * 4.0 + cover_box_h;
+        let grp1 = rect(x, y, x + w, y + grp1_h);
         self.renderer.fill_glass(grp1, 8.0, self.palette.card_bg, self.palette.glass_rim);
         self.renderer
             .stroke_round_rect(grp1, 8.0, self.palette.card_border, 1.0);
 
+        let mut ry = y;
         self.draw_inline_segmented(
             x,
-            y,
+            ry,
             w,
             s.lbl_scale,
             s.sub_scale,
@@ -3839,11 +4166,18 @@ impl SettingsApp {
             self.config.scale_mode,
             Action::SetScaleMode,
         );
-        self.draw_divider(x, y + row_h, w);
+        ry += row_h;
+        self.draw_divider(x, ry, w);
+
+        if show_cover_box {
+            self.draw_cover_framing_row(x, ry, w, cover_box_h);
+            ry += cover_box_h;
+            self.draw_divider(x, ry, w);
+        }
 
         self.draw_inline_segmented(
             x,
-            y + row_h,
+            ry,
             w,
             s.lbl_fps,
             s.sub_fps,
@@ -3856,11 +4190,12 @@ impl SettingsApp {
             self.config.fps_cap,
             Action::SetFpsCap,
         );
-        self.draw_divider(x, y + row_h * 2.0, w);
+        ry += row_h;
+        self.draw_divider(x, ry, w);
 
         self.draw_inline_segmented(
             x,
-            y + row_h * 2.0,
+            ry,
             w,
             s.lbl_speed,
             s.sub_speed,
@@ -3873,11 +4208,12 @@ impl SettingsApp {
             self.config.speed_percent,
             Action::SetSpeedPercent,
         );
-        self.draw_divider(x, y + row_h * 3.0, w);
+        ry += row_h;
+        self.draw_divider(x, ry, w);
 
         self.draw_inline_segmented(
             x,
-            y + row_h * 3.0,
+            ry,
             w,
             s.lbl_dim,
             s.sub_dim,
@@ -3891,7 +4227,7 @@ impl SettingsApp {
             self.config.dim_percent,
             Action::SetDimPercent,
         );
-        y += row_h * 4.0 + 7.0;
+        y += grp1_h + 7.0;
 
         // Section 2: Battery & Playlist Group (4 rows)
         y = self.draw_section_label(x, y, w, s.sec_laptop_auto);
@@ -5754,10 +6090,15 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             WM_SETCURSOR => {
                 if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                    let over_cover_box = app
+                        .cover_preview
+                        .is_some_and(|cp| pt_in_rect(app.mouse_x, app.mouse_y, cp.vid_rect));
                     let cursor_id = if app.last_hover_idx.is_some()
                         || app.scrollbar_hovered
                         || app.dragging_scrollbar
                         || app.drag_wallpaper.is_some()
+                        || app.dragging_cover_pos
+                        || over_cover_box
                     {
                         IDC_HAND
                     } else {
@@ -5803,6 +6144,24 @@ unsafe extern "system" fn settings_wnd_proc(
                         if (new_scroll - app.scroll_y).abs() > 0.25 {
                             app.scroll_y = new_scroll;
                             app.active_info = None;
+                            app.request_repaint();
+                        }
+                    }
+                    return (true, None);
+                }
+
+                if app.dragging_cover_pos {
+                    if let Some(cp) = app.cover_preview {
+                        let new_off = compute_cover_offset_from_drag(
+                            app.mouse_x,
+                            cp.vid_rect,
+                            cp.crop_rect,
+                            app.cover_drag_grab_x,
+                            cp.has_horiz_crop,
+                        );
+                        if new_off != app.config.cover_offset_x {
+                            app.config.cover_offset_x = new_off;
+                            app.push_cover_offset_live(false);
                             app.request_repaint();
                         }
                     }
@@ -5904,9 +6263,11 @@ unsafe extern "system" fn settings_wnd_proc(
                         || app.last_hover_idx.is_some()
                         || app.scrollbar_hovered
                         || app.dragging_scrollbar
+                        || app.dragging_cover_pos
                         || app.drag_wallpaper.is_some();
-                    if app.dragging_scrollbar || app.drag_wallpaper.is_some() {
+                    if app.dragging_scrollbar || app.dragging_cover_pos || app.drag_wallpaper.is_some() {
                         app.dragging_scrollbar = false;
+                        app.dragging_cover_pos = false;
                         app.drag_wallpaper = None;
                         let _ = ReleaseCapture();
                     }
@@ -5950,6 +6311,40 @@ unsafe extern "system" fn settings_wnd_proc(
                                     app.drag_grab_offset,
                                     app.max_scroll,
                                 );
+                            }
+                            let _ = SetCapture(hwnd);
+                            app.request_repaint();
+                            return (true, None);
+                        }
+                    }
+
+                    // Dragging inside the Cover visual framing preview box pans Cover framing live.
+                    if let Some(cp) = app.cover_preview {
+                        let (vp_top, vp_bottom) = app.body_bounds;
+                        if app.mouse_y >= vp_top
+                            && app.mouse_y <= vp_bottom
+                            && pt_in_rect(app.mouse_x, app.mouse_y, cp.vid_rect)
+                        {
+                            app.active_info = None;
+                            app.dragging_cover_pos = true;
+                            let crop_w = cp.crop_rect.right - cp.crop_rect.left;
+                            app.cover_drag_grab_x = if cp.has_horiz_crop
+                                && pt_in_rect(app.mouse_x, app.mouse_y, cp.crop_rect)
+                            {
+                                app.mouse_x - cp.crop_rect.left
+                            } else {
+                                crop_w * 0.5
+                            };
+                            let new_off = compute_cover_offset_from_drag(
+                                app.mouse_x,
+                                cp.vid_rect,
+                                cp.crop_rect,
+                                app.cover_drag_grab_x,
+                                cp.has_horiz_crop,
+                            );
+                            if new_off != app.config.cover_offset_x {
+                                app.config.cover_offset_x = new_off;
+                                app.push_cover_offset_live(false);
                             }
                             let _ = SetCapture(hwnd);
                             app.request_repaint();
@@ -6023,6 +6418,11 @@ unsafe extern "system" fn settings_wnd_proc(
                     app.dragging_scrollbar = false;
                     let _ = ReleaseCapture();
                     app.request_repaint();
+                } else if app.dragging_cover_pos {
+                    app.dragging_cover_pos = false;
+                    let _ = ReleaseCapture();
+                    app.push_cover_offset_live(true);
+                    app.request_repaint();
                 } else if let Some(drag) = app.drag_wallpaper.take() {
                     let _ = ReleaseCapture();
                     if drag.active {
@@ -6070,8 +6470,9 @@ unsafe extern "system" fn settings_wnd_proc(
                 true
             }
             WM_CAPTURECHANGED => {
-                if app.dragging_scrollbar || app.drag_wallpaper.is_some() {
+                if app.dragging_scrollbar || app.dragging_cover_pos || app.drag_wallpaper.is_some() {
                     app.dragging_scrollbar = false;
+                    app.dragging_cover_pos = false;
                     app.drag_wallpaper = None;
                     app.request_repaint();
                 }
@@ -6081,7 +6482,11 @@ unsafe extern "system" fn settings_wnd_proc(
                 let vk = wparam.0 as u16;
                 let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
                 if vk == VK_ESCAPE.0 {
-                    if app.drag_wallpaper.take().is_some() {
+                    if app.dragging_cover_pos {
+                        app.dragging_cover_pos = false;
+                        let _ = ReleaseCapture();
+                        app.request_repaint();
+                    } else if app.drag_wallpaper.take().is_some() {
                         let _ = ReleaseCapture();
                         app.request_repaint();
                     } else if app.star_prompt_open {
@@ -6228,6 +6633,62 @@ fn compute_scroll_from_drag(
     let desired_thumb_top = mouse_y - grab_offset;
     let frac = ((desired_thumb_top - track_top) / travel).clamp(0.0, 1.0);
     frac * max_scroll
+}
+
+/// Computes the full video canvas rect (`vid_rc`), the visible screen viewfinder rect (`crop_rc`),
+/// and whether horizontal left/right cropping is active for the Cover framing visual preview.
+fn compute_cover_preview_rects(
+    slot_rc: D2D_RECT_F,
+    vid_ar: f32,
+    mon_ar: f32,
+    cover_offset_x: u8,
+) -> (D2D_RECT_F, D2D_RECT_F, bool) {
+    let pad = 6.0;
+    let avail_w = (slot_rc.right - slot_rc.left - pad * 2.0).max(40.0);
+    let avail_h = (slot_rc.bottom - slot_rc.top - pad * 2.0).max(28.0);
+    let slot_ar = avail_w / avail_h;
+
+    let (vw, vh) = if vid_ar > slot_ar {
+        (avail_w, (avail_w / vid_ar).max(20.0))
+    } else {
+        ((avail_h * vid_ar).max(28.0), avail_h)
+    };
+    let vl = slot_rc.left + (slot_rc.right - slot_rc.left - vw) * 0.5;
+    let vt = slot_rc.top + (slot_rc.bottom - slot_rc.top - vh) * 0.5;
+    let vid_rc = rect(vl, vt, vl + vw, vt + vh);
+
+    if vid_ar > mon_ar + 0.005 {
+        let crop_w = (vw * (mon_ar / vid_ar)).clamp(20.0, vw);
+        let extra = (vw - crop_w).max(0.0);
+        let frac = cover_offset_x.min(100) as f32 / 100.0;
+        let cl = vl + extra * frac;
+        (vid_rc, rect(cl, vt, cl + crop_w, vt + vh), true)
+    } else {
+        let crop_h = (vh * (vid_ar / mon_ar)).clamp(16.0, vh);
+        let ct = vt + (vh - crop_h) * 0.5;
+        (vid_rc, rect(vl, ct, vl + vw, ct + crop_h), false)
+    }
+}
+
+/// Maps pointer X while dragging inside the Cover visual preview box into `0..=100` offset.
+fn compute_cover_offset_from_drag(
+    mouse_x: f32,
+    vid_rc: D2D_RECT_F,
+    crop_rc: D2D_RECT_F,
+    grab_x: f32,
+    has_horiz_crop: bool,
+) -> u8 {
+    let vw = (vid_rc.right - vid_rc.left).max(1.0);
+    if has_horiz_crop {
+        let cw = (crop_rc.right - crop_rc.left).clamp(1.0, vw);
+        let travel = (vw - cw).max(1.0);
+        let desired_left = mouse_x - grab_x;
+        let frac = ((desired_left - vid_rc.left) / travel).clamp(0.0, 1.0);
+        (frac * 100.0).round() as u8
+    } else {
+        let frac = ((mouse_x - vid_rc.left) / vw).clamp(0.0, 1.0);
+        (frac * 100.0).round() as u8
+    }
 }
 
 fn reorder_library_item(list: &mut Vec<String>, from: usize, to: usize) -> bool {
@@ -6465,5 +6926,32 @@ mod tests {
         assert_eq!(compute_drag_target_index(&grid, 50.0, 260.0, 0), 2);
         // Pointer in gap between (0) and (2) picks closest center
         assert_eq!(compute_drag_target_index(&grid, 100.0, 206.0, 0), 2);
+    }
+
+    #[test]
+    fn cover_preview_box_tracks_left_center_right_and_drag_mapping() {
+        let slot = rect(400.0, 100.0, 620.0, 188.0);
+        // 21:9 ultrawide video on 16:9 screen -> horizontal crop active
+        let (vid_l, crop_l, horiz) = compute_cover_preview_rects(slot, 21.0 / 9.0, 16.0 / 9.0, 0);
+        assert!(horiz);
+        assert!((crop_l.left - vid_l.left).abs() < 0.01);
+        assert!(crop_l.right < vid_l.right - 10.0);
+
+        let (vid_c, crop_c, _) = compute_cover_preview_rects(slot, 21.0 / 9.0, 16.0 / 9.0, 50);
+        let left_margin = crop_c.left - vid_c.left;
+        let right_margin = vid_c.right - crop_c.right;
+        assert!((left_margin - right_margin).abs() < 0.1);
+
+        let (vid_r, crop_r, _) = compute_cover_preview_rects(slot, 21.0 / 9.0, 16.0 / 9.0, 100);
+        assert!((crop_r.right - vid_r.right).abs() < 0.01);
+
+        // Dragging from center of crop box to far left / far right maps accurately to 0 / 100
+        let cw = crop_c.right - crop_c.left;
+        assert_eq!(compute_cover_offset_from_drag(vid_c.left, vid_c, crop_c, cw * 0.5, true), 0);
+        assert_eq!(
+            compute_cover_offset_from_drag(vid_c.left + (vid_c.right - vid_c.left) * 0.5, vid_c, crop_c, cw * 0.5, true),
+            50
+        );
+        assert_eq!(compute_cover_offset_from_drag(vid_c.right, vid_c, crop_c, cw * 0.5, true), 100);
     }
 }

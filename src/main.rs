@@ -650,6 +650,7 @@ fn build_primary_slot(
                 desc.height() as u32,
                 config.video_path.clone(),
                 config.scale_mode,
+                config.cover_offset_x,
                 config.dim_percent,
                 initial_state,
                 initial_fps_cap,
@@ -721,8 +722,9 @@ impl DaemonState {
             return;
         }
         let sig = format!(
-            "{}|{}",
+            "{}|{}|{}",
             self.config.scale_mode.as_str(),
+            self.config.cover_offset_x,
             self.config.video_path
         );
         if !self.last_static_synced.eq_ignore_ascii_case(&sig) {
@@ -734,7 +736,11 @@ impl DaemonState {
                 }
             }
             self.last_static_synced = sig;
-            sync_first_frame_async(self.config.video_path.clone(), self.config.scale_mode);
+            sync_first_frame_async(
+                self.config.video_path.clone(),
+                self.config.scale_mode,
+                self.config.cover_offset_x,
+            );
         }
     }
 
@@ -1069,6 +1075,7 @@ impl DaemonState {
             slot.player.update_config(
                 self.config.video_path.clone(),
                 self.config.scale_mode,
+                self.config.cover_offset_x,
                 self.config.dim_percent,
                 self.config.fps_cap,
                 self.config.speed_percent,
@@ -1164,6 +1171,7 @@ impl DaemonState {
             slot.player.update_config(
                 self.config.video_path.clone(),
                 self.config.scale_mode,
+                self.config.cover_offset_x,
                 self.config.dim_percent,
                 self.config.fps_cap,
                 self.config.speed_percent,
@@ -1253,6 +1261,7 @@ impl DaemonState {
                 slot.player.update_config(
                     self.config.video_path.clone(),
                     self.config.scale_mode,
+                    self.config.cover_offset_x,
                     self.config.dim_percent,
                     self.config.fps_cap,
                     self.config.speed_percent,

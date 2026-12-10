@@ -258,6 +258,9 @@ pub struct AppConfig {
     pub library: Vec<String>,
     /// Aspect ratio scaling mode.
     pub scale_mode: ScaleMode,
+    /// Horizontal framing offset (`0..=100`, default `50` = center) when `scale_mode == Cover`
+    /// and the video is wider than the primary monitor (`0` = far left, `100` = far right).
+    pub cover_offset_x: u8,
     /// Active FPS cap (0 = follow native video FPS, 24, 30, 60).
     pub fps_cap: u32,
     /// Playback speed multiplier (50 = 0.5x, 75 = 0.75x, 100 = 1.0x, 125 = 1.25x).
@@ -325,6 +328,7 @@ impl Default for AppConfig {
             video_path: String::new(),
             library: Vec::new(),
             scale_mode: ScaleMode::Cover,
+            cover_offset_x: 50,
             fps_cap: 30,
             speed_percent: 100,
             dim_percent: 0,
@@ -484,6 +488,11 @@ impl AppConfig {
                     "ui_layout" => cfg.ui_layout = UiLayout::from_str(val),
                     "video_path" => cfg.video_path = val.to_string(),
                     "scale_mode" => cfg.scale_mode = ScaleMode::from_str(val),
+                    "cover_offset_x" => {
+                        if let Ok(v) = val.parse::<u8>() {
+                            cfg.cover_offset_x = v.min(100);
+                        }
+                    }
                     "fps_cap" => cfg.fps_cap = val.parse().unwrap_or(30),
                     "speed_percent" => cfg.speed_percent = val.parse().unwrap_or(100).clamp(25, 200),
                     "dim_percent" => cfg.dim_percent = val.parse().unwrap_or(0).min(60),
@@ -626,6 +635,7 @@ impl AppConfig {
         out.push_str(&format!("ui_layout={}\n", self.ui_layout.as_str()));
         out.push_str(&format!("video_path={}\n", self.video_path));
         out.push_str(&format!("scale_mode={}\n", self.scale_mode.as_str()));
+        out.push_str(&format!("cover_offset_x={}\n", self.cover_offset_x.min(100)));
         out.push_str(&format!("fps_cap={}\n", self.fps_cap));
         out.push_str(&format!("speed_percent={}\n", self.speed_percent));
         out.push_str(&format!("dim_percent={}\n", self.dim_percent));
