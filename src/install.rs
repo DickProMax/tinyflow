@@ -422,26 +422,7 @@ fn unregister_uninstall_entry() {
 }
 
 fn set_autostart_to_path(exe_path: &Path) {
-    unsafe {
-        let mut hkey = HKEY::default();
-        if RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
-            0,
-            None,
-            REG_OPTION_NON_VOLATILE,
-            KEY_WRITE,
-            None,
-            &mut hkey,
-            None,
-        )
-        .is_ok()
-        {
-            let cmd = format!("\"{}\" --silent", exe_path.display());
-            set_reg_sz(hkey, w!("TinyFlow"), &cmd);
-            let _ = RegCloseKey(hkey);
-        }
-    }
+    let _ = crate::config::set_autostart_for_exe(exe_path, true);
 }
 
 unsafe fn set_reg_sz(hkey: HKEY, name: PCWSTR, value: &str) {

@@ -74,6 +74,7 @@ const TIMER_WAKE_HEAL_SETTLE: usize = 9;
 const TIMER_GPU_RETRY: usize = 10;
 const TIMER_DEEP_SLEEP: usize = 11;
 const TIMER_ACTIVE_FS_GUARD: usize = 12;
+const TIMER_BOOT_SETTLE: usize = 13;
 
 const HOTKEY_PAUSE_ID: i32 = 1;
 const HOTKEY_NEXT_ID: i32 = 2;
@@ -116,6 +117,7 @@ struct DaemonState {
     last_eof_advance: Option<Instant>,
     usage_checkpoint: Instant,
     usage_paused: bool,
+    boot_settle_step: u8,
 }
 
 /// Modal Win32 actions (`TrackPopupMenu`, `IFileOpenDialog::Show`) MUST run outside `DAEMON`'s
@@ -439,6 +441,14 @@ fn run_daemon(silent: bool) {
         if config.seed_builtin_default_wallpaper() {
             let _ = config.save();
         }
+        // Automatically upgrade existing autostart users from delayed HKCU\Run to the zero-UAC
+        // instant-logon Task Scheduler entry (`\TinyFlowAutostart`) so reboots launch within ~1-2s.
+        if config.autostart
+            && config::is_autostart_enabled()
+            && !config::has_fast_autostart_task()
+        {
+            let _ = config::set_autostart_enabled(true);
+        }
         let mut playlist_scheduler = PlaylistScheduler::new();
         // Playlist "On Boot" rotation advances using the active video group & sequential/random order.
         if config.playlist_interval_mins == PLAYLIST_ON_BOOT {
@@ -560,7 +570,9 @@ fn run_daemon(silent: bool) {
             last_eof_advance: None,
             usage_checkpoint: Instant::now(),
             usage_paused: false,
+            boot_settle_step: 0,
         };
+        let need_boot_settle = silent || !state.tray.is_added();
         state.sync_hotkeys();
         state.sync_playlist_timer();
         state.maybe_sync_static_wallpaper();
@@ -570,6 +582,14 @@ fn run_daemon(silent: bool) {
         DAEMON.with(|cell| {
             *cell.borrow_mut() = Some(state);
         });
+
+        // During fast Windows logon autostart (`--silent`), Explorer's taskbar notification area
+        // and Win11 24H2 RaisedDesktop/WorkerW hierarchy may finish initializing a few seconds
+        // after TinyFlow starts. Arm a bounded 3-shot settle heal (1.5s, 5s, 12s) that guarantees
+        // the tray icon is registered and the wallpaper host stays strictly above WorkerW.
+        if need_boot_settle {
+            let _ = SetTimer(ctrl_hwnd, TIMER_BOOT_SETTLE, 1500, None);
+        }
 
         // Unified app UX: interactive launches always open the TinyFlow window right alongside
         // the wallpaper engine; `--silent` (Windows login autostart) stays quiet in the tray
@@ -599,6 +619,7 @@ fn run_daemon(silent: bool) {
         let _ = KillTimer(ctrl_hwnd, TIMER_GPU_RETRY);
         let _ = KillTimer(ctrl_hwnd, TIMER_DEEP_SLEEP);
         let _ = KillTimer(ctrl_hwnd, TIMER_ACTIVE_FS_GUARD);
+        let _ = KillTimer(ctrl_hwnd, TIMER_BOOT_SETTLE);
         let mut need_mf_shutdown = false;
         DAEMON.with(|cell| {
             if let Some(mut st) = cell.borrow_mut().take() {
@@ -1843,6 +1864,23 @@ unsafe extern "system" fn ctrl_wnd_proc(
                     }
                     TIMER_ACTIVE_FS_GUARD => {
                         state.evaluate_primary_monitor();
+                    }
+                    TIMER_BOOT_SETTLE => {
+                        let lang = state.config.language.resolve();
+                        let tray_ok = state.tray.ensure_added(lang);
+                        state.verify_and_heal_hosts();
+                        state.boot_settle_step = state.boot_settle_step.saturating_add(1);
+                        let next_ms = match state.boot_settle_step {
+                            1 => Some(3500),
+                            2 => Some(7000),
+                            3..=5 if !tray_ok => Some(10_000),
+                            _ => None,
+                        };
+                        if let Some(ms) = next_ms {
+                            let _ = SetTimer(hwnd, TIMER_BOOT_SETTLE, ms, None);
+                        } else {
+                            let _ = KillTimer(hwnd, TIMER_BOOT_SETTLE);
+                        }
                     }
                     TIMER_RESUME_HEAL => {
                         let _ = KillTimer(hwnd, TIMER_RESUME_HEAL);

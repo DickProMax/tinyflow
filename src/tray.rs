@@ -34,6 +34,7 @@ pub struct TrayIcon {
     hwnd: HWND,
     uid: u32,
     icon: Option<HICON>,
+    added: bool,
     last_tooltip: String,
 }
 
@@ -57,15 +58,27 @@ impl TrayIcon {
             ..Default::default()
         };
         write_tip(&mut nid.szTip, default_tip);
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
-        }
+        let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
         Self {
             hwnd,
             uid: 1,
             icon,
+            added,
             last_tooltip: default_tip.to_string(),
         }
+    }
+
+    pub fn is_added(&self) -> bool {
+        self.added
+    }
+
+    /// Retries `Shell_NotifyIconW(NIM_ADD)` when Windows Explorer's taskbar notification host
+    /// wasn't ready yet during fast logon autostart.
+    pub fn ensure_added(&mut self, lang: Lang) -> bool {
+        if !self.added {
+            self.re_add(lang);
+        }
+        self.added
     }
 
     pub fn re_add(&mut self, lang: Lang) {
@@ -90,9 +103,7 @@ impl TrayIcon {
             ..Default::default()
         };
         write_tip(&mut nid.szTip, tip);
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
-        }
+        self.added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
     }
 
     /// Updates the tray tooltip ONLY when the text actually changed, avoiding redundant
@@ -103,6 +114,9 @@ impl TrayIcon {
         }
         self.last_tooltip.clear();
         self.last_tooltip.push_str(text);
+        if !self.added {
+            return;
+        }
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.hwnd,
