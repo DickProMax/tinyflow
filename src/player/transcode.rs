@@ -1035,8 +1035,13 @@ pub fn strip_resolution_suffix(stem: &str) -> &str {
 }
 
 /// Returns `true` if `path` is a TinyFlow-generated copy (`_orig`, `_2k`, `_1080p`, `_720p`, `_eco`, `_copy`).
-/// Non-MP4 files imported directly as `<name>.mp4` (no suffix) are treated as primary originals.
+/// Built-in default wallpaper (`TinyFlow_Sunset_Waves_2K.mp4`) and plain `<name>.mp4` files are NOT copies.
 pub fn is_compressed_copy_path(path: &Path) -> bool {
+    if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
+        if fname.eq_ignore_ascii_case(crate::config::DEFAULT_WALLPAPER_FILENAME) {
+            return false;
+        }
+    }
     let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
         return false;
     };
@@ -1307,7 +1312,10 @@ mod tests {
         assert!(is_compressed_copy_path(Path::new(
             r"C:\Users\1\AppData\Local\TinyFlow\optimized\foo_eco.mp4"
         )));
-        // Plain original MP4s (`<name>.mp4` without TinyFlow copy suffix) are NOT copies
+        // Built-in default 2K wallpaper and plain original MP4s are NOT copies
+        assert!(!is_compressed_copy_path(Path::new(
+            r"C:\Users\1\AppData\Local\TinyFlow\TinyFlow_Sunset_Waves_2K.mp4"
+        )));
         assert!(!is_compressed_copy_path(Path::new(r"D:\app\original_wallpaper.mp4")));
 
         // Strictly lower compression options

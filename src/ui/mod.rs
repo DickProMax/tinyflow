@@ -198,6 +198,27 @@ struct ScrollbarGeom {
     thumb_h: f32,
 }
 
+#[derive(Clone)]
+struct LibraryItemGeom {
+    index: usize,
+    path: String,
+    rect: D2D_RECT_F,
+}
+
+#[derive(Clone)]
+struct LibraryDragState {
+    source_idx: usize,
+    path: String,
+    start_x: f32,
+    start_y: f32,
+    grab_dx: f32,
+    grab_dy: f32,
+    item_w: f32,
+    item_h: f32,
+    active: bool,
+    target_idx: usize,
+}
+
 struct SettingsApp {
     hwnd: HWND,
     renderer: D2DRenderer,
@@ -243,6 +264,8 @@ struct SettingsApp {
     star_prompt_open: bool,
     star_prompt_checked_live: bool,
     star_modal_rect: Option<D2D_RECT_F>,
+    library_items: Vec<LibraryItemGeom>,
+    drag_wallpaper: Option<LibraryDragState>,
 }
 
 /// Modal dialogs and OS-blocking tasks MUST execute outside `SETTINGS_APP`'s `RefCell` borrow,
@@ -435,6 +458,8 @@ pub fn run_settings_window(auto_start_daemon: bool) {
             star_prompt_open,
             star_prompt_checked_live: star_prompt_open,
             star_modal_rect: None,
+            library_items: Vec::new(),
+            drag_wallpaper: None,
         };
         app.render();
         // Non-blocking startup sync: show window instantly and ensure daemon/telemetry asynchronously.
@@ -1814,6 +1839,7 @@ impl SettingsApp {
         self.body_bounds = (body_top, body_bottom);
 
         self.hits.clear();
+        self.library_items.clear();
         self.renderer.begin_frame();
         self.renderer
             .draw_ambient_flow_backdrop(w, h, HEADER_H, &self.palette);
@@ -1907,6 +1933,7 @@ impl SettingsApp {
         }
 
         self.draw_status_bar(w, h);
+        self.draw_wallpaper_drag_ghost(w, h);
         self.draw_info_popover(w, h);
         self.draw_card_context_menu(w, h);
         self.draw_star_prompt_modal(w, h);
@@ -1917,6 +1944,105 @@ impl SettingsApp {
             // Re-render once with the newly clamped scroll_y so content, hits, and thumb stay aligned.
             self.request_repaint();
         }
+    }
+
+    fn commit_wallpaper_reorder(&mut self, from: usize, to: usize) {
+        if !reorder_library_item(&mut self.config.library, from, to) {
+            return;
+        }
+        // If an active custom group is selected and contains the reordered wallpaper,
+        // keep the active group's playback order synced with the new visual library order.
+        if let Some(moved_path) = self.config.library.get(to).cloned() {
+            if let Some(group) = self
+                .config
+                .groups
+                .iter_mut()
+                .find(|g| g.name == self.config.active_group)
+            {
+                if group
+                    .videos
+                    .iter()
+                    .any(|v| v.eq_ignore_ascii_case(&moved_path))
+                {
+                    let lib_order = &self.config.library;
+                    group.videos.sort_by_key(|v| {
+                        lib_order
+                            .iter()
+                            .position(|l| l.eq_ignore_ascii_case(v))
+                            .unwrap_or(usize::MAX)
+                    });
+                }
+            }
+        }
+        let _ = self.config.save();
+        self.send_ipc_async_and_refresh("RELOAD", false);
+    }
+
+    fn draw_wallpaper_drag_ghost(&self, win_w: f32, win_h: f32) {
+        let Some(ref drag) = self.drag_wallpaper else {
+            return;
+        };
+        if !drag.active {
+            return;
+        }
+        let p = self.palette;
+        let gw = drag.item_w.min(win_w - 24.0).max(120.0);
+        let gh = drag.item_h.min(180.0).max(48.0);
+        let gx = (self.mouse_x - drag.grab_dx).clamp(8.0, (win_w - gw - 8.0).max(8.0));
+        let gy = (self.mouse_y - drag.grab_dy).clamp(8.0, (win_h - gh - 8.0).max(8.0));
+        let grc = rect(gx, gy, gx + gw, gy + gh);
+
+        // Soft lifted drop shadow
+        self.renderer.fill_round_rect(
+            rect(gx + 3.0, gy + 5.0, gx + gw + 5.0, gy + gh + 8.0),
+            9.5,
+            rgba(0, 0, 0, if p.dark { 0.45 } else { 0.24 }),
+        );
+        self.renderer
+            .fill_round_rect(grc, 8.5, rgba(16, 22, 34, if p.dark { 0.90 } else { 0.88 }));
+
+        let is_list_shape = gh <= 72.0 && gw > gh * 3.0;
+        if is_list_shape {
+            let thumb_rc = rect(gx + 10.0, gy + 6.0, gx + 10.0 + 82.0, gy + gh - 6.0);
+            let _ = self
+                .renderer
+                .draw_thumbnail_rounded(&drag.path, thumb_rc, 5.0, false, false);
+            let title = Path::new(&drag.path)
+                .file_stem()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty())
+                .unwrap_or(&drag.path);
+            self.renderer.draw_text(
+                title,
+                rect(thumb_rc.right + 10.0, gy + 8.0, gx + gw - 12.0, gy + gh - 8.0),
+                &self.renderer.font_body_semi,
+                rgba(248, 250, 252, 0.98),
+                false,
+                false,
+                true,
+            );
+        } else {
+            let inner = rect(gx + 2.0, gy + 2.0, gx + gw - 2.0, gy + gh - 2.0);
+            let _ = self
+                .renderer
+                .draw_thumbnail_rounded(&drag.path, inner, 7.5, true, false);
+            let fname = Path::new(&drag.path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&drag.path);
+            self.renderer.draw_text(
+                fname,
+                rect(gx + 8.0, gy + gh - 26.0, gx + gw - 8.0, gy + gh - 4.0),
+                &self.renderer.font_small,
+                rgba(248, 250, 252, 0.98),
+                false,
+                false,
+                true,
+            );
+        }
+
+        self.renderer
+            .stroke_round_rect(grc, 8.5, p.accent, 2.0);
     }
 
     fn draw_flow_progress_card(&self, x: f32, y: f32, w: f32) -> f32 {
@@ -2933,6 +3059,12 @@ impl SettingsApp {
         let has_active_group =
             !self.config.active_group.is_empty() && self.config.active_group_ref().is_some();
 
+        let drag_active = self
+            .drag_wallpaper
+            .as_ref()
+            .filter(|d| d.active)
+            .map(|d| (d.source_idx, d.target_idx));
+
         for (i, path) in lib.iter().enumerate() {
             let ry = y + i as f32 * ROW_H;
             if ry + ROW_H < vp_top - 4.0 || ry > vp_bottom + 4.0 {
@@ -2943,6 +3075,12 @@ impl SettingsApp {
             }
 
             let row_rc = rect(x + 3.0, ry + 2.0, x + w - 3.0, ry + ROW_H - 2.0);
+            self.library_items.push(LibraryItemGeom {
+                index: i,
+                path: path.clone(),
+                rect: row_rc,
+            });
+            let is_drag_src = drag_active.is_some_and(|(src, _)| src == i);
             let is_active = !active_path.is_empty() && active_path.eq_ignore_ascii_case(path);
             let group_order = if has_active_group {
                 self.config.active_group_video_order(path)
@@ -2951,11 +3089,20 @@ impl SettingsApp {
             };
             let is_missing = self.missing_paths.contains(path);
             let in_vp = self.mouse_y >= vp_top && self.mouse_y <= vp_bottom;
-            let hovered = self.card_menu.is_none()
+            let hovered = drag_active.is_none()
+                && self.card_menu.is_none()
                 && in_vp
                 && pt_in_rect(self.mouse_x, self.mouse_y, row_rc);
 
-            if is_missing {
+            if is_drag_src {
+                self.renderer.fill_round_rect(
+                    row_rc,
+                    6.0,
+                    rgba(148, 163, 184, if p.dark { 0.14 } else { 0.18 }),
+                );
+                self.renderer
+                    .stroke_round_rect(row_rc, 6.0, p.accent, 1.2);
+            } else if is_missing {
                 self.renderer.fill_round_rect(
                     row_rc,
                     6.0,
@@ -3107,7 +3254,7 @@ impl SettingsApp {
 
             if has_active_group && !is_missing {
                 let grp_w = 56.0;
-                let grp_rc = rect(right_cursor - grp_w, ry + 17.0, right_cursor, ry + 41.0);
+                let grp_rc = rect(right_cursor - grp_w, ry + 18.0, right_cursor, ry + 40.0);
                 let grp_hov = self.card_menu.is_none()
                     && in_vp
                     && pt_in_rect(self.mouse_x, self.mouse_y, grp_rc);
@@ -3181,7 +3328,7 @@ impl SettingsApp {
 
             if is_active && !is_missing {
                 let act_w = (estimate_text_width_dip(s.badge_active) + 14.0).clamp(44.0, 64.0);
-                let act_rc = rect(right_cursor - act_w, ry + 19.0, right_cursor, ry + 39.0);
+                let act_rc = rect(right_cursor - act_w, ry + 18.0, right_cursor, ry + 40.0);
                 self.renderer.fill_round_rect_gradient(
                     act_rc,
                     5.0,
@@ -3205,7 +3352,7 @@ impl SettingsApp {
                 !is_missing && crate::player::transcode::is_compressed_copy_path(Path::new(path));
             if is_copy {
                 let copy_w = (estimate_text_width_dip(s.badge_copy) + 14.0).clamp(34.0, 54.0);
-                let copy_rc = rect(right_cursor - copy_w, ry + 19.0, right_cursor, ry + 39.0);
+                let copy_rc = rect(right_cursor - copy_w, ry + 18.0, right_cursor, ry + 40.0);
                 self.renderer.fill_round_rect(copy_rc, 5.0, p.mint_soft);
                 self.renderer
                     .stroke_round_rect(copy_rc, 5.0, p.accent, 0.85);
@@ -3262,6 +3409,23 @@ impl SettingsApp {
                 false,
                 true,
             );
+
+            if let Some((src_idx, dst_idx)) = drag_active {
+                if dst_idx == i && dst_idx != src_idx {
+                    let bar_y = if dst_idx < src_idx {
+                        ry - 1.5
+                    } else {
+                        ry + ROW_H - 1.5
+                    };
+                    self.renderer.fill_round_rect_gradient(
+                        rect(x + 6.0, bar_y, x + w - 6.0, bar_y + 3.0),
+                        1.5,
+                        p.accent_start,
+                        p.accent_mid,
+                        p.accent_end,
+                    );
+                }
+            }
         }
 
         y + list_h + 8.0
@@ -3286,6 +3450,12 @@ impl SettingsApp {
         let has_active_group =
             !self.config.active_group.is_empty() && self.config.active_group_ref().is_some();
 
+        let drag_active = self
+            .drag_wallpaper
+            .as_ref()
+            .filter(|d| d.active)
+            .map(|d| (d.source_idx, d.target_idx));
+
         for (i, path) in lib.iter().enumerate() {
             let col = i % cols;
             let row = i / cols;
@@ -3295,6 +3465,12 @@ impl SettingsApp {
                 continue;
             }
             let crc = rect(cx, cy, cx + card_w, cy + card_h);
+            self.library_items.push(LibraryItemGeom {
+                index: i,
+                path: path.clone(),
+                rect: crc,
+            });
+            let is_drag_src = drag_active.is_some_and(|(src, _)| src == i);
             let is_active = !active_path.is_empty() && active_path.eq_ignore_ascii_case(path);
             let group_order = if has_active_group {
                 self.config.active_group_video_order(path)
@@ -3303,7 +3479,8 @@ impl SettingsApp {
             };
             let is_missing = self.missing_paths.contains(path);
             let in_vp = self.mouse_y >= vp_top && self.mouse_y <= vp_bottom;
-            let hovered = self.card_menu.is_none()
+            let hovered = drag_active.is_none()
+                && self.card_menu.is_none()
                 && in_vp
                 && pt_in_rect(self.mouse_x, self.mouse_y, crc);
 
@@ -3380,11 +3557,21 @@ impl SettingsApp {
                 true,
             );
 
-            if is_active {
-                let badge = rect(cx + 8.0, cy + 8.0, cx + 56.0, cy + 25.0);
+            // Unified top-left badge strip (`y = cy + 7..25`) so Active & Copy pills align cleanly
+            // and never collide with or jump away from the top-right Group badge on hover.
+            let mut left_badge_x = cx + 7.0;
+            let top_badge_limit = if has_active_group {
+                cx + card_w - 62.0
+            } else {
+                cx + card_w - 7.0
+            };
+
+            if is_active && !is_missing {
+                let act_w = (estimate_text_width_dip(s.badge_active) + 12.0).clamp(40.0, 58.0);
+                let badge = rect(left_badge_x, cy + 7.0, (left_badge_x + act_w).min(top_badge_limit), cy + 25.0);
                 self.renderer.fill_round_rect_gradient(
                     badge,
-                    4.0,
+                    4.5,
                     p.accent_start,
                     p.accent_mid,
                     p.accent_end,
@@ -3398,6 +3585,54 @@ impl SettingsApp {
                     false,
                     true,
                 );
+                left_badge_x = badge.right + 4.0;
+            }
+
+            let is_copy =
+                !is_missing && crate::player::transcode::is_compressed_copy_path(Path::new(path));
+            if is_copy {
+                let copy_w = (estimate_text_width_dip(s.badge_copy) + 12.0).clamp(32.0, 48.0);
+                let (copy_l, copy_t, copy_r, copy_b) = if left_badge_x + copy_w <= top_badge_limit {
+                    (left_badge_x, cy + 7.0, left_badge_x + copy_w, cy + 25.0)
+                } else {
+                    // Narrow card fallback: wrap neatly onto row 2 on the left instead of colliding.
+                    (cx + 7.0, cy + 29.0, cx + 7.0 + copy_w, cy + 47.0)
+                };
+                let copy_rc = rect(copy_l, copy_t, copy_r, copy_b);
+                self.renderer
+                    .fill_round_rect(copy_rc, 4.5, rgba(12, 22, 38, 0.84));
+                self.renderer
+                    .stroke_round_rect(copy_rc, 4.5, p.accent, 0.95);
+                self.renderer.draw_text(
+                    s.badge_copy,
+                    copy_rc,
+                    &self.renderer.font_caption,
+                    rgba(248, 250, 252, 0.98),
+                    true,
+                    false,
+                    true,
+                );
+
+                if hovered {
+                    let meta_txt = self.get_copy_hover_meta(path);
+                    let tag_w =
+                        (estimate_text_width_dip(&meta_txt) + 14.0).clamp(88.0, card_w - 14.0);
+                    let tag_y = if copy_t > cy + 20.0 { cy + 51.0 } else { cy + 29.0 };
+                    let tag_rc = rect(cx + 7.0, tag_y, (cx + 7.0 + tag_w).min(cx + card_w - 7.0), tag_y + 18.0);
+                    self.renderer
+                        .fill_round_rect(tag_rc, 4.5, rgba(8, 16, 30, 0.90));
+                    self.renderer
+                        .stroke_round_rect(tag_rc, 4.5, p.accent, 0.9);
+                    self.renderer.draw_text(
+                        &meta_txt,
+                        tag_rc,
+                        &self.renderer.font_caption,
+                        rgba(248, 250, 252, 0.98),
+                        true,
+                        false,
+                        true,
+                    );
+                }
             }
 
             if is_active && !is_missing {
@@ -3449,10 +3684,8 @@ impl SettingsApp {
                 },
             });
 
-            let group_badge_visible =
-                has_active_group && (group_order.is_some() || self.editing_group || hovered);
-            if has_active_group {
-                let grp_rc = rect(cx + card_w - 58.0, cy + 7.0, cx + card_w - 7.0, cy + 26.0);
+            if has_active_group && !is_missing {
+                let grp_rc = rect(cx + card_w - 57.0, cy + 7.0, cx + card_w - 7.0, cy + 25.0);
                 let grp_hov = self.card_menu.is_none()
                     && in_vp
                     && pt_in_rect(self.mouse_x, self.mouse_y, grp_rc);
@@ -3461,7 +3694,7 @@ impl SettingsApp {
                     if grp_hov {
                         self.renderer.fill_round_rect_gradient(
                             grp_rc,
-                            5.0,
+                            4.5,
                             p.accent_hover_start,
                             p.accent_hover_mid,
                             p.accent_hover_end,
@@ -3469,7 +3702,7 @@ impl SettingsApp {
                     } else {
                         self.renderer.fill_round_rect_gradient(
                             grp_rc,
-                            5.0,
+                            4.5,
                             p.mint_start,
                             p.mint_mid,
                             p.mint_end,
@@ -3488,14 +3721,14 @@ impl SettingsApp {
                     if grp_hov {
                         self.renderer.fill_round_rect_gradient(
                             grp_rc,
-                            5.0,
+                            4.5,
                             p.accent_start,
                             p.accent_mid,
                             p.accent_end,
                         );
                     } else {
                         self.renderer
-                            .fill_round_rect(grp_rc, 5.0, rgba(20, 14, 22, 0.78));
+                            .fill_round_rect(grp_rc, 4.5, rgba(20, 14, 22, 0.78));
                     }
                     self.renderer.draw_text(
                         s.btn_group_pick,
@@ -3515,53 +3748,6 @@ impl SettingsApp {
                     rect: grp_rc,
                     action: Action::ToggleVideoInActiveGroup(path.clone()),
                 });
-            }
-
-            let is_copy =
-                !is_missing && crate::player::transcode::is_compressed_copy_path(Path::new(path));
-            if is_copy {
-                let copy_w =
-                    (s.badge_copy.chars().count() as f32 * 10.5 + 14.0).clamp(34.0, 52.0);
-                let copy_r = if group_badge_visible {
-                    cx + card_w - 62.0
-                } else {
-                    cx + card_w - 7.0
-                };
-                let copy_rc = rect(copy_r - copy_w, cy + 7.0, copy_r, cy + 25.0);
-                self.renderer
-                    .fill_round_rect(copy_rc, 4.5, rgba(12, 22, 38, 0.82));
-                self.renderer
-                    .stroke_round_rect(copy_rc, 4.5, p.accent, 0.95);
-                self.renderer.draw_text(
-                    s.badge_copy,
-                    copy_rc,
-                    &self.renderer.font_caption,
-                    rgba(248, 250, 252, 0.98),
-                    true,
-                    false,
-                    true,
-                );
-
-                if hovered {
-                    let meta_txt = self.get_copy_hover_meta(path);
-                    let tag_w =
-                        (meta_txt.chars().count() as f32 * 6.8 + 14.0).clamp(92.0, card_w - 14.0);
-                    let tag_r = cx + card_w - 7.0;
-                    let tag_rc = rect(tag_r - tag_w, cy + 29.0, tag_r, cy + 48.0);
-                    self.renderer
-                        .fill_round_rect(tag_rc, 5.0, rgba(8, 16, 30, 0.90));
-                    self.renderer
-                        .stroke_round_rect(tag_rc, 5.0, p.accent, 0.9);
-                    self.renderer.draw_text(
-                        &meta_txt,
-                        tag_rc,
-                        &self.renderer.font_caption,
-                        rgba(248, 250, 252, 0.98),
-                        true,
-                        false,
-                        true,
-                    );
-                }
             }
 
             if !(self.editing_group && has_active_group) {
@@ -3593,6 +3779,33 @@ impl SettingsApp {
                     rect: del_rc,
                     action: Action::RemoveLibraryVideo(path.clone()),
                 });
+            }
+
+            if is_drag_src {
+                self.renderer.fill_round_rect(
+                    crc,
+                    8.5,
+                    rgba(10, 14, 24, if p.dark { 0.58 } else { 0.36 }),
+                );
+                self.renderer
+                    .stroke_round_rect(crc, 8.5, p.accent, 1.5);
+            }
+
+            if let Some((src_idx, dst_idx)) = drag_active {
+                if dst_idx == i && dst_idx != src_idx {
+                    let bar_x = if dst_idx < src_idx {
+                        (cx - gap * 0.5 - 2.0).max(x - 2.0)
+                    } else {
+                        (cx + card_w + gap * 0.5 - 2.0).min(x + w - 2.0)
+                    };
+                    self.renderer.fill_round_rect_gradient(
+                        rect(bar_x, cy + 4.0, bar_x + 4.0, cy + card_h - 4.0),
+                        2.0,
+                        p.accent_start,
+                        p.accent_mid,
+                        p.accent_end,
+                    );
+                }
             }
         }
 
@@ -5544,6 +5757,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     let cursor_id = if app.last_hover_idx.is_some()
                         || app.scrollbar_hovered
                         || app.dragging_scrollbar
+                        || app.drag_wallpaper.is_some()
                     {
                         IDC_HAND
                     } else {
@@ -5591,6 +5805,33 @@ unsafe extern "system" fn settings_wnd_proc(
                             app.active_info = None;
                             app.request_repaint();
                         }
+                    }
+                    return (true, None);
+                }
+
+                if let Some(ref mut drag) = app.drag_wallpaper {
+                    let dx = app.mouse_x - drag.start_x;
+                    let dy = app.mouse_y - drag.start_y;
+                    if !drag.active && (dx * dx + dy * dy) >= 36.0 {
+                        drag.active = true;
+                        app.active_info = None;
+                    }
+                    if drag.active {
+                        let (vp_top, vp_bottom) = app.body_bounds;
+                        if app.max_scroll > 0.0 {
+                            if app.mouse_y < vp_top + 28.0 {
+                                app.scroll_y = (app.scroll_y - 16.0).max(0.0);
+                            } else if app.mouse_y > vp_bottom - 28.0 {
+                                app.scroll_y = (app.scroll_y + 16.0).min(app.max_scroll);
+                            }
+                        }
+                        drag.target_idx = compute_drag_target_index(
+                            &app.library_items,
+                            app.mouse_x,
+                            app.mouse_y,
+                            drag.source_idx,
+                        );
+                        app.request_repaint();
                     }
                     return (true, None);
                 }
@@ -5662,9 +5903,11 @@ unsafe extern "system" fn settings_wnd_proc(
                         || app.card_menu.is_some()
                         || app.last_hover_idx.is_some()
                         || app.scrollbar_hovered
-                        || app.dragging_scrollbar;
-                    if app.dragging_scrollbar {
+                        || app.dragging_scrollbar
+                        || app.drag_wallpaper.is_some();
+                    if app.dragging_scrollbar || app.drag_wallpaper.is_some() {
                         app.dragging_scrollbar = false;
+                        app.drag_wallpaper = None;
                         let _ = ReleaseCapture();
                     }
                     app.active_info = None;
@@ -5713,15 +5956,81 @@ unsafe extern "system" fn settings_wnd_proc(
                             return (true, None);
                         }
                     }
+
+                    // Arm click-vs-drag reorder when pressing on a wallpaper card/row body
+                    // (skipping child action buttons like Remove `×`, `⋯`, or Group pill).
+                    if app.tab == Tab::Wallpapers && app.config.library.len() > 1 {
+                        let (vp_top, vp_bottom) = app.body_bounds;
+                        if app.mouse_y >= vp_top && app.mouse_y <= vp_bottom {
+                            let top_action = app
+                                .hits
+                                .iter()
+                                .rev()
+                                .find(|h| pt_in_rect(app.mouse_x, app.mouse_y, h.rect))
+                                .map(|h| &h.action);
+                            let is_card_body_press = matches!(
+                                top_action,
+                                Some(Action::ApplyVideo(_))
+                                    | Some(Action::ToggleVideoInActiveGroup(_))
+                            );
+                            // If clicking directly on the top-right group pill (`rect.width <= 62`),
+                            // let it toggle immediately instead of starting a drag.
+                            let on_small_pill = app
+                                .hits
+                                .iter()
+                                .rev()
+                                .find(|h| pt_in_rect(app.mouse_x, app.mouse_y, h.rect))
+                                .is_some_and(|h| {
+                                    matches!(h.action, Action::ToggleVideoInActiveGroup(_))
+                                        && (h.rect.right - h.rect.left) <= 64.0
+                                });
+                            if is_card_body_press && !on_small_pill {
+                                if let Some(item) = app
+                                    .library_items
+                                    .iter()
+                                    .find(|it| pt_in_rect(app.mouse_x, app.mouse_y, it.rect))
+                                    .cloned()
+                                {
+                                    app.drag_wallpaper = Some(LibraryDragState {
+                                        source_idx: item.index,
+                                        path: item.path,
+                                        start_x: app.mouse_x,
+                                        start_y: app.mouse_y,
+                                        grab_dx: app.mouse_x - item.rect.left,
+                                        grab_dy: app.mouse_y - item.rect.top,
+                                        item_w: item.rect.right - item.rect.left,
+                                        item_h: item.rect.bottom - item.rect.top,
+                                        active: false,
+                                        target_idx: item.index,
+                                    });
+                                    let _ = SetCapture(hwnd);
+                                    return (true, None);
+                                }
+                            }
+                        }
+                    }
                 }
                 deferred_task = app.handle_click();
                 true
             }
             WM_LBUTTONUP => {
+                let px = (lparam.0 & 0xFFFF) as i16 as f32;
+                let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                let scale = 96.0 / app.renderer.dpi;
+                app.mouse_x = px * scale;
+                app.mouse_y = py * scale;
                 if app.dragging_scrollbar {
                     app.dragging_scrollbar = false;
                     let _ = ReleaseCapture();
                     app.request_repaint();
+                } else if let Some(drag) = app.drag_wallpaper.take() {
+                    let _ = ReleaseCapture();
+                    if drag.active {
+                        app.commit_wallpaper_reorder(drag.source_idx, drag.target_idx);
+                        app.request_repaint();
+                    } else {
+                        deferred_task = app.handle_click();
+                    }
                 }
                 true
             }
@@ -5761,8 +6070,9 @@ unsafe extern "system" fn settings_wnd_proc(
                 true
             }
             WM_CAPTURECHANGED => {
-                if app.dragging_scrollbar {
+                if app.dragging_scrollbar || app.drag_wallpaper.is_some() {
                     app.dragging_scrollbar = false;
+                    app.drag_wallpaper = None;
                     app.request_repaint();
                 }
                 true
@@ -5771,7 +6081,10 @@ unsafe extern "system" fn settings_wnd_proc(
                 let vk = wparam.0 as u16;
                 let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
                 if vk == VK_ESCAPE.0 {
-                    if app.star_prompt_open {
+                    if app.drag_wallpaper.take().is_some() {
+                        let _ = ReleaseCapture();
+                        app.request_repaint();
+                    } else if app.star_prompt_open {
                         app.handle_star_modal_action(Action::StarPromptLater);
                     } else if app.card_menu.take().is_some() {
                         app.last_hover_idx = None;
@@ -5915,6 +6228,45 @@ fn compute_scroll_from_drag(
     let desired_thumb_top = mouse_y - grab_offset;
     let frac = ((desired_thumb_top - track_top) / travel).clamp(0.0, 1.0);
     frac * max_scroll
+}
+
+fn reorder_library_item(list: &mut Vec<String>, from: usize, to: usize) -> bool {
+    if from >= list.len() || to >= list.len() || from == to {
+        return false;
+    }
+    let item = list.remove(from);
+    list.insert(to, item);
+    true
+}
+
+fn compute_drag_target_index(
+    items: &[LibraryItemGeom],
+    mx: f32,
+    my: f32,
+    fallback: usize,
+) -> usize {
+    if items.is_empty() {
+        return fallback;
+    }
+    for it in items {
+        if pt_in_rect(mx, my, it.rect) {
+            return it.index;
+        }
+    }
+    let mut best_idx = fallback;
+    let mut best_dist = f32::MAX;
+    for it in items {
+        let cx = (it.rect.left + it.rect.right) * 0.5;
+        let cy = (it.rect.top + it.rect.bottom) * 0.5;
+        let dx = mx - cx;
+        let dy = my - cy;
+        let d2 = dx * dx + dy * dy;
+        if d2 < best_dist {
+            best_dist = d2;
+            best_idx = it.index;
+        }
+    }
+    best_idx
 }
 
 #[cfg(test)]
@@ -6085,5 +6437,33 @@ mod tests {
         let small = compute_star_modal_rect(360.0, 320.0);
         assert!(small.left >= 12.0 && small.right <= 360.0 - 12.0);
         assert!(small.top >= 12.0 && small.bottom <= 320.0 - 12.0);
+    }
+
+    #[test]
+    fn wallpaper_drag_reorder_and_target_hit_work_in_grid_and_list() {
+        let mut lib = vec![
+            "a.mp4".to_string(),
+            "b.mp4".to_string(),
+            "c.mp4".to_string(),
+            "d.mp4".to_string(),
+        ];
+        assert!(reorder_library_item(&mut lib, 0, 2));
+        assert_eq!(lib, vec!["b.mp4", "c.mp4", "a.mp4", "d.mp4"]);
+        assert!(reorder_library_item(&mut lib, 3, 1));
+        assert_eq!(lib, vec!["b.mp4", "d.mp4", "c.mp4", "a.mp4"]);
+        assert!(!reorder_library_item(&mut lib, 1, 1));
+        assert!(!reorder_library_item(&mut lib, 9, 0));
+
+        // 2x2 Grid layout hit & nearest-center fallback
+        let grid = vec![
+            LibraryItemGeom { index: 0, path: "a".into(), rect: rect(10.0, 100.0, 190.0, 200.0) },
+            LibraryItemGeom { index: 1, path: "b".into(), rect: rect(200.0, 100.0, 380.0, 200.0) },
+            LibraryItemGeom { index: 2, path: "c".into(), rect: rect(10.0, 210.0, 190.0, 310.0) },
+            LibraryItemGeom { index: 3, path: "d".into(), rect: rect(200.0, 210.0, 380.0, 310.0) },
+        ];
+        assert_eq!(compute_drag_target_index(&grid, 250.0, 150.0, 0), 1);
+        assert_eq!(compute_drag_target_index(&grid, 50.0, 260.0, 0), 2);
+        // Pointer in gap between (0) and (2) picks closest center
+        assert_eq!(compute_drag_target_index(&grid, 100.0, 206.0, 0), 2);
     }
 }
