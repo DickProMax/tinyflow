@@ -2,7 +2,7 @@
 name = "tinyflow"
 version = "1.1.0-beta.7"
 edition = "2021"
-description = "Ultra-low-power, zero-external-dependency Windows 11 live video wallpaper engine in Rust"
+description = "Lightweight single-monitor live video wallpaper engine for Windows 11 written in Rust using native Win32, Media Foundation, and DirectComposition APIs"
 license = "MIT"
 
 [dependencies]
