@@ -378,12 +378,6 @@ impl DirectCompPresenter {
         self.pending_fade_in = true;
     }
 
-    /// Cancels any pending fade-in (used when waking at Frame 0 over a pixel-identical synced
-    /// static wallpaper or resuming directly over a frozen pause frame).
-    pub fn cancel_fade_in(&mut self) {
-        self.pending_fade_in = false;
-    }
-
     /// Drops all swapchain / video processor / shader GPU buffers (used during Hibernate).
     pub fn release_surfaces(&mut self, gpu: &GpuContext) {
         self.decode_sc = None;

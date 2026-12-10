@@ -87,7 +87,7 @@ impl Drop for HighResPacer {
 }
 
 use crate::config::ScaleMode;
-use super::decoder::{format_decode_error, DecodedFrame, VideoDecoder};
+use super::decoder::{format_decode_error, VideoDecoder};
 use super::gpu::GpuContext;
 use super::presenter::DirectCompPresenter;
 use super::{PlaybackState, RenderPath};
@@ -125,7 +125,6 @@ struct WorkerControl {
     scale_mode: ScaleMode,
     cover_offset_x: u8,
     dim_percent: u8,
-    sync_static_wallpaper: bool,
     desired_state: PlaybackState,
     fps_cap: u32,
     speed_percent: u32,
@@ -158,7 +157,6 @@ impl MonitorPlayer {
         scale_mode: ScaleMode,
         cover_offset_x: u8,
         dim_percent: u8,
-        sync_static_wallpaper: bool,
         initial_state: PlaybackState,
         fps_cap: u32,
         speed_percent: u32,
@@ -170,7 +168,6 @@ impl MonitorPlayer {
                 scale_mode,
                 cover_offset_x: cover_offset_x.min(100),
                 dim_percent,
-                sync_static_wallpaper,
                 desired_state: initial_state,
                 fps_cap,
                 speed_percent: speed_percent.clamp(25, 200),
@@ -238,7 +235,6 @@ impl MonitorPlayer {
         scale_mode: ScaleMode,
         cover_offset_x: u8,
         dim_percent: u8,
-        sync_static_wallpaper: bool,
         fps_cap: u32,
         speed_percent: u32,
         dst_w: u32,
@@ -254,7 +250,6 @@ impl MonitorPlayer {
                 || guard.scale_mode != scale_mode
                 || guard.cover_offset_x != new_offset
                 || guard.dim_percent != dim_percent
-                || guard.sync_static_wallpaper != sync_static_wallpaper
                 || guard.fps_cap != fps_cap
                 || guard.speed_percent != new_speed
                 || guard.dst_w != new_w
@@ -264,7 +259,6 @@ impl MonitorPlayer {
                 guard.scale_mode = scale_mode;
                 guard.cover_offset_x = new_offset;
                 guard.dim_percent = dim_percent;
-                guard.sync_static_wallpaper = sync_static_wallpaper;
                 guard.fps_cap = fps_cap;
                 guard.speed_percent = new_speed;
                 guard.dst_w = new_w;
@@ -364,16 +358,13 @@ fn run_worker_loop(
 
     let mut decoder: Option<VideoDecoder> = None;
     let mut opened_path = String::new();
-    let mut last_played_path = String::new();
     let mut pause_evicted_pts: Option<(String, i64)> = None;
-    let mut pending_first_frame: Option<DecodedFrame> = None;
     let mut cached_video_meta: (u32, u32, bool) = (0, 0, false);
     let mut frames_since_open: u32 = 0;
     let mut post_open_cold_pages_trimmed = false;
     let mut next_frame_due = Instant::now();
     let mut is_first_frame = true;
     let mut last_frame_pts_hns: Option<i64> = None;
-    let mut out_of_order_drops: u32 = 0;
     let mut fps_window_start = Instant::now();
     let mut fps_frames = 0u32;
     let mut measured_fps = 0.0f32;
@@ -401,11 +392,9 @@ fn run_worker_loop(
 
                 match effective_state {
                     PlaybackState::NoVideo | PlaybackState::Hibernated => {
-                        let had_resources = decoder.is_some()
-                            || pending_first_frame.is_some()
-                            || presenter.active_path() != RenderPath::Idle;
+                        let had_resources =
+                            decoder.is_some() || presenter.active_path() != RenderPath::Idle;
                         if had_resources {
-                            pending_first_frame = None;
                             decoder = None;
                             opened_path.clear();
                             pause_evicted_pts = None;
@@ -414,7 +403,6 @@ fn run_worker_loop(
                         }
                         last_tele_sig = None;
                         last_frame_pts_hns = None;
-                        out_of_order_drops = 0;
                         is_first_frame = true;
                         dwm_poll_counter = 0;
                         cached_dwm_timing = None;
@@ -434,8 +422,6 @@ fn run_worker_loop(
                     }
                     PlaybackState::Paused => {
                         measured_fps = 0.0;
-                        pending_first_frame = None;
-                        out_of_order_drops = 0;
                         if let Some(ref d) = decoder {
                             cached_video_meta = (d.width, d.height, d.last_hw_decode);
                         }
@@ -516,13 +502,11 @@ fn run_worker_loop(
 
         if decoder.is_none() || opened_path != cfg.video_path {
             let had_prev_decoder = decoder.is_some();
-            pending_first_frame = None;
             decoder = None;
             opened_path.clear();
             failed_path.clear();
             frame_skip_accum = 0.0;
             last_frame_pts_hns = None;
-            out_of_order_drops = 0;
             is_first_frame = true;
             dwm_poll_counter = 0;
             cached_dwm_timing = None;
@@ -539,30 +523,13 @@ fn run_worker_loop(
                 Ok(mut dec) => {
                     if let Some(pts) = resume_same_paused {
                         if pts > 0 {
-                            pending_first_frame = dec
-                                .seek_to_pts_accurate(&gpu, pts, Duration::from_millis(250))
-                                .ok()
-                                .flatten();
+                            let _ = dec.seek_to_pts(pts);
                         }
-                        // Resuming directly over the frozen pause frame: never fade in from 0%.
-                        presenter.cancel_fade_in();
                     } else {
-                        // When waking from Hibernate / Deep Sleep with `sync_static_wallpaper` enabled,
-                        // Windows already shows pixel-identical Frame 0 (`static_fallback.bmp`), so
-                        // instant 100% takeover eliminates 250ms double-exposure ghosting on motion.
-                        let seamless_static_wake = cfg.sync_static_wallpaper
-                            && !had_prev_decoder
-                            && (last_played_path.is_empty()
-                                || last_played_path == cfg.video_path);
-                        if seamless_static_wake {
-                            presenter.cancel_fade_in();
-                        } else {
-                            presenter.request_fade_in();
-                        }
+                        presenter.request_fade_in();
                     }
                     cached_video_meta = (dec.width, dec.height, dec.last_hw_decode);
                     opened_path = cfg.video_path.clone();
-                    last_played_path = cfg.video_path.clone();
                     decoder = Some(dec);
                     frames_since_open = 0;
                     post_open_cold_pages_trimmed = false;
@@ -607,80 +574,66 @@ fn run_worker_loop(
         // 1) PRE-DECODE NEXT FRAME BEFORE SLEEPING:
         // Hides 4K/5K demux, keyframe decode, and EOF seek latency inside the inter-frame
         // wait window so `present()` fires at the exact due timestamp with near-zero jitter.
-        let frame = if let Some(prefetched) = pending_first_frame.take() {
-            prefetched
-        } else {
-            let ratio = (native_fps / target_fps).max(1.0);
-            frame_skip_accum += ratio - 1.0;
-            let frames_to_skip = frame_skip_accum.floor() as u32;
-            if frames_to_skip > 0 {
-                frame_skip_accum -= frames_to_skip as f32;
-                for _ in 0..frames_to_skip.min(4) {
-                    let _ = dec.skip_one_frame();
-                }
+        let ratio = (native_fps / target_fps).max(1.0);
+        frame_skip_accum += ratio - 1.0;
+        let frames_to_skip = frame_skip_accum.floor() as u32;
+        if frames_to_skip > 0 {
+            frame_skip_accum -= frames_to_skip as f32;
+            for _ in 0..frames_to_skip.min(4) {
+                let _ = dec.skip_one_frame();
             }
+        }
 
-            let decoded = dec.read_next_frame(&gpu);
-            match decoded {
-                Ok(Some(f)) => f,
-                Ok(None) => {
-                    failed_path = opened_path.clone();
-                    continue;
-                }
-                Err(e) => {
-                    consecutive_errors += 1;
-                    if is_device_lost(&e) || gpu.is_device_lost() {
-                        if !notify_ctrl_hwnd.0.is_null() {
-                            unsafe {
-                                let _ = PostMessageW(
-                                    notify_ctrl_hwnd,
-                                    gpu_lost_msg,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                );
-                            }
+        let decoded = dec.read_next_frame(&gpu);
+        let frame = match decoded {
+            Ok(Some(f)) => f,
+            Ok(None) => {
+                failed_path = opened_path.clone();
+                continue;
+            }
+            Err(e) => {
+                consecutive_errors += 1;
+                if is_device_lost(&e) || gpu.is_device_lost() {
+                    if !notify_ctrl_hwnd.0.is_null() {
+                        unsafe {
+                            let _ = PostMessageW(
+                                notify_ctrl_hwnd,
+                                gpu_lost_msg,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
                         }
-                        break;
                     }
-                    if consecutive_errors >= 3 {
-                        // Corrupt or unreadable media file: stop retrying this path instead of
-                        // tearing down & rebuilding the healthy GPU device in an endless loop.
-                        failed_path = opened_path.clone();
-                        decoder = None;
-                        opened_path.clear();
-                        last_tele_sig = None;
-                        update_telemetry(
-                            &telemetry,
-                            PlaybackState::NoVideo,
-                            RenderPath::Idle,
-                            false,
-                            0.0,
-                            0,
-                            0,
-                            &failed_path,
-                            Some(format!("Decode error: {}", format_decode_error(&e))),
-                        );
-                        continue;
-                    }
+                    break;
+                }
+                if consecutive_errors >= 3 {
+                    // Corrupt or unreadable media file: stop retrying this path instead of
+                    // tearing down & rebuilding the healthy GPU device in an endless loop.
+                    failed_path = opened_path.clone();
                     decoder = None;
-                    thread::sleep(Duration::from_millis(200));
+                    opened_path.clear();
+                    last_tele_sig = None;
+                    update_telemetry(
+                        &telemetry,
+                        PlaybackState::NoVideo,
+                        RenderPath::Idle,
+                        false,
+                        0.0,
+                        0,
+                        0,
+                        &failed_path,
+                        Some(format!("Decode error: {}", format_decode_error(&e))),
+                    );
                     continue;
                 }
+                decoder = None;
+                thread::sleep(Duration::from_millis(200));
+                continue;
             }
         };
 
         let hit_eof = dec.take_eof_reached();
         let frame_ts_hns = frame.timestamp_hns;
-        if should_drop_out_of_order_frame(
-            last_frame_pts_hns,
-            frame_ts_hns,
-            hit_eof,
-            out_of_order_drops,
-        ) {
-            out_of_order_drops += 1;
-            continue;
-        }
-        out_of_order_drops = 0;
         let frame_is_hw = frame.is_hw_decode;
         let frame_disp_w = frame.display_width;
         let frame_disp_h = frame.display_height;
@@ -1027,21 +980,6 @@ fn compute_vblank_phase_nudge_ns(
     (-(err_ns * 35 / 100)).clamp(-max_nudge_ns, max_nudge_ns)
 }
 
-/// Guards against out-of-order backward PTS jumps (e.g. cold-start/post-seek B-frame hiccups
-/// on exotic GPU drivers). Never drops after a legitimate EOF loop, and caps consecutive drops
-/// at 8 so broken files with non-monotonic timestamps never stall playback.
-fn should_drop_out_of_order_frame(
-    prev_pts_hns: Option<i64>,
-    cur_pts_hns: i64,
-    hit_eof: bool,
-    consecutive_drops: u32,
-) -> bool {
-    if hit_eof || consecutive_drops >= 8 {
-        return false;
-    }
-    matches!(prev_pts_hns, Some(prev) if cur_pts_hns < prev)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn update_telemetry(
     telemetry: &Arc<RwLock<WorkerTelemetry>>,
@@ -1141,22 +1079,5 @@ mod tests {
             24.0,
         );
         assert_eq!(nudge_24, 0);
-    }
-
-    #[test]
-    fn out_of_order_pts_guard_drops_backward_twitch_but_allows_eof_and_cap() {
-        // Normal monotonic advance or first frame is never dropped
-        assert!(!should_drop_out_of_order_frame(None, 0, false, 0));
-        assert!(!should_drop_out_of_order_frame(Some(333_333), 666_666, false, 0));
-        assert!(!should_drop_out_of_order_frame(Some(333_333), 333_333, false, 0));
-
-        // Backward PTS jump mid-stream (e.g. B-frame reorder hiccup) is dropped
-        assert!(should_drop_out_of_order_frame(Some(1_000_000), 333_333, false, 0));
-
-        // Legitimate EOF loop wrap from 25s -> 0s is allowed
-        assert!(!should_drop_out_of_order_frame(Some(250_000_000), 0, true, 0));
-
-        // Broken timestamps cannot infinite-loop once consecutive drop cap (8) is reached
-        assert!(!should_drop_out_of_order_frame(Some(1_000_000), 333_333, false, 8));
     }
 }
