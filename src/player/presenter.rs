@@ -26,6 +26,7 @@ use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateSurfaceHandle, IDCompositionEffectGroup, IDCompositionScaleTransform,
     IDCompositionSurface, IDCompositionTarget, IDCompositionVisual,
 };
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED,
     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -329,6 +330,21 @@ impl DirectCompPresenter {
         self.decode_sc.is_some()
     }
 
+    /// Flushes DirectComposition and waits for the next DWM VSync pass so a newly presented
+    /// freeze or resume surface is guaranteed composited on screen before tearing down decoders.
+    pub fn wait_for_vsync_commit(&self, gpu: &GpuContext) {
+        unsafe {
+            let _ = gpu.dcomp.Commit();
+            let _ = DwmFlush();
+        }
+    }
+
+    /// Cancels a pending fade-in when seamlessly resuming live decoding on top of an already
+    /// visible frozen frame of the same wallpaper.
+    pub fn cancel_pending_fade_in(&mut self) {
+        self.pending_fade_in = false;
+    }
+
     /// Seamlessly transfers the currently visible frame off the decoder's 16-20 slice DPB texture
     /// array onto a standalone 2-buffer composition swapchain so `VideoDecoder` can be dropped
     /// during `Paused` state with zero visual flash and 90%+ decode RAM/VRAM reclaimed!
@@ -350,6 +366,10 @@ impl DirectCompPresenter {
                     if !done_on_rebuild {
                         let _ = self.flip_active_swapchain();
                     }
+                    unsafe {
+                        gpu.context.Flush();
+                    }
+                    self.wait_for_vsync_commit(gpu);
                     self.active_path = RenderPath::Nv12DirectMpo;
                     return;
                 }
@@ -359,6 +379,10 @@ impl DirectCompPresenter {
                     if !done_on_rebuild {
                         let _ = self.flip_active_swapchain();
                     }
+                    unsafe {
+                        gpu.context.Flush();
+                    }
+                    self.wait_for_vsync_commit(gpu);
                     self.active_path = RenderPath::VideoProcessorBlt;
                     return;
                 }
@@ -367,6 +391,10 @@ impl DirectCompPresenter {
                 if !done_on_rebuild {
                     let _ = self.flip_active_swapchain();
                 }
+                unsafe {
+                    gpu.context.Flush();
+                }
+                self.wait_for_vsync_commit(gpu);
                 self.active_path = RenderPath::UniversalShaderBlt;
             }
         }

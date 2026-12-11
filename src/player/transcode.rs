@@ -1256,6 +1256,7 @@ pub fn strip_resolution_suffix(stem: &str) -> &str {
 
 /// Returns `true` if `path` is a TinyFlow-generated copy (`_orig`, `_2k`, `_1080p`, `_720p`, `_eco`, `_copy`).
 /// Built-in default wallpaper (`TinyFlow_Sunset_Waves_2K.mp4`) and plain `<name>.mp4` files are NOT copies.
+#[cfg(test)]
 pub fn is_compressed_copy_path(path: &Path) -> bool {
     if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
         if fname.eq_ignore_ascii_case(crate::config::DEFAULT_WALLPAPER_FILENAME) {
