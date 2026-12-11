@@ -60,9 +60,15 @@ use crate::install::{
 use crate::ipc::{self, DaemonTelemetry};
 use crate::monitor::occlusion::enumerate_running_window_apps;
 use crate::tray::{pick_executable_name, pick_video_files};
+use metrics::{
+    CONTENT_MAX_W, DEFAULT_H_DIP, DEFAULT_W_DIP, H_CTRL, H_STATUS, MIN_H_DIP, MIN_W_DIP,
+    NAV_COLLAPSE_BELOW, NAV_ITEM_H, NAV_W, NAV_W_COMPACT, PAGE_PAD_TOP, PAGE_PAD_X, R_CTRL,
+    R_INNER, SP_1, SP_2, SP_3, SP_4,
+};
 use renderer::D2DRenderer;
 use theme::{apply_win11_mica, rgba, ThemePalette};
 use thumbnails::{ThumbnailLoader, WM_THUMBNAIL_READY};
+use widgets::ButtonKind;
 
 const SETTINGS_CLASS: PCWSTR = w!("TinyFlowSettingsWindow");
 const BRAND_ICON_KEY: &str = "__tinyflow_brand_icon__";
@@ -73,24 +79,18 @@ const WM_TELEMETRY_READY: u32 = WM_APP + 43;
 const WM_INSTALL_DONE: u32 = WM_APP + 44;
 const WM_DELETE_DONE: u32 = WM_APP + 45;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
-const DEFAULT_W_DIP: i32 = 620;
-const DEFAULT_H_DIP: i32 = 512;
-const MIN_W_DIP: i32 = 580;
-const MIN_H_DIP: i32 = 430;
-const HEADER_H: f32 = 44.0;
-const STATUS_BAR_H: f32 = 26.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Tab {
     Wallpapers,
-    EcoPlayback,
-    SystemDiag,
+    Playback,
+    Power,
+    System,
 }
 
 #[derive(Debug, Clone)]
 pub(super) enum Action {
     SelectTab(Tab),
-    CycleLanguage,
     SetLanguage(LanguageSetting),
     SetUiTheme(UiThemeStyle),
     SetUiLayout(UiLayout),
@@ -469,7 +469,7 @@ pub fn run_settings_window(auto_start_daemon: bool) {
             delete_rx: None,
             tracking_mouse_leave: false,
             last_hover_idx: None,
-            body_bounds: (HEADER_H, DEFAULT_H_DIP as f32 - STATUS_BAR_H),
+            body_bounds: (0.0, DEFAULT_H_DIP as f32 - H_STATUS),
             scrollbar: None,
             dragging_scrollbar: false,
             drag_grab_offset: 0.0,
@@ -1388,21 +1388,11 @@ impl SettingsApp {
                     self.tab = tab;
                     self.scroll_y = 0.0;
                     self.toast = None;
-                    if tab == Tab::EcoPlayback {
+                    if tab == Tab::Power {
                         self.running_apps = enumerate_running_window_apps();
                     }
                     self.request_repaint();
                 }
-            }
-            Action::CycleLanguage => {
-                let next = match self.lang {
-                    Lang::Zh => LanguageSetting::Ja,
-                    Lang::Ja => LanguageSetting::En,
-                    Lang::En => LanguageSetting::Es,
-                    Lang::Es => LanguageSetting::Fr,
-                    Lang::Fr => LanguageSetting::Zh,
-                };
-                self.apply_language(next);
             }
             Action::SetLanguage(setting) => self.apply_language(setting),
             Action::SetUiTheme(style) => {
@@ -1868,10 +1858,11 @@ impl SettingsApp {
 
         let w = self.renderer.width_dip();
         let h = self.renderer.height_dip();
-        let body_top = HEADER_H;
-        let body_bottom = (h - STATUS_BAR_H).max(body_top + 80.0);
+        let body_top = 0.0f32;
+        let body_bottom = (h - H_STATUS).max(body_top + 80.0);
         let body_h = body_bottom - body_top;
         self.body_bounds = (body_top, body_bottom);
+        let nav_w = compute_nav_width(w);
 
         self.hits.clear();
         self.library_items.clear();
@@ -1879,14 +1870,14 @@ impl SettingsApp {
         self.cover_input_rect = None;
         self.renderer.begin_frame();
         self.renderer
-            .draw_ambient_flow_backdrop(w, h, HEADER_H, &self.palette);
+            .draw_ambient_flow_backdrop(w, h, nav_w, body_bottom, &self.palette);
 
-        self.draw_header(w);
-        let header_hit_count = self.hits.len();
+        self.draw_nav_rail(nav_w, body_bottom);
+        let shell_hit_count = self.hits.len();
 
         let clip = D2D_RECT_F {
-            left: 0.0,
-            top: body_top + 1.0,
+            left: nav_w + 1.0,
+            top: body_top,
             right: w,
             bottom: body_bottom,
         };
@@ -1897,23 +1888,67 @@ impl SettingsApp {
             );
         }
 
-        let pad_x = 14.0;
-        let content_w = (w - pad_x * 2.0).max(260.0);
-        let y_start = body_top + 9.0 - self.scroll_y;
+        let (content_x, content_w) = compute_content_area(w, nav_w);
+        let y_start = body_top + PAGE_PAD_TOP - self.scroll_y;
         let y_body = if self.optimizing {
-            self.draw_flow_progress_card(pad_x, y_start, content_w)
+            self.draw_flow_progress_card(content_x, y_start, content_w)
         } else {
             y_start
         };
+        let s = tr(self.lang);
         let end_y = match self.tab {
-            Tab::Wallpapers => self.draw_wallpapers_page(pad_x, y_body, content_w),
-            Tab::EcoPlayback => self.draw_eco_playback_page(pad_x, y_body, content_w),
-            Tab::SystemDiag => self.draw_system_diag_page(pad_x, y_body, content_w),
+            Tab::Wallpapers => {
+                let y_p = self.draw_page_header(
+                    content_x,
+                    y_body,
+                    content_w,
+                    s.tab_wallpapers,
+                    None,
+                );
+                self.draw_wallpapers_page(content_x, y_p, content_w)
+            }
+            Tab::Playback => {
+                let y_p = self.draw_page_header(
+                    content_x,
+                    y_body,
+                    content_w,
+                    s.tab_playback,
+                    None,
+                );
+                self.draw_playback_page_legacy(content_x, y_p, content_w)
+            }
+            Tab::Power => {
+                let y_p = self.draw_page_header(
+                    content_x,
+                    y_body,
+                    content_w,
+                    s.tab_power,
+                    None,
+                );
+                self.draw_power_page_legacy(content_x, y_p, content_w)
+            }
+            Tab::System => {
+                let y_p = self.draw_page_header(
+                    content_x,
+                    y_body,
+                    content_w,
+                    s.tab_system,
+                    None,
+                );
+                self.draw_system_diag_page(content_x, y_p, content_w)
+            }
         };
 
-        // Clip all scrolled-body hit regions strictly to `[body_top + 1, body_bottom]` so invisible
-        // controls scrolled under the header or status bar can NEVER hijack clicks or hover state!
-        clip_hit_regions_to_viewport(&mut self.hits, header_hit_count, body_top + 1.0, body_bottom);
+        // Clip all scrolled-body hit regions strictly to `[nav_w + 1, body_top]..[w, body_bottom]`
+        // so invisible controls scrolled under the nav rail or status bar never hijack shell clicks!
+        clip_hit_regions_to_viewport(
+            &mut self.hits,
+            shell_hit_count,
+            nav_w + 1.0,
+            body_top,
+            w,
+            body_bottom,
+        );
 
         let total_h = (end_y - y_start) + 20.0;
         self.max_scroll = (total_h - body_h).max(0.0);
@@ -2134,145 +2169,297 @@ impl SettingsApp {
         y + card_h + 8.0
     }
 
-    fn draw_header(&mut self, w: f32) {
+    fn draw_nav_rail(&mut self, nav_w: f32, rail_bottom: f32) {
         let p = self.palette;
         let s = tr(self.lang);
+        let expanded = nav_w >= NAV_W;
 
-        // Left: brand icon (+ subtle ambient halo on prism themes) + title + version pill
-        if p.ambient_waves {
-            self.renderer.fill_circle(
-                25.0,
-                HEADER_H * 0.5,
-                13.0,
-                D2D1_COLOR_F {
-                    a: if p.dark { 0.14 } else { 0.11 },
-                    ..p.accent_end
-                },
+        // 1. Brand area (56px)
+        if expanded {
+            if p.ambient_waves {
+                self.renderer.fill_circle(
+                    28.0,
+                    26.0,
+                    15.0,
+                    D2D1_COLOR_F {
+                        a: if p.dark { 0.14 } else { 0.10 },
+                        ..p.accent_end
+                    },
+                );
+            }
+            let logo_rc = rect(16.0, 14.0, 40.0, 38.0);
+            if !self.renderer.draw_bitmap_fit(BRAND_ICON_KEY, logo_rc) {
+                self.renderer.fill_circle(28.0, 26.0, 7.0, p.accent);
+            }
+            self.renderer.draw_text(
+                "TinyFlow",
+                rect(48.0, 9.0, nav_w - 10.0, 29.0),
+                &self.renderer.font_title,
+                p.text_primary,
+                false,
+                false,
+                true,
             );
+            let ver_lbl = format!("v{}", APP_VERSION);
+            let ver_w = (estimate_text_width_dip(&ver_lbl) + 12.0).clamp(46.0, nav_w - 58.0);
+            let ver_rc = rect(48.0, 31.0, 48.0 + ver_w, 48.0);
+            self.renderer.fill_round_rect(ver_rc, R_INNER, p.mint_soft);
+            self.renderer.draw_text(
+                &ver_lbl,
+                ver_rc,
+                &self.renderer.font_caption,
+                p.mint_text,
+                true,
+                false,
+                true,
+            );
+        } else {
+            let cx = nav_w * 0.5;
+            let logo_rc = rect(cx - 12.0, 16.0, cx + 12.0, 40.0);
+            if !self.renderer.draw_bitmap_fit(BRAND_ICON_KEY, logo_rc) {
+                self.renderer.fill_circle(cx, 28.0, 7.0, p.accent);
+            }
         }
-        let logo_rc = rect(14.0, 11.0, 36.0, 33.0);
-        if !self.renderer.draw_bitmap_fit(BRAND_ICON_KEY, logo_rc) {
-            self.renderer
-                .fill_circle(25.0, HEADER_H * 0.5, 6.5, p.accent);
-        }
-        self.renderer.draw_text(
-            "TinyFlow",
-            rect(42.0, 0.0, 118.0, HEADER_H),
-            &self.renderer.font_title,
-            p.text_primary,
-            false,
-            false,
-            true,
-        );
-        let ver_rc = rect(116.0, 13.0, 158.0, 31.0);
-        self.renderer.fill_round_rect(ver_rc, 6.0, p.mint_soft);
-        self.renderer
-            .stroke_round_rect(ver_rc, 6.0, p.mint_border, 0.8);
-        self.renderer.draw_text(
-            &format!("v{}", APP_VERSION),
-            ver_rc,
-            &self.renderer.font_caption,
-            p.mint_text,
-            true,
-            false,
-            true,
-        );
 
-        // Center: frosted 3-tab Fluent pill switcher
-        let tabs = [
-            (Tab::Wallpapers, s.tab_wallpapers),
-            (Tab::EcoPlayback, s.tab_eco),
-            (Tab::SystemDiag, s.tab_system),
+        // 2. Navigation items (4 tabs)
+        let nav_items = [
+            (Tab::Wallpapers, "\u{E8B9}", s.tab_wallpapers),
+            (Tab::Playback, "\u{E768}", s.tab_playback),
+            (Tab::Power, "\u{E945}", s.tab_power),
+            (Tab::System, "\u{E713}", s.tab_system),
         ];
-        let tab_w = ((w - 340.0) / 3.0).clamp(76.0, 96.0);
-        let rail_w = tab_w * 3.0 + 6.0;
-        let rail_x = ((w - rail_w) * 0.5).clamp(162.0, (w - rail_w - 172.0).max(162.0));
-        let rail_rc = rect(rail_x, 6.5, rail_x + rail_w, HEADER_H - 6.5);
-        self.renderer
-            .fill_glass(rail_rc, 8.5, p.card_bg, p.glass_rim);
-        self.renderer
-            .stroke_round_rect(rail_rc, 8.5, p.card_border, 1.0);
-
-        for (i, (tab, label)) in tabs.iter().enumerate() {
-            let tx = rail_x + 3.0 + i as f32 * tab_w;
-            let trc = rect(tx, 8.5, tx + tab_w, HEADER_H - 8.5);
-            let active = self.tab == *tab;
-            let hov = pt_in_rect(self.mouse_x, self.mouse_y, trc);
+        let mut ny = 64.0f32;
+        for (tab, glyph, label) in nav_items {
+            let item_rc = rect(SP_2, ny, nav_w - SP_2, ny + NAV_ITEM_H);
+            let active = self.tab == tab;
+            let hov = pt_in_rect(self.mouse_x, self.mouse_y, item_rc);
 
             if active {
-                self.renderer.fill_round_rect_gradient(trc, 6.0, p.accent_start, p.accent_mid, p.accent_end);
+                let sel_bg = D2D1_COLOR_F {
+                    a: (p.nav_hover.a * 1.6).clamp(0.08, 0.28),
+                    ..p.nav_hover
+                };
+                self.renderer.fill_round_rect(item_rc, R_CTRL, sel_bg);
+                let cy = (item_rc.top + item_rc.bottom) * 0.5;
+                self.renderer.fill_round_rect_gradient(
+                    rect(item_rc.left + 2.0, cy - 8.0, item_rc.left + 5.0, cy + 8.0),
+                    1.5,
+                    p.accent_start,
+                    p.accent_mid,
+                    p.accent_end,
+                );
+            } else if hov {
+                self.renderer.fill_round_rect(item_rc, R_CTRL, p.nav_hover);
+            }
+
+            if expanded {
+                let icon_rc = rect(item_rc.left + 12.0, item_rc.top, item_rc.left + 32.0, item_rc.bottom);
                 self.renderer.draw_text(
-                    label,
-                    trc,
-                    &self.renderer.font_body_semi,
-                    p.accent_text,
+                    glyph,
+                    icon_rc,
+                    &self.renderer.font_icon,
+                    if active { p.accent } else { p.text_secondary },
                     true,
                     false,
                     true,
                 );
-            } else {
-                if hov {
-                    self.renderer.fill_round_rect(trc, 6.0, p.nav_hover);
-                }
+                let text_rc = rect(item_rc.left + 40.0, item_rc.top, item_rc.right - 8.0, item_rc.bottom);
                 self.renderer.draw_text(
                     label,
-                    trc,
-                    &self.renderer.font_body,
+                    text_rc,
+                    if active {
+                        &self.renderer.font_body_semi
+                    } else {
+                        &self.renderer.font_body
+                    },
                     p.text_primary,
+                    false,
+                    false,
+                    true,
+                );
+            } else {
+                self.renderer.draw_text(
+                    glyph,
+                    item_rc,
+                    &self.renderer.font_icon,
+                    if active { p.accent } else { p.text_secondary },
                     true,
                     false,
                     true,
                 );
             }
             self.hits.push(HitRegion {
-                rect: trc,
-                action: Action::SelectTab(*tab),
+                rect: item_rc,
+                action: Action::SelectTab(tab),
             });
+            ny += NAV_ITEM_H + SP_1;
         }
 
-        // Right: quick Language pill + Pause/Resume + Quit daemon
-        let quit_rc = rect(w - 52.0, 8.0, w - 12.0, HEADER_H - 8.0);
-        let pause_rc = rect(w - 122.0, 8.0, w - 58.0, HEADER_H - 8.0);
-        let lang_rc = rect(w - 166.0, 8.0, w - 128.0, HEADER_H - 8.0);
+        // 3. Bottom Engine Card
+        if expanded {
+            let card_h = 96.0;
+            let card_rc = rect(SP_2, (rail_bottom - SP_2 - card_h).max(ny + 8.0), nav_w - SP_2, rail_bottom - SP_2);
+            self.draw_card(card_rc);
+            let cx = card_rc.left + 10.0;
+            let cr = card_rc.right - 10.0;
 
-        let lang_code = match self.lang {
-            Lang::Zh => "中文",
-            Lang::Ja => "日本",
-            Lang::En => "EN",
-            Lang::Es => "ES",
-            Lang::Fr => "FR",
-        };
-        self.draw_button(lang_rc, lang_code, false, Action::CycleLanguage);
+            if let Some(ref t) = self.telemetry {
+                let (st, res_fps) = if let Some(ref m) = t.primary {
+                    (
+                        m.state.as_str(),
+                        format!("{}×{} · {:.0}fps", m.width, m.height, m.fps),
+                    )
+                } else {
+                    ("Idle", "—".to_string())
+                };
+                let dot_col = state_color(&p, st);
+                self.renderer.fill_circle(
+                    cx + 5.0,
+                    card_rc.top + 19.0,
+                    6.0,
+                    D2D1_COLOR_F { a: 0.22, ..dot_col },
+                );
+                self.renderer.fill_circle(cx + 5.0, card_rc.top + 19.0, 3.5, dot_col);
+                self.renderer.draw_text(
+                    st,
+                    rect(cx + 15.0, card_rc.top + 10.0, cr, card_rc.top + 28.0),
+                    &self.renderer.font_body_semi,
+                    p.text_primary,
+                    false,
+                    false,
+                    true,
+                );
+                self.renderer.draw_text(
+                    &res_fps,
+                    rect(cx, card_rc.top + 30.0, cr, card_rc.top + 48.0),
+                    &self.renderer.font_small,
+                    p.text_secondary,
+                    false,
+                    false,
+                    true,
+                );
 
-        if self.telemetry.is_none() {
-            self.draw_button(pause_rc, s.btn_start_engine, true, Action::StartDaemon);
-        } else {
-            let pause_lbl = if self.config.manual_paused {
-                s.btn_resume
+                let btn_top = card_rc.bottom - 10.0 - H_CTRL;
+                let quit_rc = rect(cr - H_CTRL, btn_top, cr, card_rc.bottom - 10.0);
+                let pause_rc = rect(cx, btn_top, cr - H_CTRL - 6.0, card_rc.bottom - 10.0);
+                let (pause_icon, pause_lbl) = if self.config.manual_paused {
+                    ("\u{E768}", s.btn_resume)
+                } else {
+                    ("\u{E769}", s.btn_pause)
+                };
+                self.draw_button_v2(
+                    pause_rc,
+                    Some(pause_icon),
+                    pause_lbl,
+                    ButtonKind::Secondary,
+                    Action::ToggleManualPause,
+                );
+                self.draw_icon_button(quit_rc, "\u{E7E8}", true, Action::QuitDaemon);
             } else {
-                s.btn_pause
-            };
-            self.draw_button(pause_rc, pause_lbl, false, Action::ToggleManualPause);
+                self.renderer
+                    .fill_circle(cx + 5.0, card_rc.top + 19.0, 3.5, p.text_secondary);
+                self.renderer.draw_text(
+                    s.lbl_nav_engine,
+                    rect(cx + 15.0, card_rc.top + 10.0, cr, card_rc.top + 28.0),
+                    &self.renderer.font_body_semi,
+                    p.text_secondary,
+                    false,
+                    false,
+                    true,
+                );
+                self.renderer.draw_text(
+                    "—",
+                    rect(cx, card_rc.top + 30.0, cr, card_rc.top + 48.0),
+                    &self.renderer.font_small,
+                    p.text_secondary,
+                    false,
+                    false,
+                    true,
+                );
+                let btn_top = card_rc.bottom - 10.0 - H_CTRL;
+                self.draw_button_v2(
+                    rect(cx, btn_top, cr, card_rc.bottom - 10.0),
+                    Some("\u{E768}"),
+                    s.btn_start_engine,
+                    ButtonKind::Primary,
+                    Action::StartDaemon,
+                );
+            }
+        } else {
+            let cx = nav_w * 0.5;
+            if let Some(ref t) = self.telemetry {
+                let st = t.primary.as_ref().map(|m| m.state.as_str()).unwrap_or("Idle");
+                let dot_col = state_color(&p, st);
+                self.renderer.fill_circle(
+                    cx,
+                    rail_bottom - 94.0,
+                    6.4,
+                    D2D1_COLOR_F { a: 0.24, ..dot_col },
+                );
+                self.renderer.fill_circle(cx, rail_bottom - 94.0, 3.6, dot_col);
+                let pause_glyph = if self.config.manual_paused {
+                    "\u{E768}"
+                } else {
+                    "\u{E769}"
+                };
+                self.draw_icon_button(
+                    rect(cx - 16.0, rail_bottom - 80.0, cx + 16.0, rail_bottom - 48.0),
+                    pause_glyph,
+                    false,
+                    Action::ToggleManualPause,
+                );
+                self.draw_icon_button(
+                    rect(cx - 16.0, rail_bottom - 42.0, cx + 16.0, rail_bottom - 10.0),
+                    "\u{E7E8}",
+                    true,
+                    Action::QuitDaemon,
+                );
+            } else {
+                self.renderer
+                    .fill_circle(cx, rail_bottom - 58.0, 3.6, p.text_secondary);
+                self.draw_icon_button(
+                    rect(cx - 16.0, rail_bottom - 44.0, cx + 16.0, rail_bottom - 12.0),
+                    "\u{E768}",
+                    false,
+                    Action::StartDaemon,
+                );
+            }
         }
+    }
 
-        let quit_hov = pt_in_rect(self.mouse_x, self.mouse_y, quit_rc);
-        if quit_hov {
-            self.renderer
-                .fill_round_rect(quit_rc, 6.0, rgba(248, 113, 113, 0.16));
-        }
+    fn draw_page_header(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        title: &str,
+        primary: Option<(&str, &str, ButtonKind, Action)>,
+    ) -> f32 {
+        let p = self.palette;
+        let hdr_h = 36.0;
+        let btn_w = primary
+            .as_ref()
+            .map(|(_, lbl, _, _)| (estimate_text_width_dip(lbl) + 42.0).clamp(108.0, 190.0))
+            .unwrap_or(0.0);
+        let title_right = if btn_w > 0.0 {
+            x + w - btn_w - SP_3
+        } else {
+            x + w
+        };
         self.renderer.draw_text(
-            s.btn_quit,
-            quit_rc,
-            &self.renderer.font_small,
-            if quit_hov { p.danger } else { p.text_secondary },
-            true,
+            title,
+            rect(x, y, title_right, y + hdr_h),
+            &self.renderer.font_display,
+            p.text_primary,
+            false,
             false,
             true,
         );
-        self.hits.push(HitRegion {
-            rect: quit_rc,
-            action: Action::QuitDaemon,
-        });
+        if let Some((icon, lbl, kind, act)) = primary {
+            let brc = rect(x + w - btn_w, y + 3.0, x + w, y + 3.0 + H_CTRL);
+            self.draw_button_v2(brc, Some(icon), lbl, kind, act);
+        }
+        y + hdr_h + SP_4
     }
 
     fn draw_wallpapers_page(&mut self, x: f32, mut y: f32, w: f32) -> f32 {
@@ -4266,7 +4453,7 @@ impl SettingsApp {
     }
 
     /// Playback, Color, Pacing, Occlusion, Anti-Flash, Battery, Playlist & App Rules.
-    fn draw_eco_playback_page(&mut self, x: f32, mut y: f32, w: f32) -> f32 {
+    fn draw_playback_page_legacy(&mut self, x: f32, mut y: f32, w: f32) -> f32 {
         let s = tr(self.lang);
         let row_h = 34.0;
 
@@ -4357,6 +4544,12 @@ impl SettingsApp {
             Action::SetDimPercent,
         );
         y += grp1_h + 7.0;
+        y
+    }
+
+    fn draw_power_page_legacy(&mut self, x: f32, mut y: f32, w: f32) -> f32 {
+        let s = tr(self.lang);
+        let row_h = 34.0;
 
         // Section 2: Battery & Playlist Group (4 rows)
         y = self.draw_section_label(x, y, w, s.sec_laptop_auto);
@@ -5247,8 +5440,8 @@ impl SettingsApp {
 
         let left = (ax - 18.0).clamp(12.0, (w - pop_w - 12.0).max(12.0));
         let mut top = ay + 13.0;
-        if top + pop_h > h - STATUS_BAR_H - 8.0 {
-            top = (ay - pop_h - 13.0).max(HEADER_H + 6.0);
+        if top + pop_h > h - H_STATUS - 8.0 {
+            top = (ay - pop_h - 13.0).max(8.0);
         }
         let pop_rc = rect(left, top, left + pop_w, top + pop_h);
 
@@ -5786,7 +5979,7 @@ impl SettingsApp {
     fn draw_status_bar(&self, w: f32, h: f32) {
         let p = self.palette;
         let s = tr(self.lang);
-        let top = h - STATUS_BAR_H;
+        let top = h - H_STATUS;
         self.renderer
             .fill_round_rect(rect(0.0, top, w, h), 0.0, p.status_bg);
         self.renderer.draw_gradient_line(
@@ -5802,56 +5995,73 @@ impl SettingsApp {
             1.0,
         );
 
-        let (dot_color, left_text) = if let Some(ref t) = self.telemetry {
-            let (st, path, fps) = t
-                .primary
-                .as_ref()
-                .map(|m| (m.state.as_str(), m.render_path.as_str(), m.fps))
-                .unwrap_or(("Idle", "Idle", 0.0));
-            (
-                state_color(&p, st),
-                format!(
-                    "{} · {} · {} · {:.0}fps · RAM {:.1}M · VRAM {:.0}M",
-                    st,
-                    short_gpu_name(&t.adapter_name),
-                    path,
-                    fps,
-                    t.working_set_mb,
-                    t.vram_mb
-                ),
-            )
+        let right_text = if let Some(ref t) = self.telemetry {
+            format!("RAM {:.0}M · VRAM {:.0}M", t.working_set_mb, t.vram_mb)
         } else {
-            (p.text_secondary, s.status_offline_bar.to_string())
+            String::new()
         };
-
-        // Luminous status orb (soft outer halo + crisp core)
-        self.renderer.fill_circle(
-            17.0,
-            top + STATUS_BAR_H * 0.5,
-            6.4,
-            D2D1_COLOR_F {
-                a: 0.24,
-                ..dot_color
-            },
-        );
-        self.renderer
-            .fill_circle(17.0, top + STATUS_BAR_H * 0.5, 3.6, dot_color);
-        self.renderer.draw_text(
-            &left_text,
-            rect(28.0, top, (w - 242.0).max(120.0), h),
-            &self.renderer.font_caption,
-            p.text_secondary,
-            false,
-            false,
-            true,
-        );
+        let right_w = if right_text.is_empty() {
+            0.0
+        } else {
+            estimate_text_width_dip(&right_text) + 24.0
+        };
+        let left_max = (w - right_w - 16.0).max(160.0);
 
         if let Some(ref toast) = self.toast {
+            self.renderer.fill_circle(
+                17.0,
+                top + H_STATUS * 0.5,
+                3.6,
+                p.mint_text,
+            );
             self.renderer.draw_text(
                 toast,
-                rect((w - 234.0).max(128.0), top, w - 14.0, h),
-                &self.renderer.font_caption,
+                rect(28.0, top, left_max, h),
+                &self.renderer.font_small,
                 p.mint_text,
+                false,
+                false,
+                true,
+            );
+        } else {
+            let (dot_color, left_text) = if let Some(ref t) = self.telemetry {
+                let (st, path, fps) = t
+                    .primary
+                    .as_ref()
+                    .map(|m| (m.state.as_str(), m.render_path.as_str(), m.fps))
+                    .unwrap_or(("Idle", "Idle", 0.0));
+                (
+                    state_color(&p, st),
+                    format!("{} · {} · {} · {:.0}fps", st, short_gpu_name(&t.adapter_name), path, fps),
+                )
+            } else {
+                (p.text_secondary, s.status_offline_bar.to_string())
+            };
+            self.renderer.fill_circle(
+                17.0,
+                top + H_STATUS * 0.5,
+                6.0,
+                D2D1_COLOR_F { a: 0.24, ..dot_color },
+            );
+            self.renderer
+                .fill_circle(17.0, top + H_STATUS * 0.5, 3.5, dot_color);
+            self.renderer.draw_text(
+                &left_text,
+                rect(28.0, top, left_max, h),
+                &self.renderer.font_small,
+                p.text_secondary,
+                false,
+                false,
+                true,
+            );
+        }
+
+        if !right_text.is_empty() {
+            self.renderer.draw_text(
+                &right_text,
+                rect(left_max + 8.0, top, w - SP_4, h),
+                &self.renderer.font_small,
+                p.text_secondary,
                 false,
                 true,
                 true,
@@ -5950,21 +6160,40 @@ pub(crate) fn popover_bg_color(p: &ThemePalette) -> D2D1_COLOR_F {
     }
 }
 
-/// Clips scrolled-body hit regions (`start_idx..`) strictly to `[vp_top, vp_bottom]` and removes
-/// any region scrolled completely outside the viewport so hidden controls cannot hijack header
-/// or status bar clicks.
+pub(super) fn compute_nav_width(win_w: f32) -> f32 {
+    if win_w < NAV_COLLAPSE_BELOW {
+        NAV_W_COMPACT
+    } else {
+        NAV_W
+    }
+}
+
+pub(super) fn compute_content_area(win_w: f32, nav_w: f32) -> (f32, f32) {
+    let avail = (win_w - nav_w - PAGE_PAD_X * 2.0).max(260.0);
+    let content_w = avail.min(CONTENT_MAX_W);
+    let content_x = nav_w + PAGE_PAD_X + ((avail - content_w) * 0.5).max(0.0);
+    (content_x, content_w)
+}
+
+/// Clips scrolled-body hit regions (`start_idx..`) strictly to `[vp_left, vp_top]..[vp_right, vp_bottom]`
+/// and removes any region scrolled completely outside the viewport so hidden controls cannot hijack
+/// left nav rail or bottom status bar clicks.
 fn clip_hit_regions_to_viewport(
     hits: &mut Vec<HitRegion>,
     start_idx: usize,
+    vp_left: f32,
     vp_top: f32,
+    vp_right: f32,
     vp_bottom: f32,
 ) {
     let mut i = start_idx;
     while i < hits.len() {
         let r = &mut hits[i].rect;
+        r.left = r.left.max(vp_left);
+        r.right = r.right.min(vp_right);
         r.top = r.top.max(vp_top);
         r.bottom = r.bottom.min(vp_bottom);
-        if r.bottom <= r.top {
+        if r.right <= r.left || r.bottom <= r.top {
             hits.remove(i);
         } else {
             i += 1;
@@ -6066,9 +6295,9 @@ fn compute_card_menu_rect(
         (anchor_x - menu_w).clamp(min_x, max_x)
     };
 
-    let min_y = HEADER_H + 4.0;
-    let max_y = (win_h - STATUS_BAR_H - menu_h - 6.0).max(min_y);
-    let top = if anchor_y + menu_h <= win_h - STATUS_BAR_H - 6.0 {
+    let min_y = 8.0;
+    let max_y = (win_h - H_STATUS - menu_h - 6.0).max(min_y);
+    let top = if anchor_y + menu_h <= win_h - H_STATUS - 6.0 {
         anchor_y.clamp(min_y, max_y)
     } else {
         (anchor_y - menu_h).clamp(min_y, max_y)
@@ -6728,8 +6957,9 @@ unsafe extern "system" fn settings_wnd_proc(
                 } else if ctrl {
                     let next_tab = match vk {
                         0x31 => Some(Tab::Wallpapers),
-                        0x32 => Some(Tab::EcoPlayback),
-                        0x33 => Some(Tab::SystemDiag),
+                        0x32 => Some(Tab::Playback),
+                        0x33 => Some(Tab::Power),
+                        0x34 => Some(Tab::System),
                         _ => None,
                     };
                     if let Some(t) = next_tab {
@@ -6740,7 +6970,7 @@ unsafe extern "system" fn settings_wnd_proc(
                             app.active_info = None;
                             app.card_menu = None;
                             app.toast = None;
-                            if t == Tab::EcoPlayback {
+                            if t == Tab::Power {
                                 app.running_apps = enumerate_running_window_apps();
                             }
                             app.request_repaint();
@@ -7009,50 +7239,65 @@ mod tests {
     }
 
     #[test]
-    fn clipped_body_hits_never_hijack_header_or_status_bar() {
+    fn clipped_body_hits_never_hijack_nav_rail_or_status_bar() {
+        let nav_w = NAV_W;
+        let vp_bottom = 580.0 - H_STATUS;
         let mut hits = vec![
-            // Header tab at y = 8..36
+            // Nav rail item at x = 8..176, y = 64..100
             HitRegion {
-                rect: rect(180.0, 8.0, 270.0, 36.0),
+                rect: rect(8.0, 64.0, 176.0, 100.0),
                 action: Action::SelectTab(Tab::Wallpapers),
             },
-            // Body card scrolled completely above header (y = -80..-10)
+            // Body card scrolled completely above viewport (y = -80..0)
             HitRegion {
-                rect: rect(160.0, -80.0, 290.0, 38.0),
+                rect: rect(200.0, -80.0, 340.0, 0.0),
                 action: Action::RemoveLibraryVideo("a.mp4".to_string()),
             },
-            // Body card partially overlapping header (y = 20..120)
+            // Body card overlapping nav rail on left (x = 120..300, y = 50..120)
             HitRegion {
-                rect: rect(160.0, 20.0, 290.0, 120.0),
+                rect: rect(120.0, 50.0, 300.0, 120.0),
                 action: Action::ApplyVideo("b.mp4".to_string()),
             },
-            // Body control scrolled below status bar (y = 490..540)
+            // Body control scrolled below status bar (y = 560..610)
             HitRegion {
-                rect: rect(100.0, 490.0, 300.0, 540.0),
+                rect: rect(200.0, 560.0, 400.0, 610.0),
                 action: Action::ApplyVideo("c.mp4".to_string()),
             },
         ];
 
-        clip_hit_regions_to_viewport(&mut hits, 1, HEADER_H + 1.0, 486.0);
+        clip_hit_regions_to_viewport(&mut hits, 1, nav_w + 1.0, 0.0, 820.0, vp_bottom);
 
-        // Clicking header at (200, 24) must hit the header tab, NOT the scrolled body items!
-        let header_hit = hits
+        // Clicking nav item at (140, 80) must hit the nav rail tab, NOT the overlapping body item!
+        let nav_hit = hits
             .iter()
             .rev()
-            .find(|h| pt_in_rect(200.0, 24.0, h.rect))
+            .find(|h| pt_in_rect(140.0, 80.0, h.rect))
             .map(|h| &h.action);
-        assert!(matches!(header_hit, Some(Action::SelectTab(Tab::Wallpapers))));
+        assert!(matches!(nav_hit, Some(Action::SelectTab(Tab::Wallpapers))));
 
-        // Clicking visible portion of card b at (200, 60) still hits card b.
+        // Clicking visible portion of card b at (240, 80) still hits card b.
         let body_hit = hits
             .iter()
             .rev()
-            .find(|h| pt_in_rect(200.0, 60.0, h.rect))
+            .find(|h| pt_in_rect(240.0, 80.0, h.rect))
             .map(|h| &h.action);
         assert!(matches!(body_hit, Some(Action::ApplyVideo(ref p)) if p == "b.mp4"));
 
-        // Clicking inside the status bar at (200, 500) must hit nothing.
-        assert!(hits.iter().rev().find(|h| pt_in_rect(200.0, 500.0, h.rect)).is_none());
+        // Clicking inside the status bar at (240, 566) must hit nothing.
+        assert!(hits.iter().rev().find(|h| pt_in_rect(240.0, 566.0, h.rect)).is_none());
+    }
+
+    #[test]
+    fn nav_rail_collapses_below_threshold_and_centers_wide_content() {
+        assert_eq!(compute_nav_width(600.0), NAV_W_COMPACT);
+        assert_eq!(compute_nav_width(719.0), NAV_W_COMPACT);
+        assert_eq!(compute_nav_width(720.0), NAV_W);
+        assert_eq!(compute_nav_width(820.0), NAV_W);
+
+        // 1280 DIP wide window centers 880 DIP content in remaining area
+        let (cx, cw) = compute_content_area(1280.0, NAV_W);
+        assert_eq!(cw, CONTENT_MAX_W);
+        assert!((cx - 292.0).abs() < 0.01);
     }
 
     #[test]
@@ -7134,10 +7379,10 @@ mod tests {
         assert_eq!(r1.right, 310.0);
         assert_eq!(r1.bottom, 300.0);
 
-        // Near bottom-right corner flips up-left and stays strictly inside header..status_bar.
+        // Near bottom-right corner flips up-left and stays strictly inside viewport..status_bar.
         let r2 = compute_card_menu_rect(590.0, 470.0, mw, mh, win_w, win_h);
         assert!(r2.left >= 8.0 && r2.right <= win_w - 8.0);
-        assert!(r2.top >= HEADER_H + 4.0 && r2.bottom <= win_h - STATUS_BAR_H - 6.0);
+        assert!(r2.top >= 8.0 && r2.bottom <= win_h - H_STATUS - 6.0);
         assert!(r2.left < 590.0 && r2.top < 470.0);
     }
 

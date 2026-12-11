@@ -31,6 +31,12 @@ pub(super) struct SegmentedRowLayout {
     pub seg_rects: Vec<D2D_RECT_F>,
 }
 
+pub(super) fn strip_legacy_icon_prefix(label: &str) -> &str {
+    label.trim_start_matches(|c: char| {
+        matches!(c, '+' | '⏸' | '▶' | '✎' | '✓') || c.is_whitespace()
+    })
+}
+
 pub(super) fn compute_segmented_widths(labels: &[&str]) -> Vec<f32> {
     labels
         .iter()
@@ -428,9 +434,10 @@ impl SettingsApp {
         };
 
         if let Some(glyph) = icon {
+            let clean_label = strip_legacy_icon_prefix(label);
             let icon_w = 16.0;
             let gap = 6.0;
-            let label_w = estimate_text_width_dip(label);
+            let label_w = estimate_text_width_dip(clean_label);
             let total_w = icon_w + gap + label_w;
             let bw = brc.right - brc.left;
             let start_x = brc.left + ((bw - total_w) * 0.5).max(8.0);
@@ -444,7 +451,7 @@ impl SettingsApp {
                 true,
             );
             self.renderer.draw_text(
-                label,
+                clean_label,
                 rect(start_x + icon_w + gap, brc.top, brc.right - 6.0, brc.bottom),
                 font,
                 text_col,
@@ -588,6 +595,7 @@ impl SettingsApp {
                 true,
             );
         } else if is_create {
+            let clean_label = strip_legacy_icon_prefix(label);
             if hov {
                 self.renderer.fill_round_rect(rc, radius, p.mint_soft);
             }
@@ -604,7 +612,7 @@ impl SettingsApp {
                 true,
             );
             self.renderer.draw_text(
-                label,
+                clean_label,
                 rect(rc.left + 22.0, rc.top, rc.right - 8.0, rc.bottom),
                 &self.renderer.font_small,
                 p.mint_text,
@@ -663,5 +671,15 @@ mod tests {
         assert!((tight.track_rect.left - 36.0).abs() < 0.01);
         assert!((tight.track_rect.right - 484.0).abs() < 0.01);
         assert_eq!(tight.seg_rects.len(), 7);
+    }
+
+    #[test]
+    fn strip_legacy_icon_prefix_removes_old_unicode_glyphs() {
+        assert_eq!(strip_legacy_icon_prefix("⏸ 暂停"), "暂停");
+        assert_eq!(strip_legacy_icon_prefix("▶ Resume"), "Resume");
+        assert_eq!(strip_legacy_icon_prefix("+ 新建分组"), "新建分组");
+        assert_eq!(strip_legacy_icon_prefix("✎ Edit Order"), "Edit Order");
+        assert_eq!(strip_legacy_icon_prefix("✓ Done"), "Done");
+        assert_eq!(strip_legacy_icon_prefix("Install"), "Install");
     }
 }

@@ -62,7 +62,6 @@ pub struct D2DRenderer {
     target_bmp: Option<ID2D1Bitmap1>,
     brush: ID2D1SolidColorBrush,
     dwrite: IDWriteFactory,
-    #[allow(dead_code)]
     pub font_display: IDWriteTextFormat,
     pub font_title: IDWriteTextFormat,
     pub font_heading: IDWriteTextFormat,
@@ -71,9 +70,7 @@ pub struct D2DRenderer {
     pub font_small: IDWriteTextFormat,
     pub font_tooltip: IDWriteTextFormat,
     pub font_caption: IDWriteTextFormat,
-    #[allow(dead_code)]
     pub font_icon: IDWriteTextFormat,
-    #[allow(dead_code)]
     pub font_icon_sm: IDWriteTextFormat,
     bitmaps: HashMap<String, ID2D1Bitmap1>,
     pub width_px: u32,
@@ -540,162 +537,111 @@ impl D2DRenderer {
         }
     }
 
-    /// Renders a subtle atmospheric backdrop cleanly over Windows 11 Mica.
-    /// For `Win11` native theme (`!p.ambient_waves`), draws pure stock Win11 frosted header + neutral hairline.
-    pub fn draw_ambient_flow_backdrop(&self, w: f32, h: f32, header_h: f32, p: &ThemePalette) {
-        if !p.ambient_waves {
-            unsafe {
-                self.brush.SetColor(&p.header_bg);
-                self.dc.FillRectangle(
-                    &D2D_RECT_F {
-                        left: 0.0,
-                        top: 0.0,
-                        right: w,
-                        bottom: header_h,
-                    },
-                    &self.brush,
-                );
-            }
-            self.draw_line(0.0, header_h, w, header_h, p.divider, 1.0);
-            return;
-        }
-
-        // 1. Ultra-soft top-to-bottom atmospheric wash (keeps Win11 Mica alive underneath)
-        let wash_h = (h * 0.48).clamp(160.0, 280.0);
-        let wash_stops = [
-            D2D1_GRADIENT_STOP {
-                position: 0.0,
-                color: p.bg_wash_top,
-            },
-            D2D1_GRADIENT_STOP {
-                position: 0.55,
-                color: p.bg_wash_mid,
-            },
-            D2D1_GRADIENT_STOP {
-                position: 1.0,
-                color: D2D1_COLOR_F {
-                    r: p.bg_wash_mid.r,
-                    g: p.bg_wash_mid.g,
-                    b: p.bg_wash_mid.b,
-                    a: 0.0,
+    /// Renders a subtle atmospheric backdrop cleanly over Windows 11 Mica and the left nav rail.
+    /// For `Win11` native theme (`!p.ambient_waves`), draws pure stock Win11 frosted nav rail + neutral hairline.
+    pub fn draw_ambient_flow_backdrop(
+        &self,
+        w: f32,
+        h: f32,
+        nav_w: f32,
+        rail_bottom: f32,
+        p: &ThemePalette,
+    ) {
+        if p.ambient_waves {
+            // 1. Ultra-soft top-to-bottom atmospheric wash (keeps Win11 Mica alive underneath)
+            let wash_h = (h * 0.44).clamp(140.0, 240.0);
+            let wash_stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: p.bg_wash_top,
                 },
-            },
-        ];
-        if let Some(grad) = self.make_linear_gradient(
-            D2D_POINT_2F { x: 0.0, y: 0.0 },
-            D2D_POINT_2F { x: w * 0.35, y: wash_h },
-            &wash_stops,
-        ) {
-            unsafe {
-                self.dc.FillRectangle(
-                    &D2D_RECT_F {
-                        left: 0.0,
-                        top: 0.0,
-                        right: w,
-                        bottom: wash_h,
+                D2D1_GRADIENT_STOP {
+                    position: 0.55,
+                    color: p.bg_wash_mid,
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: D2D1_COLOR_F {
+                        r: p.bg_wash_mid.r,
+                        g: p.bg_wash_mid.g,
+                        b: p.bg_wash_mid.b,
+                        a: 0.0,
                     },
-                    &grad,
-                );
+                },
+            ];
+            if let Some(grad) = self.make_linear_gradient(
+                D2D_POINT_2F { x: 0.0, y: 0.0 },
+                D2D_POINT_2F { x: w * 0.35, y: wash_h },
+                &wash_stops,
+            ) {
+                unsafe {
+                    self.dc.FillRectangle(
+                        &D2D_RECT_F {
+                            left: 0.0,
+                            top: 0.0,
+                            right: w,
+                            bottom: wash_h,
+                        },
+                        &grad,
+                    );
+                }
             }
+
+            // 2. Two whisper-subtle sweeping 3-stop chromatic S-wave ribbons across top edge
+            let wave_alpha_1 = if p.dark { 0.09 } else { 0.07 };
+            let wave_alpha_2 = if p.dark { 0.06 } else { 0.045 };
+            self.draw_ambient_wave_stroke(
+                w,
+                42.0,
+                20.0,
+                D2D1_COLOR_F {
+                    a: wave_alpha_1,
+                    ..p.accent_start
+                },
+                D2D1_COLOR_F {
+                    a: wave_alpha_1 * 1.15,
+                    ..p.accent_mid
+                },
+                D2D1_COLOR_F {
+                    a: wave_alpha_1 * 1.10,
+                    ..p.accent_end
+                },
+                18.0,
+            );
+            self.draw_ambient_wave_stroke(
+                w,
+                52.0,
+                34.0,
+                D2D1_COLOR_F {
+                    a: wave_alpha_2,
+                    ..p.mint_start
+                },
+                D2D1_COLOR_F {
+                    a: wave_alpha_2 * 1.10,
+                    ..p.mint_mid
+                },
+                D2D1_COLOR_F {
+                    a: wave_alpha_2,
+                    ..p.mint_end
+                },
+                10.0,
+            );
         }
 
-        // 2. Frosted header glass strip
+        // Left navigation rail frosted glass fill + vertical 1px divider
         unsafe {
             self.brush.SetColor(&p.header_bg);
             self.dc.FillRectangle(
                 &D2D_RECT_F {
                     left: 0.0,
                     top: 0.0,
-                    right: w,
-                    bottom: header_h,
+                    right: nav_w,
+                    bottom: rail_bottom,
                 },
                 &self.brush,
             );
         }
-
-        // 3. Two whisper-subtle sweeping 3-stop chromatic S-wave ribbons behind the header
-        let wave_alpha_1 = if p.dark { 0.095 } else { 0.075 };
-        let wave_alpha_2 = if p.dark { 0.065 } else { 0.05 };
-        self.draw_ambient_wave_stroke(
-            w,
-            header_h * 0.72,
-            header_h * 0.24,
-            D2D1_COLOR_F {
-                a: wave_alpha_1,
-                ..p.accent_start
-            },
-            D2D1_COLOR_F {
-                a: wave_alpha_1 * 1.15,
-                ..p.accent_mid
-            },
-            D2D1_COLOR_F {
-                a: wave_alpha_1 * 1.10,
-                ..p.accent_end
-            },
-            19.0,
-        );
-        self.draw_ambient_wave_stroke(
-            w,
-            header_h * 0.92,
-            header_h * 0.44,
-            D2D1_COLOR_F {
-                a: wave_alpha_2,
-                ..p.mint_start
-            },
-            D2D1_COLOR_F {
-                a: wave_alpha_2 * 1.10,
-                ..p.mint_mid
-            },
-            D2D1_COLOR_F {
-                a: wave_alpha_2,
-                ..p.mint_end
-            },
-            11.0,
-        );
-
-        // 4. Signature 3-stop luminous chromatic hairline under the header bar
-        let line_stops = [
-            D2D1_GRADIENT_STOP {
-                position: 0.0,
-                color: D2D1_COLOR_F {
-                    a: if p.dark { 0.62 } else { 0.48 },
-                    ..p.accent_start
-                },
-            },
-            D2D1_GRADIENT_STOP {
-                position: 0.28,
-                color: D2D1_COLOR_F {
-                    a: if p.dark { 0.56 } else { 0.44 },
-                    ..p.accent_mid
-                },
-            },
-            D2D1_GRADIENT_STOP {
-                position: 0.56,
-                color: D2D1_COLOR_F {
-                    a: if p.dark { 0.48 } else { 0.36 },
-                    ..p.accent_end
-                },
-            },
-            D2D1_GRADIENT_STOP {
-                position: 1.0,
-                color: p.divider,
-            },
-        ];
-        if let Some(grad) = self.make_linear_gradient(
-            D2D_POINT_2F { x: 0.0, y: header_h },
-            D2D_POINT_2F { x: w, y: header_h },
-            &line_stops,
-        ) {
-            unsafe {
-                self.dc.DrawLine(
-                    D2D_POINT_2F { x: 0.0, y: header_h },
-                    D2D_POINT_2F { x: w, y: header_h },
-                    &grad,
-                    1.25,
-                    None,
-                );
-            }
-        }
+        self.draw_line(nav_w, 0.0, nav_w, rail_bottom, p.divider, 1.0);
     }
 
     fn draw_ambient_wave_stroke(

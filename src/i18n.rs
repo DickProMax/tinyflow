@@ -95,14 +95,15 @@ pub fn lang_from_win32_langid(lang_id: u16) -> Lang {
 
 /// Complete localized string table for TinyFlow (5 languages, zero heap allocation).
 pub struct Strings {
-    // Tabs & Header
+    // Tabs & Nav Rail
     pub tab_wallpapers: &'static str,
-    pub tab_eco: &'static str,
+    pub tab_playback: &'static str,
+    pub tab_power: &'static str,
     pub tab_system: &'static str,
+    pub lbl_nav_engine: &'static str,
     pub btn_pause: &'static str,
     pub btn_resume: &'static str,
     pub btn_start_engine: &'static str,
-    pub btn_quit: &'static str,
 
     // Install banners & onboarding
     pub banner_downloads: &'static str,
@@ -319,12 +320,13 @@ pub fn tr(lang: Lang) -> &'static Strings {
 
 static STR_ZH: Strings = Strings {
     tab_wallpapers: "壁纸库",
-    tab_eco: "播放与节能",
-    tab_system: "系统与诊断",
+    tab_playback: "播放",
+    tab_power: "节能",
+    tab_system: "系统",
+    lbl_nav_engine: "引擎",
     btn_pause: "⏸ 暂停",
     btn_resume: "▶ 恢复",
     btn_start_engine: "▶ 启动引擎",
-    btn_quit: "退出",
 
     banner_downloads: "当前位于下载/临时目录 · 建议安装至本机目录以创建开始菜单快捷方式",
     banner_portable: "当前为便携运行模式 · 可安装至本机目录（自动注册开始菜单与系统卸载项，无需管理员权限）",
@@ -523,12 +525,13 @@ static STR_ZH: Strings = Strings {
 
 static STR_JA: Strings = Strings {
     tab_wallpapers: "壁紙",
-    tab_eco: "再生設定",
-    tab_system: "システム・診断",
+    tab_playback: "再生",
+    tab_power: "省電力",
+    tab_system: "システム",
+    lbl_nav_engine: "エンジン",
     btn_pause: "⏸ 一時停止",
     btn_resume: "▶ 再開",
     btn_start_engine: "▶ 壁紙起動",
-    btn_quit: "終了",
 
     banner_downloads: "ダウンロードフォルダで実行中 · 本機へインストールすると安定して動作します",
     banner_portable: "ポータブル実行中 · ワンクリックでスタートメニューと標準アンインストール登録",
@@ -727,12 +730,13 @@ static STR_JA: Strings = Strings {
 
 static STR_EN: Strings = Strings {
     tab_wallpapers: "Wallpapers",
-    tab_eco: "Playback",
-    tab_system: "System & Diag",
+    tab_playback: "Playback",
+    tab_power: "Power",
+    tab_system: "System",
+    lbl_nav_engine: "Engine",
     btn_pause: "⏸ Pause",
     btn_resume: "▶ Resume",
     btn_start_engine: "▶ Start",
-    btn_quit: "Quit",
 
     banner_downloads: "Running from Downloads/Temp · Install locally for Start Menu shortcuts & safe updates",
     banner_portable: "Portable mode · One-click install registers Start Menu & Windows Apps uninstaller (no admin)",
@@ -931,12 +935,13 @@ static STR_EN: Strings = Strings {
 
 static STR_ES: Strings = Strings {
     tab_wallpapers: "Fondos",
-    tab_eco: "Reproducción",
+    tab_playback: "Reproducción",
+    tab_power: "Energía",
     tab_system: "Sistema",
+    lbl_nav_engine: "Motor",
     btn_pause: "⏸ Pausa",
     btn_resume: "▶ Seguir",
     btn_start_engine: "▶ Iniciar",
-    btn_quit: "Salir",
 
     banner_downloads: "Ejecutando en Descargas · Instala en local para accesos del Menú Inicio",
     banner_portable: "Modo portátil · Instalación en 1 clic sin administrador (Menú Inicio + desinstalador)",
@@ -1135,12 +1140,13 @@ static STR_ES: Strings = Strings {
 
 static STR_FR: Strings = Strings {
     tab_wallpapers: "Fonds",
-    tab_eco: "Lecture",
+    tab_playback: "Lecture",
+    tab_power: "Énergie",
     tab_system: "Système",
+    lbl_nav_engine: "Moteur",
     btn_pause: "⏸ Pause",
     btn_resume: "▶ Lire",
     btn_start_engine: "▶ Lancer",
-    btn_quit: "Quitter",
 
     banner_downloads: "Lancé depuis Téléchargements · Installez en local pour le Menu Démarrer",
     banner_portable: "Mode portable · Installation en 1 clic sans admin (Menu Démarrer + désinstallation)",
