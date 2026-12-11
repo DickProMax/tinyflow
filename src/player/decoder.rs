@@ -374,43 +374,6 @@ impl VideoDecoder {
         Ok(())
     }
 
-    /// Seeks to `target_pts_hns` and fast-forwards past preceding IDR/B-frame preroll frames so
-    /// resuming from a pause freeze lands strictly forward at `>= target_pts_hns` without any
-    /// backward keyframe jump or B-frame twitch, bounded by frame count and wall-clock budget.
-    pub fn seek_and_preroll_forward(
-        &mut self,
-        gpu: &GpuContext,
-        target_pts_hns: i64,
-    ) -> Result<Option<DecodedFrame>> {
-        self.seek_to_pts(target_pts_hns)?;
-        let frame_dur_hns = (10_000_000.0 / self.native_fps.clamp(1.0, 240.0)).round() as i64;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(220);
-        const MAX_PREROLL_FRAMES: u32 = 120;
-
-        let mut last_valid: Option<DecodedFrame> = None;
-        for step in 0..MAX_PREROLL_FRAMES {
-            match self.read_next_frame_no_loop(gpu)? {
-                Some(frame) => {
-                    let reached = !should_drop_preroll_frame(
-                        frame.timestamp_hns,
-                        target_pts_hns,
-                        frame_dur_hns,
-                    );
-                    if reached || step + 1 >= MAX_PREROLL_FRAMES || std::time::Instant::now() >= deadline {
-                        return Ok(Some(frame));
-                    }
-                    last_valid = Some(frame);
-                }
-                None => {
-                    // Target was near EOF: wrap cleanly back to frame 0.
-                    let _ = self.seek_to_start();
-                    return Ok(last_valid);
-                }
-            }
-        }
-        Ok(last_valid)
-    }
-
     fn upload_software_nv12(
         &mut self,
         gpu: &GpuContext,
@@ -733,43 +696,5 @@ fn read_media_metrics(
             fps,
             color_space: cs,
         }
-    }
-}
-
-/// Returns `true` when a frame decoded immediately after `SetCurrentPosition(target_pts_hns)`
-/// belongs to the preceding IDR/GOP preroll and should be dropped to avoid a backward jump.
-pub(crate) fn should_drop_preroll_frame(
-    sample_pts_hns: i64,
-    target_pts_hns: i64,
-    frame_dur_hns: i64,
-) -> bool {
-    if target_pts_hns <= 0 {
-        return false;
-    }
-    let tolerance = (frame_dur_hns.max(1)) / 2;
-    sample_pts_hns < target_pts_hns.saturating_sub(tolerance)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn preroll_drops_earlier_gop_frames_and_accepts_forward_target_within_half_frame() {
-        let frame_30fps = 333_333; // ~33.3 ms in 100ns units
-        let target = 5_000_000; // 0.500 s
-
-        // Preceding IDR keyframe at 0.000s and intermediate frame at 0.400s -> dropped
-        assert!(should_drop_preroll_frame(0, target, frame_30fps));
-        assert!(should_drop_preroll_frame(4_000_000, target, frame_30fps));
-        assert!(should_drop_preroll_frame(4_666_666, target, frame_30fps));
-
-        // Within half-frame tolerance (0.484s) or strictly forward (>= 0.500s) -> accepted
-        assert!(!should_drop_preroll_frame(4_840_000, target, frame_30fps));
-        assert!(!should_drop_preroll_frame(5_000_000, target, frame_30fps));
-        assert!(!should_drop_preroll_frame(5_333_333, target, frame_30fps));
-
-        // Seeking to 0 never drops frames
-        assert!(!should_drop_preroll_frame(0, 0, frame_30fps));
     }
 }

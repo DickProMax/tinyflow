@@ -396,8 +396,6 @@ fn run_worker_loop(
     let mut post_open_cold_pages_trimmed = false;
     let mut next_frame_due = Instant::now();
     let mut is_first_frame = true;
-    let mut align_first_frame_vsync = false;
-    let mut prefetched_resume_frame: Option<super::decoder::DecodedFrame> = None;
     let mut last_frame_pts_hns: Option<i64> = None;
     let mut fps_window_start = Instant::now();
     let mut fps_frames = 0u32;
@@ -509,10 +507,6 @@ fn run_worker_loop(
                                                 Some(&freeze_frame),
                                             );
                                         }
-                                    } else {
-                                        // VSync-aligned freeze handshake: ensure the last presented
-                                        // frame is composited before evicting the decoder & buffers.
-                                        presenter.wait_for_vsync_commit(&gpu);
                                     }
                                     drop(dec);
                                     pause_evicted_pts =
@@ -529,10 +523,7 @@ fn run_worker_loop(
 
                         next_frame_due = Instant::now();
                         is_first_frame = true;
-                        align_first_frame_vsync = true;
-                        if decoder.is_none() {
-                            last_frame_pts_hns = None;
-                        }
+                        last_frame_pts_hns = None;
                         dwm_poll_counter = 0;
                         cached_dwm_timing = None;
                         fps_window_start = Instant::now();
@@ -580,17 +571,10 @@ fn run_worker_loop(
             match VideoDecoder::open(&cfg.video_path, &gpu) {
                 Ok(mut dec) => {
                     if let Some(pts) = resume_same_paused {
-                        presenter.cancel_pending_fade_in();
                         if pts > 0 {
-                            // Seek + forward PTS preroll so resume never jumps backward to an
-                            // earlier IDR keyframe or twitches on reordered B-frames.
-                            prefetched_resume_frame =
-                                dec.seek_and_preroll_forward(&gpu, pts).ok().flatten();
-                            align_first_frame_vsync = true;
+                            let _ = dec.seek_to_pts(pts);
                         }
                     } else {
-                        prefetched_resume_frame = None;
-                        align_first_frame_vsync = false;
                         presenter.request_fade_in();
                     }
                     cached_video_meta = (dec.width, dec.height, dec.last_hw_decode);
@@ -639,65 +623,61 @@ fn run_worker_loop(
         // 1) PRE-DECODE NEXT FRAME BEFORE SLEEPING:
         // Hides 4K/5K demux, keyframe decode, and EOF seek latency inside the inter-frame
         // wait window so `present()` fires at the exact due timestamp with near-zero jitter.
-        let frame = if let Some(prefetched) = prefetched_resume_frame.take() {
-            prefetched
-        } else {
-            let ratio = (native_fps / target_fps).max(1.0);
-            frame_skip_accum += ratio - 1.0;
-            let frames_to_skip = frame_skip_accum.floor() as u32;
-            if frames_to_skip > 0 {
-                frame_skip_accum -= frames_to_skip as f32;
-                for _ in 0..frames_to_skip.min(4) {
-                    let _ = dec.skip_one_frame();
-                }
+        let ratio = (native_fps / target_fps).max(1.0);
+        frame_skip_accum += ratio - 1.0;
+        let frames_to_skip = frame_skip_accum.floor() as u32;
+        if frames_to_skip > 0 {
+            frame_skip_accum -= frames_to_skip as f32;
+            for _ in 0..frames_to_skip.min(4) {
+                let _ = dec.skip_one_frame();
             }
+        }
 
-            let decoded = dec.read_next_frame(&gpu);
-            match decoded {
-                Ok(Some(f)) => f,
-                Ok(None) => {
-                    failed_path = opened_path.clone();
-                    continue;
-                }
-                Err(e) => {
-                    consecutive_errors += 1;
-                    if is_device_lost(&e) || gpu.is_device_lost() {
-                        if !notify_ctrl_hwnd.0.is_null() {
-                            unsafe {
-                                let _ = PostMessageW(
-                                    notify_ctrl_hwnd,
-                                    gpu_lost_msg,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                );
-                            }
+        let decoded = dec.read_next_frame(&gpu);
+        let frame = match decoded {
+            Ok(Some(f)) => f,
+            Ok(None) => {
+                failed_path = opened_path.clone();
+                continue;
+            }
+            Err(e) => {
+                consecutive_errors += 1;
+                if is_device_lost(&e) || gpu.is_device_lost() {
+                    if !notify_ctrl_hwnd.0.is_null() {
+                        unsafe {
+                            let _ = PostMessageW(
+                                notify_ctrl_hwnd,
+                                gpu_lost_msg,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
                         }
-                        break;
                     }
-                    if consecutive_errors >= 3 {
-                        // Corrupt or unreadable media file: stop retrying this path instead of
-                        // tearing down & rebuilding the healthy GPU device in an endless loop.
-                        failed_path = opened_path.clone();
-                        decoder = None;
-                        opened_path.clear();
-                        last_tele_sig = None;
-                        update_telemetry(
-                            &telemetry,
-                            PlaybackState::NoVideo,
-                            RenderPath::Idle,
-                            false,
-                            0.0,
-                            0,
-                            0,
-                            &failed_path,
-                            Some(format!("Decode error: {}", format_decode_error(&e))),
-                        );
-                        continue;
-                    }
+                    break;
+                }
+                if consecutive_errors >= 3 {
+                    // Corrupt or unreadable media file: stop retrying this path instead of
+                    // tearing down & rebuilding the healthy GPU device in an endless loop.
+                    failed_path = opened_path.clone();
                     decoder = None;
-                    thread::sleep(Duration::from_millis(200));
+                    opened_path.clear();
+                    last_tele_sig = None;
+                    update_telemetry(
+                        &telemetry,
+                        PlaybackState::NoVideo,
+                        RenderPath::Idle,
+                        false,
+                        0.0,
+                        0,
+                        0,
+                        &failed_path,
+                        Some(format!("Decode error: {}", format_decode_error(&e))),
+                    );
                     continue;
                 }
+                decoder = None;
+                thread::sleep(Duration::from_millis(200));
+                continue;
             }
         };
 
@@ -881,10 +861,6 @@ fn run_worker_loop(
                 next_frame_due = now;
             }
         } else {
-            if align_first_frame_vsync {
-                align_first_frame_vsync = false;
-                presenter.wait_for_vsync_commit(&gpu);
-            }
             next_frame_due = Instant::now();
             is_first_frame = false;
         }
