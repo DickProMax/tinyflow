@@ -561,7 +561,7 @@ impl DirectCompPresenter {
                     gpu.dcomp.CreateEffectGroup(),
                     gpu.dcomp.CreateAnimation(),
                 ) {
-                    const T: f32 = 0.25;
+                    const T: f32 = 0.14;
                     let c1 = 3.0 / T;
                     let c2 = -3.0 / (T * T);
                     let c3 = 1.0 / (T * T * T);
@@ -578,7 +578,7 @@ impl DirectCompPresenter {
                 }
             }
         } else if let Some(started) = self.fade_started_at {
-            if started.elapsed() >= Duration::from_millis(320) {
+            if started.elapsed() >= Duration::from_millis(180) {
                 self.fade_started_at = None;
                 self.fade_effect = None;
                 unsafe {

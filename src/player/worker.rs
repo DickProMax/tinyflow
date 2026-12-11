@@ -488,11 +488,16 @@ fn run_worker_loop(
                         );
 
                         if decoder.is_some() {
-                            // Grace window (1.2s): instant 0ms resume on quick pause/focus toggles;
-                            // if still paused after 1.2s, freeze the current DComp frame on screen and
-                            // evict `VideoDecoder` + 16-20 slice DPB array to slash RAM/VRAM by ~90%!
-                            let (next_guard, timeout) =
-                                cvar.wait_timeout(guard, Duration::from_millis(1200)).unwrap();
+                            // Budget-aware pause grace window:
+                            // - Within 256 MB total footprint: keep decoder warm for 10s so brief
+                            //   window switches resume at the exact frame with 0ms reopen latency.
+                            // - Above 256 MB: evict after 1.2s to reclaim DPB RAM/VRAM promptly.
+                            let footprint_mb =
+                                crate::player::current_working_set_mb() + gpu.current_vram_mb();
+                            let grace_ms = crate::player::choose_pause_grace_ms(footprint_mb);
+                            let (next_guard, timeout) = cvar
+                                .wait_timeout(guard, Duration::from_millis(grace_ms))
+                                .unwrap();
                             guard = next_guard;
                             let still_paused = !guard.stop
                                 && !guard.video_path.is_empty()
@@ -905,12 +910,15 @@ fn run_worker_loop(
         } else {
             consecutive_errors = 0;
             frames_since_open = frames_since_open.saturating_add(1);
-            // One-shot cold-page eviction right after the 250ms fade-in settles (frame 24):
-            // sheds ~100+ MB of one-time GPU UMD / Media Foundation init DLL pages from the
-            // process Working Set while keeping active steady-state decode pages 100% resident!
+            // Only evict cold working-set pages mid-playback when total footprint actually exceeds
+            // the 256 MB budget; staying under budget avoids unnecessary page-fault micro-hitches!
             if !post_open_cold_pages_trimmed && frames_since_open == 24 {
                 post_open_cold_pages_trimmed = true;
-                crate::player::trim_working_set();
+                let footprint_mb =
+                    crate::player::current_working_set_mb() + gpu.current_vram_mb();
+                if footprint_mb > crate::player::MEMORY_BUDGET_MB {
+                    crate::player::trim_working_set();
+                }
             }
             fps_frames += 1;
             let elapsed = fps_window_start.elapsed().as_secs_f32();

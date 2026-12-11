@@ -139,6 +139,40 @@ pub fn current_working_set_mb() -> f32 {
     }
 }
 
+/// Project-wide total footprint ceiling (`RAM + VRAM` in MiB).
+/// While a wallpaper stays within this 256 MiB budget, TinyFlow prioritizes visual quality,
+/// zero-hitch frame pacing, and instant desktop continuity over aggressive resource eviction;
+/// once a heavy asset exceeds 256 MiB (or on fullscreen games / lock / display-off), strict
+/// reclamation automatically engages to bring footprint back under budget or to 0 MB VRAM.
+pub const MEMORY_BUDGET_MB: f32 = 256.0;
+
+/// Chooses the `Paused` decoder retention grace window before evicting `VideoDecoder`:
+/// - Within the 256 MiB budget: keep the decoder warm for `10s` so brief Alt+Tab / messaging
+///   returns to the exact same frame with 0ms reopen latency and zero keyframe jump.
+/// - Above 256 MiB: evict rapidly after `1.2s` to reclaim DPB memory immediately.
+pub fn choose_pause_grace_ms(footprint_mb: f32) -> u64 {
+    if footprint_mb > MEMORY_BUDGET_MB {
+        1_200
+    } else {
+        10_000
+    }
+}
+
+/// Chooses the delay before tearing down `GpuContext` + `MFShutdown()` (Zero-VRAM Deep Sleep):
+/// - Urgent triggers (fullscreen games, blacklisted apps, lock, display-off, sleep): `1.2s`.
+/// - Over-budget heavy wallpapers (`> 256 MiB`): `2.5s`.
+/// - Normal window occlusion within budget (`<= 256 MiB`): `30s` (keeps warm ~13 MB GPU/host
+///   at 0% CPU/GPU so returning to desktop transitions instantaneously without cold rebuild).
+pub fn choose_deep_sleep_delay_ms(urgent: bool, footprint_mb: f32) -> u32 {
+    if urgent {
+        1_200
+    } else if footprint_mb > MEMORY_BUDGET_MB {
+        2_500
+    } else {
+        30_000
+    }
+}
+
 /// Prompts Windows to reclaim unreferenced resident pages from this process's working set
 /// (e.g. after dropping a previous Media Foundation decoder or finishing frame-0 BMP sync).
 pub fn trim_working_set() {
@@ -149,5 +183,21 @@ pub fn trim_working_set() {
             usize::MAX,
             SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_budget_tiers_prioritize_continuity_under_256mb_and_reclaim_above() {
+        assert_eq!(choose_pause_grace_ms(120.0), 10_000);
+        assert_eq!(choose_pause_grace_ms(256.0), 10_000);
+        assert_eq!(choose_pause_grace_ms(256.1), 1_200);
+
+        assert_eq!(choose_deep_sleep_delay_ms(true, 80.0), 1_200);
+        assert_eq!(choose_deep_sleep_delay_ms(false, 160.0), 30_000);
+        assert_eq!(choose_deep_sleep_delay_ms(false, 280.0), 2_500);
     }
 }

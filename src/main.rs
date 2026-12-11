@@ -797,8 +797,15 @@ impl DaemonState {
     fn schedule_occlusion_eval(&mut self) {
         if !self.debounce_armed {
             self.debounce_armed = true;
+            // Fast 50ms reaction when waking back from occlusion/sleep for snappy desktop handoff;
+            // 150ms debounce when active to ignore transient focus changes without flicker.
+            let delay_ms = if self.occluded_since.is_some() || self.slot.is_none() {
+                50
+            } else {
+                150
+            };
             unsafe {
-                let _ = SetTimer(self.ctrl_hwnd, TIMER_OCCLUSION_DEBOUNCE, 150, None);
+                let _ = SetTimer(self.ctrl_hwnd, TIMER_OCCLUSION_DEBOUNCE, delay_ms, None);
             }
         }
     }
@@ -1111,10 +1118,17 @@ impl DaemonState {
     }
 
     /// Seamlessly rebuilds `MFStartup` + display-affinity `GpuContext` + primary host window when
-    /// waking from Zero-VRAM Deep Sleep back to a visible desktop (~50 ms + 250 ms DWM hardware fade-in).
+    /// waking from Zero-VRAM Deep Sleep back to a visible desktop (~50 ms + snappy 140 ms DWM fade-in).
     fn wake_from_deep_sleep(&mut self, desired: PlaybackState, fps_cap: u32) -> bool {
         self.disarm_deep_sleep_timer();
+        // Temporarily lift EcoQoS during cold GPU/DComp/MF wake so battery-mode E-core throttling
+        // never delays desktop transition; `sync_effective_eco_qos()` re-arms right after wake.
+        if self.effective_eco_qos {
+            self.effective_eco_qos = false;
+            set_eco_qos(false);
+        }
         if !self.ensure_mf_started() {
+            self.sync_effective_eco_qos();
             return false;
         }
         let primary_rc = primary_monitor()
@@ -1132,6 +1146,7 @@ impl DaemonState {
                     arc
                 }
                 Err(_) => {
+                    self.sync_effective_eco_qos();
                     unsafe {
                         let _ = SetTimer(self.ctrl_hwnd, TIMER_GPU_RETRY, 1500, None);
                     }
@@ -1147,6 +1162,7 @@ impl DaemonState {
             self.last_primary_desc = Some(s.desc.clone());
         }
         self.slot = slot;
+        self.sync_effective_eco_qos();
         true
     }
 
@@ -1244,13 +1260,17 @@ impl DaemonState {
             }
             if self.gpu.is_some() || self.slot.is_some() {
                 // Fast 1.2s teardown for fullscreen games / blacklisted apps / lock / display-off,
-                // or 2.5s debounce for regular occlusion hibernate to avoid flicker on rapid Alt+Tab.
+                // 2.5s when exceeding the 256 MB footprint budget, or 30s warm retention under 256 MB
+                // so frequent desktop switches remain instantaneous without cold GPU rebuilds.
                 let urgent = occ.any_fullscreen
                     || occ.force_hibernate
                     || power.display_off
                     || power.session_locked
                     || power.system_suspended;
-                self.arm_deep_sleep_timer(if urgent { 1200 } else { 2500 });
+                let footprint_mb = current_working_set_mb()
+                    + self.gpu.as_ref().map(|g| g.current_vram_mb()).unwrap_or(0.0);
+                let delay_ms = player::choose_deep_sleep_delay_ms(urgent, footprint_mb);
+                self.arm_deep_sleep_timer(delay_ms);
             }
         } else {
             self.disarm_deep_sleep_timer();

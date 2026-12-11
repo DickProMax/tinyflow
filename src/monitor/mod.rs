@@ -245,7 +245,7 @@ mod tests {
     #[test]
     fn battery_throttles_fps() {
         let mut cfg = AppConfig::default();
-        assert_eq!(cfg.battery_policy, BatteryPolicy::Fps30);
+        assert_eq!(cfg.battery_policy, BatteryPolicy::Fps60);
         let on_bat = PowerSessionState {
             on_battery: true,
             ..Default::default()
@@ -259,17 +259,17 @@ mod tests {
 
         assert_eq!(
             evaluate_eco_state(&cfg, true, on_bat, visible, None, now),
+            (PlaybackState::EcoThrottled, 60)
+        );
+        cfg.battery_policy = BatteryPolicy::Fps30;
+        assert_eq!(
+            evaluate_eco_state(&cfg, true, on_bat, visible, None, now),
             (PlaybackState::EcoThrottled, 30)
         );
         cfg.battery_policy = BatteryPolicy::Fps24;
         assert_eq!(
             evaluate_eco_state(&cfg, true, on_bat, visible, None, now),
             (PlaybackState::EcoThrottled, 24)
-        );
-        cfg.battery_policy = BatteryPolicy::Fps60;
-        assert_eq!(
-            evaluate_eco_state(&cfg, true, on_bat, visible, None, now),
-            (PlaybackState::EcoThrottled, 60)
         );
         cfg.battery_policy = BatteryPolicy::Native;
         assert_eq!(

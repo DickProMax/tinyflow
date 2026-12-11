@@ -254,9 +254,13 @@ pub fn should_suggest_compression(
 ) -> bool {
     let long = w.max(h);
     let short = w.min(h);
-    let exceeds_res = long > cap_long || short > cap_short;
-    let heavy_file = size_bytes >= 120 * 1024 * 1024;
-    exceeds_res || heavy_file
+    // Always flag streams exceeding standard 4K H.264 HW decode limits (>4096x2304, which fall back
+    // to CPU software decode and blow past the 256 MB budget) or very heavy files (>= 200 MB).
+    // Clean 4K MP4s under 80 MB hardware-decode well inside the 256 MB budget without nagging!
+    let exceeds_hw_4k = long > H264_MAX_LONG || short > H264_MAX_SHORT;
+    let heavy_file = size_bytes >= 200 * 1024 * 1024;
+    let exceeds_res = (long > cap_long || short > cap_short) && size_bytes >= 80 * 1024 * 1024;
+    exceeds_hw_4k || heavy_file || exceeds_res
 }
 
 /// Returns `true` if `input_path` is a non-`.mp4` resource that must be converted into H.264 MP4
@@ -1346,13 +1350,13 @@ pub fn compute_target_size_for_preset(
 
     let long = dst_w.max(dst_h);
     let bitrate = if long >= 3200 {
-        24_000_000
+        32_000_000
     } else if long > 2000 {
-        10_000_000
+        16_000_000
     } else if long >= 1600 {
-        5_500_000
+        9_000_000
     } else {
-        3_200_000
+        4_500_000
     };
     (dst_w, dst_h, bitrate)
 }
@@ -1414,18 +1418,18 @@ pub fn compute_original_matched_bitrate(
 ) -> u32 {
     let long = dst_w.max(dst_h);
     let orig_floor: u32 = if long >= 3200 {
-        floor_bitrate.max(36_000_000)
+        floor_bitrate.max(42_000_000)
     } else if long > 2000 {
-        floor_bitrate.max(18_000_000)
+        floor_bitrate.max(22_000_000)
     } else if long >= 1600 {
-        floor_bitrate.max(10_000_000)
+        floor_bitrate.max(12_000_000)
     } else {
-        floor_bitrate.max(6_000_000)
+        floor_bitrate.max(7_000_000)
     };
     let max_cap: u32 = if long >= 3200 {
-        100_000_000
+        110_000_000
     } else {
-        65_000_000
+        70_000_000
     };
     if let Some(dur_hns) = total_dur_hns {
         if dur_hns >= 1_000_000 && src_file_bytes > 0 {
@@ -1454,19 +1458,19 @@ mod tests {
     fn compresses_4k_accurately_across_all_resolution_presets() {
         assert_eq!(
             compute_target_size_for_preset(3840, 2160, ImportResolution::P720),
-            (1280, 720, 3_200_000)
+            (1280, 720, 4_500_000)
         );
         assert_eq!(
             compute_target_size_for_preset(3840, 2160, ImportResolution::P1080),
-            (1920, 1080, 5_500_000)
+            (1920, 1080, 9_000_000)
         );
         assert_eq!(
             compute_target_size_for_preset(3840, 2160, ImportResolution::P1440),
-            (2560, 1440, 10_000_000)
+            (2560, 1440, 16_000_000)
         );
         assert_eq!(
             compute_target_size_for_preset(3840, 2160, ImportResolution::Original),
-            (3840, 2160, 24_000_000)
+            (3840, 2160, 32_000_000)
         );
 
         // High-bitrate 4K 50 Mbps source (62.5 MB over 10s) must receive 1.35x (67.5 Mbps) headroom
@@ -1476,7 +1480,7 @@ mod tests {
             2160,
             62_500_000,
             Some(100_000_000),
-            24_000_000,
+            32_000_000,
         );
         assert_eq!(matched, 67_500_000);
     }
@@ -1514,17 +1518,33 @@ mod tests {
             2560,
             1440
         ));
-        assert!(should_suggest_compression(
+        // Lightweight standard 4K MP4 (40 MB) plays comfortably under 256 MB -> no nag!
+        assert!(!should_suggest_compression(
             3840,
             2160,
             40 * 1024 * 1024,
             2560,
             1440
         ));
+        // Heavy 4K (>= 80 MB), over-spec 5K (> 4096px wide), or >= 200 MB file -> suggest!
+        assert!(should_suggest_compression(
+            3840,
+            2160,
+            95 * 1024 * 1024,
+            2560,
+            1440
+        ));
+        assert!(should_suggest_compression(
+            5160,
+            2160,
+            50 * 1024 * 1024,
+            2560,
+            1440
+        ));
         assert!(should_suggest_compression(
             1920,
             1080,
-            150 * 1024 * 1024,
+            220 * 1024 * 1024,
             2560,
             1440
         ));
