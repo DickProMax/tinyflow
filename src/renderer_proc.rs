@@ -40,6 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::ScaleMode;
 use crate::desktop::host::{probe_desktop_anchor, DesktopTopology, HostHealth, WallpaperHostWindow};
+use crate::desktop::screensaver::ScreensaverWindow;
 use crate::desktop::{primary_monitor, MonitorDescriptor};
 use crate::ipc::MonitorStatusSnapshot;
 use crate::player::gpu::GpuContext;
@@ -50,7 +51,9 @@ const RENDERER_CTRL_CLASS: PCWSTR = w!("TinyFlowRendererCtrlWindow");
 const WM_RENDERER_CMD: u32 = WM_APP + 60;
 const WM_RENDERER_GPU_LOST: u32 = WM_APP + 61;
 const WM_RENDERER_VIDEO_EOF: u32 = WM_APP + 62;
+const WM_RENDERER_SS_DISMISS: u32 = WM_APP + 63;
 const TIMER_RENDERER_TELEMETRY: usize = 1;
+const TIMER_SS_FADE_DONE: usize = 2;
 
 static PIPE_GEN: AtomicU64 = AtomicU64::new(1);
 
@@ -68,7 +71,6 @@ pub struct RendererApplyParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // ScreensaverEnter/Exit wired in M5.
 pub enum RendererCmd {
     Apply(RendererApplyParams),
     State {
@@ -792,6 +794,7 @@ struct ChildRendererState {
     params: RendererApplyParams,
     desired_state: PlaybackState,
     desired_fps_cap: u32,
+    screensaver: Option<ScreensaverWindow>,
     screensaver_active: bool,
 }
 
@@ -991,6 +994,7 @@ pub fn run_renderer_process(pipe_base: &str, parent_pid: u32) {
             },
             desired_state: PlaybackState::Paused,
             desired_fps_cap: 30,
+            screensaver: None,
             screensaver_active: false,
         };
         CHILD_STATE.with(|cell| {
@@ -1006,8 +1010,10 @@ pub fn run_renderer_process(pipe_base: &str, parent_pid: u32) {
         }
 
         let _ = KillTimer(ctrl_hwnd, TIMER_RENDERER_TELEMETRY);
+        let _ = KillTimer(ctrl_hwnd, TIMER_SS_FADE_DONE);
         CHILD_STATE.with(|cell| {
             if let Some(mut st) = cell.borrow_mut().take() {
+                st.screensaver = None;
                 st.slot = None;
                 st.gpu = None;
             }
@@ -1242,6 +1248,73 @@ impl ChildRendererState {
         });
     }
 
+    fn enter_screensaver(&mut self) {
+        if self.screensaver_active {
+            return;
+        }
+        unsafe {
+            let _ = KillTimer(self.ctrl_hwnd, TIMER_SS_FADE_DONE);
+        }
+        self.screensaver = None;
+        self.ensure_gpu_and_slot();
+        let Some(ref slot) = self.slot else {
+            return;
+        };
+        let desc = slot.desc.clone();
+        if let Ok(ss) = ScreensaverWindow::create(&desc, self.ctrl_hwnd, WM_RENDERER_SS_DISMISS) {
+            let ss_raw = ss.hwnd.0 as isize;
+            let host_raw = slot.host.hwnd.0 as isize;
+            slot.player.set_screensaver_hwnd(Some(ss.hwnd));
+            // Ensure active smooth playback while screensaver is visible (even if desktop was occluded).
+            slot.player
+                .set_state(PlaybackState::Active, self.params.fps_cap);
+            self.screensaver = Some(ss);
+            self.screensaver_active = true;
+            let _ = self.ev_tx.send(RendererEvent::HostInfo {
+                topology_label: self.topology.label().to_string(),
+                host_hwnd_raw: host_raw,
+                ss_hwnd_raw: ss_raw,
+            });
+            self.emit_telemetry();
+        }
+    }
+
+    fn begin_exit_screensaver(&mut self, notify_agent: bool) {
+        if !self.screensaver_active && self.screensaver.is_none() {
+            return;
+        }
+        self.screensaver_active = false;
+        if let Some(ref ss) = self.screensaver {
+            ss.begin_click_through_exit();
+        }
+        if let Some(ref slot) = self.slot {
+            slot.player.begin_screensaver_fade_out();
+        }
+        unsafe {
+            let _ = SetTimer(self.ctrl_hwnd, TIMER_SS_FADE_DONE, 340, None);
+        }
+        if notify_agent {
+            let _ = self.ev_tx.send(RendererEvent::ScreensaverExited);
+        }
+        self.emit_telemetry();
+    }
+
+    fn finish_exit_screensaver(&mut self) {
+        unsafe {
+            let _ = KillTimer(self.ctrl_hwnd, TIMER_SS_FADE_DONE);
+        }
+        if let Some(ref slot) = self.slot {
+            slot.player.set_screensaver_hwnd(None);
+            let host_raw = slot.host.hwnd.0 as isize;
+            let _ = self.ev_tx.send(RendererEvent::HostInfo {
+                topology_label: self.topology.label().to_string(),
+                host_hwnd_raw: host_raw,
+                ss_hwnd_raw: 0,
+            });
+        }
+        self.screensaver = None;
+    }
+
     fn drain_cmds(&mut self) -> bool {
         while let Ok(cmd) = self.cmd_rx.try_recv() {
             match cmd {
@@ -1258,11 +1331,10 @@ impl ChildRendererState {
                     self.emit_telemetry();
                 }
                 RendererCmd::ScreensaverEnter => {
-                    // Wired in M5 seamless DirectComposition screensaver phase.
-                    self.screensaver_active = false;
+                    self.enter_screensaver();
                 }
                 RendererCmd::ScreensaverExit => {
-                    self.screensaver_active = false;
+                    self.begin_exit_screensaver(false);
                 }
                 RendererCmd::Shutdown => return true,
             }
@@ -1299,9 +1371,15 @@ unsafe extern "system" fn renderer_ctrl_wnd_proc(
                 let _ = st.ev_tx.send(RendererEvent::VideoEof);
                 true
             }
+            WM_RENDERER_SS_DISMISS => {
+                st.begin_exit_screensaver(true);
+                true
+            }
             WM_TIMER => {
                 if wparam.0 == TIMER_RENDERER_TELEMETRY {
                     st.emit_telemetry();
+                } else if wparam.0 == TIMER_SS_FADE_DONE {
+                    st.finish_exit_screensaver();
                 }
                 true
             }

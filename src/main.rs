@@ -27,8 +27,8 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTME
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-    MOD_SHIFT,
+    GetLastInputInfo, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, LASTINPUTINFO, MOD_ALT,
+    MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, PostQuitMessage,
@@ -55,7 +55,8 @@ use player::{current_working_set_mb, set_eco_qos, set_low_memory_priority, Playb
 use renderer_proc::{RendererApplyParams, RendererCmd, RendererEvent, RendererSupervisor};
 use tray::{
     pick_video_file, TrayIcon, CMD_NEXT_WALL, CMD_OPEN_SETTINGS, CMD_PICK_VIDEO, CMD_QUIT,
-    CMD_REATTACH, CMD_RECENT_BASE, CMD_RECENT_MAX, CMD_TOGGLE_PAUSE, CMD_TRIM_VRAM, WM_TRAY_ICON,
+    CMD_REATTACH, CMD_RECENT_BASE, CMD_RECENT_MAX, CMD_SCREENSAVER, CMD_TOGGLE_PAUSE,
+    CMD_TRIM_VRAM, WM_TRAY_ICON,
 };
 
 const CTRL_CLASS: PCWSTR = w!("TinyFlowControllerWindow");
@@ -75,6 +76,12 @@ const TIMER_GPU_RETRY: usize = 10;
 const TIMER_DEEP_SLEEP: usize = 11;
 const TIMER_ACTIVE_FS_GUARD: usize = 12;
 const TIMER_BOOT_SETTLE: usize = 13;
+const TIMER_SCREENSAVER_IDLE: usize = 14;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetTickCount() -> u32;
+}
 
 const HOTKEY_PAUSE_ID: i32 = 1;
 const HOTKEY_NEXT_ID: i32 = 2;
@@ -110,6 +117,9 @@ struct DaemonState {
     usage_checkpoint: Instant,
     usage_paused: bool,
     boot_settle_step: u8,
+    screensaver_active: bool,
+    screensaver_idle_timer_armed: bool,
+    screensaver_cooldown_until: Option<Instant>,
 }
 
 /// Modal Win32 actions (`TrackPopupMenu`, `IFileOpenDialog::Show`) MUST run outside `DAEMON`'s
@@ -557,10 +567,14 @@ fn run_daemon(silent: bool) {
             usage_checkpoint: Instant::now(),
             usage_paused: false,
             boot_settle_step: 0,
+            screensaver_active: false,
+            screensaver_idle_timer_armed: false,
+            screensaver_cooldown_until: None,
         };
         let need_boot_settle = silent || !state.tray.is_added();
         state.sync_hotkeys();
         state.sync_playlist_timer();
+        state.sync_screensaver_idle_timer();
         state.maybe_sync_static_wallpaper();
         state.evaluate_primary_monitor();
         state.refresh_telemetry();
@@ -606,6 +620,7 @@ fn run_daemon(silent: bool) {
         let _ = KillTimer(ctrl_hwnd, TIMER_DEEP_SLEEP);
         let _ = KillTimer(ctrl_hwnd, TIMER_ACTIVE_FS_GUARD);
         let _ = KillTimer(ctrl_hwnd, TIMER_BOOT_SETTLE);
+        let _ = KillTimer(ctrl_hwnd, TIMER_SCREENSAVER_IDLE);
         DAEMON.with(|cell| {
             if let Some(mut st) = cell.borrow_mut().take() {
                 st.flush_usage_time();
@@ -824,7 +839,116 @@ impl DaemonState {
     /// True OS-Level Zero-VRAM Deep Sleep: gracefully shuts down the isolated `--renderer`
     /// child process so Windows reclaims 100% of Media Foundation, DirectComposition, and D3D11
     /// driver heap/VRAM (`0.0 MB` VRAM, ~4 MB Agent-only footprint).
+    fn sync_screensaver_idle_timer(&mut self) {
+        let power = self.power_watcher.state;
+        let should_arm = self.config.screensaver_idle_mins > 0
+            && !self.config.video_path.is_empty()
+            && !self.config.manual_paused
+            && !power.display_off
+            && !power.session_locked
+            && !power.system_suspended
+            && !power.remote_session;
+        if should_arm && !self.screensaver_idle_timer_armed {
+            self.screensaver_idle_timer_armed = true;
+            unsafe {
+                if SetCoalescableTimer(self.ctrl_hwnd, TIMER_SCREENSAVER_IDLE, 2000, None, 500) == 0
+                {
+                    let _ = SetTimer(self.ctrl_hwnd, TIMER_SCREENSAVER_IDLE, 2000, None);
+                }
+            }
+        } else if !should_arm && self.screensaver_idle_timer_armed {
+            self.screensaver_idle_timer_armed = false;
+            unsafe {
+                let _ = KillTimer(self.ctrl_hwnd, TIMER_SCREENSAVER_IDLE);
+            }
+        }
+    }
+
+    fn start_screensaver(&mut self) {
+        if self.config.video_path.is_empty() {
+            return;
+        }
+        let power = self.power_watcher.state;
+        if power.display_off || power.session_locked || power.system_suspended || power.remote_session
+        {
+            return;
+        }
+        self.disarm_deep_sleep_timer();
+        if !self.renderer.is_running() {
+            if !self.wake_from_deep_sleep(PlaybackState::Active, self.config.fps_cap) {
+                return;
+            }
+        } else {
+            self.renderer.send(RendererCmd::State {
+                desired: PlaybackState::Active,
+                fps_cap: self.config.fps_cap,
+            });
+        }
+        self.screensaver_active = true;
+        self.renderer.send(RendererCmd::ScreensaverEnter);
+        self.refresh_telemetry();
+    }
+
+    fn exit_screensaver(&mut self) {
+        if !self.screensaver_active {
+            return;
+        }
+        self.screensaver_active = false;
+        self.screensaver_cooldown_until = Some(Instant::now() + Duration::from_secs(3));
+        if self.renderer.is_running() {
+            self.renderer.send(RendererCmd::ScreensaverExit);
+        }
+    }
+
+    fn check_idle_screensaver(&mut self) {
+        if self.screensaver_active || self.config.screensaver_idle_mins == 0 {
+            return;
+        }
+        if self
+            .screensaver_cooldown_until
+            .is_some_and(|until| Instant::now() < until)
+        {
+            return;
+        }
+        let power = self.power_watcher.state;
+        let battery_blocked = (power.battery_saver && self.config.pause_on_battery_saver)
+            || (power.on_battery && self.config.battery_policy == BatteryPolicy::Pause);
+        let idle_ms = query_user_idle_ms();
+        let blocked_by_app = primary_monitor()
+            .or_else(|| self.last_primary_desc.clone())
+            .is_some_and(|desc| {
+                let ignore: [HWND; 3] = [
+                    self.renderer.host_hwnd(),
+                    self.renderer.screensaver_hwnd(),
+                    self.ctrl_hwnd,
+                ];
+                let rules = AppRules {
+                    force_hibernate: &self.config.force_hibernate_apps,
+                    ignore_occlusion: &self.config.ignore_occlusion_apps,
+                };
+                let occ = compute_primary_occlusion(
+                    &desc,
+                    self.config.occlusion_mode,
+                    &ignore,
+                    &rules,
+                );
+                occ.any_fullscreen || occ.force_hibernate
+            });
+
+        if should_trigger_idle_screensaver(
+            idle_ms,
+            self.config.screensaver_idle_mins,
+            !self.config.video_path.is_empty(),
+            self.config.manual_paused,
+            power.display_off || power.session_locked || power.system_suspended || power.remote_session,
+            battery_blocked || blocked_by_app,
+        ) {
+            self.start_screensaver();
+        }
+    }
+
     fn enter_deep_sleep(&mut self) {
+        self.exit_screensaver();
         self.disarm_deep_sleep_timer();
         let keep_guard = self.occlusion_guard_needed();
         self.sync_active_fs_guard(keep_guard);
@@ -909,6 +1033,31 @@ impl DaemonState {
             waiting_hibernate = true;
         }
 
+        if self.screensaver_active {
+            // While the macOS-style seamless screensaver is visible, keep the shared timeline
+            // active unless a fullscreen game, blacklisted app, lock, or display-off interrupts.
+            let interrupt = occ.any_fullscreen
+                || occ.force_hibernate
+                || power.display_off
+                || power.session_locked
+                || power.system_suspended
+                || power.remote_session
+                || !has_video;
+            if interrupt {
+                self.exit_screensaver();
+            } else {
+                self.disarm_deep_sleep_timer();
+                if self.renderer.is_running() {
+                    self.renderer.send(RendererCmd::State {
+                        desired: PlaybackState::Active,
+                        fps_cap: self.config.fps_cap,
+                    });
+                }
+                self.sync_screensaver_idle_timer();
+                return;
+            }
+        }
+
         let is_dormant = matches!(desired, PlaybackState::Hibernated | PlaybackState::NoVideo);
         if is_dormant {
             if self.renderer.is_running() {
@@ -936,6 +1085,7 @@ impl DaemonState {
         // (0 timers) during lock-screen, display-off, sleep, RDP, manual pause, or battery pause.
         let guard_needed = self.occlusion_guard_needed();
         self.sync_active_fs_guard(guard_needed);
+        self.sync_screensaver_idle_timer();
 
         if waiting_hibernate && !self.hibernate_timer_armed {
             self.hibernate_timer_armed = true;
@@ -981,6 +1131,7 @@ impl DaemonState {
         }
         self.sync_hotkeys();
         self.sync_playlist_timer();
+        self.sync_screensaver_idle_timer();
 
         if self.renderer.is_running() {
             let params = self.build_apply_params();
@@ -1093,10 +1244,14 @@ impl DaemonState {
                     self.recover_gpu_and_hosts();
                 }
                 RendererEvent::ScreensaverExited => {
+                    self.screensaver_active = false;
+                    self.screensaver_cooldown_until =
+                        Some(Instant::now() + Duration::from_secs(3));
                     self.evaluate_primary_monitor();
                     need_refresh = true;
                 }
                 RendererEvent::ProcessExited { expected } => {
+                    self.screensaver_active = false;
                     need_refresh = true;
                     if !expected {
                         // Crash isolation: tray & Agent stayed alive! Back off and auto-recover
@@ -1273,6 +1428,7 @@ impl DaemonState {
                 }
                 IpcCommand::TogglePause => self.toggle_pause(),
                 IpcCommand::NextWallpaper => self.next_wallpaper(true),
+                IpcCommand::PreviewScreensaver => self.start_screensaver(),
                 IpcCommand::ReattachDesktop => self.rebuild_hosts(),
                 IpcCommand::TrimVram => {
                     self.trim_gpu_safe();
@@ -1516,6 +1672,7 @@ unsafe extern "system" fn ctrl_wnd_proc(
                     }
                     CMD_NEXT_WALL => state.next_wallpaper(true),
                     CMD_TOGGLE_PAUSE => state.toggle_pause(),
+                    CMD_SCREENSAVER => state.start_screensaver(),
                     CMD_REATTACH => state.rebuild_hosts(),
                     CMD_TRIM_VRAM => {
                         state.trim_gpu_safe();
@@ -1619,6 +1776,9 @@ unsafe extern "system" fn ctrl_wnd_proc(
                     TIMER_ACTIVE_FS_GUARD => {
                         state.evaluate_primary_monitor();
                     }
+                    TIMER_SCREENSAVER_IDLE => {
+                        state.check_idle_screensaver();
+                    }
                     TIMER_BOOT_SETTLE => {
                         let lang = state.config.language.resolve();
                         let tray_ok = state.tray.ensure_added(lang);
@@ -1701,9 +1861,49 @@ unsafe extern "system" fn ctrl_wnd_proc(
     }
 }
 
+fn query_user_idle_ms() -> u64 {
+    let mut lii = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    unsafe {
+        if GetLastInputInfo(&mut lii).as_bool() {
+            GetTickCount().wrapping_sub(lii.dwTime) as u64
+        } else {
+            0
+        }
+    }
+}
+
+pub(crate) fn should_trigger_idle_screensaver(
+    idle_ms: u64,
+    threshold_mins: u32,
+    has_video: bool,
+    manual_paused: bool,
+    session_inactive: bool,
+    blocked: bool,
+) -> bool {
+    if threshold_mins == 0 || !has_video || manual_paused || session_inactive || blocked {
+        return false;
+    }
+    idle_ms >= (threshold_mins as u64).saturating_mul(60_000)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_screensaver_respects_threshold_and_safety_gates() {
+        assert!(!should_trigger_idle_screensaver(120_000, 0, true, false, false, false));
+        assert!(!should_trigger_idle_screensaver(59_999, 1, true, false, false, false));
+        assert!(should_trigger_idle_screensaver(60_000, 1, true, false, false, false));
+        // Must never trigger during manual pause, lock/display-off, fullscreen/blacklist, or no video
+        assert!(!should_trigger_idle_screensaver(300_000, 1, false, false, false, false));
+        assert!(!should_trigger_idle_screensaver(300_000, 1, true, true, false, false));
+        assert!(!should_trigger_idle_screensaver(300_000, 1, true, false, true, false));
+        assert!(!should_trigger_idle_screensaver(300_000, 1, true, false, false, true));
+    }
 
     #[test]
     fn ctrl_wnd_proc_reentrant_borrow_does_not_panic() {

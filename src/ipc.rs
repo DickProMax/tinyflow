@@ -22,6 +22,7 @@ pub enum IpcCommand {
     OpenSettings,
     TogglePause,
     NextWallpaper,
+    PreviewScreensaver,
     ReattachDesktop,
     TrimVram,
     Quit,
@@ -206,6 +207,11 @@ pub fn spawn_ipc_server(
                             }
                             "NEXT" => {
                                 let _ = tx.send(IpcCommand::NextWallpaper);
+                                wake_daemon(notify_hwnd_raw, ipc_msg_id);
+                                "OK\n".to_string()
+                            }
+                            "PREVIEW_SCREENSAVER" => {
+                                let _ = tx.send(IpcCommand::PreviewScreensaver);
                                 wake_daemon(notify_hwnd_raw, ipc_msg_id);
                                 "OK\n".to_string()
                             }

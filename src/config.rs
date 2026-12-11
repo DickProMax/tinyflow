@@ -279,6 +279,8 @@ pub struct AppConfig {
     pub speed_percent: u32,
     /// Zero-shader dim scrim opacity (0..=60 percent) to improve desktop icon text legibility.
     pub dim_percent: u8,
+    /// Idle minutes before seamlessly launching the same-timeline macOS-style dynamic screensaver (0 = off).
+    pub screensaver_idle_mins: u32,
     /// Built-in MP4 conversion & resolution compression target applied when importing or optimizing videos.
     pub import_resolution: ImportResolution,
     /// Behavior when running on battery power.
@@ -344,6 +346,7 @@ impl Default for AppConfig {
             fps_cap: 30,
             speed_percent: 100,
             dim_percent: 0,
+            screensaver_idle_mins: 0,
             import_resolution: ImportResolution::P1440,
             battery_policy: BatteryPolicy::Fps30,
             occlusion_mode: OcclusionMode::SmartPerMonitor,
@@ -523,6 +526,9 @@ impl AppConfig {
                     "fps_cap" => cfg.fps_cap = val.parse().unwrap_or(30),
                     "speed_percent" => cfg.speed_percent = val.parse().unwrap_or(100).clamp(25, 200),
                     "dim_percent" => cfg.dim_percent = val.parse().unwrap_or(0).min(60),
+                    "screensaver_idle_mins" => {
+                        cfg.screensaver_idle_mins = val.parse().unwrap_or(0).min(120);
+                    }
                     "import_resolution" => cfg.import_resolution = ImportResolution::from_str(val),
                     "battery_policy" => cfg.battery_policy = BatteryPolicy::from_str(val),
                     "occlusion_mode" => cfg.occlusion_mode = OcclusionMode::from_str(val),
@@ -676,6 +682,10 @@ impl AppConfig {
         out.push_str(&format!("fps_cap={}\n", self.fps_cap));
         out.push_str(&format!("speed_percent={}\n", self.speed_percent));
         out.push_str(&format!("dim_percent={}\n", self.dim_percent));
+        out.push_str(&format!(
+            "screensaver_idle_mins={}\n",
+            self.screensaver_idle_mins
+        ));
         out.push_str(&format!(
             "import_resolution={}\n",
             self.import_resolution.as_str()

@@ -27,7 +27,8 @@ use crate::i18n::{tr, Lang};
 use crate::install::APP_VERSION;
 use crate::tray::{
     show_tray_context_menu, CMD_NEXT_WALL, CMD_OPEN_SETTINGS, CMD_PICK_VIDEO, CMD_QUIT,
-    CMD_REATTACH, CMD_RECENT_BASE, CMD_RECENT_MAX, CMD_TOGGLE_PAUSE, CMD_TRIM_VRAM,
+    CMD_REATTACH, CMD_RECENT_BASE, CMD_RECENT_MAX, CMD_SCREENSAVER, CMD_TOGGLE_PAUSE,
+    CMD_TRIM_VRAM,
 };
 
 use super::renderer::D2DRenderer;
@@ -184,6 +185,17 @@ fn build_menu_rows(
         is_sub: false,
         chevron: None,
     });
+    if !active_video.is_empty() {
+        rows.push(MenuRow {
+            label: s.tray_screensaver.to_string(),
+            action: Some(TrayAction::Cmd(CMD_SCREENSAVER)),
+            primary: false,
+            danger: false,
+            checked: false,
+            is_sub: false,
+            chevron: None,
+        });
+    }
     rows.push(MenuRow {
         label: s.tray_reattach.to_string(),
         action: Some(TrayAction::Cmd(CMD_REATTACH)),

@@ -1,4 +1,5 @@
 pub mod host;
+pub mod screensaver;
 pub mod static_wall;
 
 use windows::Win32::Foundation::{BOOL, LPARAM, POINT, RECT};

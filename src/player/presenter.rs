@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use windows::core::{Interface, Result, HRESULT};
+use windows::core::{IUnknown, Interface, Result, HRESULT};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, POINT, RECT};
 use windows::Win32::Graphics::Direct3D::{
     D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SRV_DIMENSION_TEXTURE2D,
@@ -224,6 +224,13 @@ pub struct DirectCompPresenter {
     vp_blocked: bool,
     shader_state: Option<UniversalShaderState>,
     dim_state: Option<DimOverlayState>,
+    active_content: Option<IUnknown>,
+    active_scale: Option<IDCompositionScaleTransform>,
+    active_offset: (f32, f32),
+    ss_target: Option<IDCompositionTarget>,
+    ss_root: Option<IDCompositionVisual>,
+    ss_video: Option<IDCompositionVisual>,
+    ss_effect: Option<IDCompositionEffectGroup>,
     active_path: RenderPath,
     pub last_mpo_fallback_reason: Option<String>,
 }
@@ -267,6 +274,13 @@ impl DirectCompPresenter {
                 vp_blocked: false,
                 shader_state: None,
                 dim_state: None,
+                active_content: None,
+                active_scale: None,
+                active_offset: (0.0, 0.0),
+                ss_target: None,
+                ss_root: None,
+                ss_video: None,
+                ss_effect: None,
                 active_path: RenderPath::Idle,
                 last_mpo_fallback_reason: None,
             })
@@ -406,8 +420,146 @@ impl DirectCompPresenter {
         self.pending_fade_in = true;
     }
 
+    /// Attaches a topmost borderless screensaver HWND to the **exact same DirectComposition
+    /// swapchain/surface** currently feeding the desktop wallpaper (zero extra VRAM, zero seek,
+    /// same timeline across all 4 render tiers) with a 300ms hardware cubic ease-in fade.
+    pub fn attach_screensaver(
+        &mut self,
+        gpu: &GpuContext,
+        ss_hwnd: windows::Win32::Foundation::HWND,
+    ) -> Result<()> {
+        unsafe {
+            let target = gpu.dcomp.CreateTargetForHwnd(ss_hwnd, true)?;
+            let root = gpu.dcomp.CreateVisual()?;
+            let video = gpu.dcomp.CreateVisual()?;
+            root.AddVisual(&video, false, None)?;
+
+            if let Some(ref content) = self.active_content {
+                let _ = video.SetOffsetX2(self.active_offset.0);
+                let _ = video.SetOffsetY2(self.active_offset.1);
+                if let Some(ref scale) = self.active_scale {
+                    let _ = video.SetTransform(scale);
+                }
+                let _ = video.SetContent(content);
+            }
+
+            let mut effect_opt = None;
+            if let (Ok(group), Ok(anim)) = (
+                gpu.dcomp.CreateEffectGroup(),
+                gpu.dcomp.CreateAnimation(),
+            ) {
+                const T: f32 = 0.30;
+                let c1 = 3.0 / T;
+                let c2 = -3.0 / (T * T);
+                let c3 = 1.0 / (T * T * T);
+                let _ = anim.AddCubic(0.0, 0.0, c1, c2, c3);
+                let _ = anim.End(T as f64, 1.0);
+                let _ = group.SetOpacity(&anim);
+                if root.SetEffect(&group).is_ok() {
+                    effect_opt = Some(group);
+                }
+            }
+
+            target.SetRoot(&root)?;
+            gpu.dcomp.Commit()?;
+            self.ss_target = Some(target);
+            self.ss_root = Some(root);
+            self.ss_video = Some(video);
+            self.ss_effect = effect_opt;
+            Ok(())
+        }
+    }
+
+    /// Starts a smooth 320ms hardware cubic fade-out (`1.0 -> 0.0`) of the topmost screensaver
+    /// visual while the exact same video frame keeps gliding underneath on the desktop wallpaper.
+    pub fn begin_screensaver_fade_out(&mut self, gpu: &GpuContext) {
+        let Some(ref root) = self.ss_root else {
+            return;
+        };
+        unsafe {
+            if let (Ok(group), Ok(anim)) = (
+                gpu.dcomp.CreateEffectGroup(),
+                gpu.dcomp.CreateAnimation(),
+            ) {
+                const T: f32 = 0.32;
+                // Smooth cubic ease-out from 1.0 -> 0.0
+                let c1 = -3.0 / T;
+                let c2 = 3.0 / (T * T);
+                let c3 = -1.0 / (T * T * T);
+                let _ = anim.AddCubic(0.0, 1.0, c1, c2, c3);
+                let _ = anim.End(T as f64, 0.0);
+                let _ = group.SetOpacity(&anim);
+                if root.SetEffect(&group).is_ok() {
+                    self.ss_effect = Some(group);
+                    let _ = gpu.dcomp.Commit();
+                }
+            }
+        }
+    }
+
+    /// Tears down the screensaver DirectComposition target & visual (0 overhead when inactive).
+    pub fn detach_screensaver(&mut self, gpu: &GpuContext) {
+        if self.ss_target.is_none() && self.ss_video.is_none() {
+            return;
+        }
+        unsafe {
+            if let Some(ref root) = self.ss_root {
+                let _ = root.SetEffect(None);
+            }
+            if let Some(ref video) = self.ss_video {
+                let _ = video.SetContent(None);
+                let _ = video.SetTransform(None);
+            }
+        }
+        self.ss_effect = None;
+        self.ss_video = None;
+        self.ss_root = None;
+        self.ss_target = None;
+        unsafe {
+            let _ = gpu.dcomp.Commit();
+        }
+    }
+
+    fn bind_video_content(
+        &mut self,
+        content: &IUnknown,
+        scale: Option<&IDCompositionScaleTransform>,
+        offset_x: f32,
+        offset_y: f32,
+    ) -> Result<()> {
+        unsafe {
+            self.visual.SetOffsetX2(offset_x)?;
+            self.visual.SetOffsetY2(offset_y)?;
+            if let Some(s) = scale {
+                self.visual.SetTransform(s)?;
+            } else {
+                let _ = self.visual.SetTransform(None);
+            }
+            self.visual.SetContent(content)?;
+
+            if let Some(ref ss_v) = self.ss_video {
+                let _ = ss_v.SetOffsetX2(offset_x);
+                let _ = ss_v.SetOffsetY2(offset_y);
+                if let Some(s) = scale {
+                    let _ = ss_v.SetTransform(s);
+                } else {
+                    let _ = ss_v.SetTransform(None);
+                }
+                let _ = ss_v.SetContent(content);
+            }
+        }
+        self.active_content = Some(content.clone());
+        self.active_scale = scale.cloned();
+        self.active_offset = (offset_x, offset_y);
+        Ok(())
+    }
+
     /// Drops all swapchain / video processor / shader GPU buffers (used during Hibernate).
     pub fn release_surfaces(&mut self, gpu: &GpuContext) {
+        self.detach_screensaver(gpu);
+        self.active_content = None;
+        self.active_scale = None;
+        self.active_offset = (0.0, 0.0);
         self.decode_sc = None;
         self.nv12_direct = None;
         self.vp_state = None;
@@ -901,7 +1053,8 @@ impl DirectCompPresenter {
                     .ok()?;
 
                 let dcomp_surface = gpu.dcomp.CreateSurfaceFromHandle(surface_handle)?;
-                self.visual.SetContent(&dcomp_surface)?;
+                let content: IUnknown = dcomp_surface.cast()?;
+                self.bind_video_content(&content, None, 0.0, 0.0)?;
                 self.sync_fade_animation(gpu, false);
                 gpu.dcomp.Commit()?;
 
@@ -1080,10 +1233,13 @@ impl DirectCompPresenter {
                 scale.SetScaleX2(sx)?;
                 scale.SetScaleY2(sy)?;
 
-                self.visual.SetOffsetX2(dst_rect.left as f32)?;
-                self.visual.SetOffsetY2(dst_rect.top as f32)?;
-                self.visual.SetTransform(&scale)?;
-                self.visual.SetContent(&dcomp_surface)?;
+                let content: IUnknown = dcomp_surface.cast()?;
+                self.bind_video_content(
+                    &content,
+                    Some(&scale),
+                    dst_rect.left as f32,
+                    dst_rect.top as f32,
+                )?;
                 self.sync_fade_animation(gpu, false);
                 gpu.dcomp.Commit()?;
 
@@ -1345,7 +1501,8 @@ impl DirectCompPresenter {
 
             if needs_rebuild {
                 st.swapchain.Present(0, DXGI_PRESENT(0)).ok()?;
-                self.visual.SetContent(&st.swapchain)?;
+                let content: IUnknown = st.swapchain.cast()?;
+                self.bind_video_content(&content, None, 0.0, 0.0)?;
             }
         }
 
@@ -1639,7 +1796,8 @@ impl DirectCompPresenter {
 
             if needs_rebuild {
                 st.swapchain.Present(0, DXGI_PRESENT(0)).ok()?;
-                self.visual.SetContent(&st.swapchain)?;
+                let content: IUnknown = st.swapchain.cast()?;
+                self.bind_video_content(&content, None, 0.0, 0.0)?;
             }
         }
 

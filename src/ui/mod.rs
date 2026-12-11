@@ -116,6 +116,8 @@ pub(super) enum Action {
     SetFpsCap(u32),
     SetSpeedPercent(u32),
     SetDimPercent(u8),
+    SetScreensaverIdleMins(u32),
+    PreviewScreensaver,
     SetOcclusionMode(OcclusionMode),
     SetHibernateDelay(u32),
     ToggleHibernateFullscreen,
@@ -1847,6 +1849,13 @@ impl SettingsApp {
             Action::SetDimPercent(dim) => {
                 self.config.dim_percent = dim;
                 self.save_and_reload(s.toast_saved);
+            }
+            Action::SetScreensaverIdleMins(mins) => {
+                self.config.screensaver_idle_mins = mins;
+                self.save_and_reload(s.toast_saved);
+            }
+            Action::PreviewScreensaver => {
+                self.send_ipc_async_and_refresh("PREVIEW_SCREENSAVER", true);
             }
             Action::SetOcclusionMode(m) => {
                 self.config.occlusion_mode = m;
@@ -4598,7 +4607,62 @@ impl SettingsApp {
             false,
             Action::SetSpeedPercent,
         );
-        y + card2_h
+        y += card2_h + SECTION_GAP;
+
+        // Section 3: macOS-style Same-Timeline Dynamic Screensaver
+        y = self.draw_section_label_v2(x, y, w, s.sec_screensaver);
+        let ss_opts = [
+            (s.opt_off, 0u32),
+            ("1m", 1u32),
+            ("3m", 3u32),
+            ("5m", 5u32),
+            ("10m", 10u32),
+            ("15m", 15u32),
+        ];
+        let ss_labels = [s.opt_off, "1m", "3m", "5m", "10m", "15m"];
+        let h_ss_idle = measure_segmented_row_height(
+            w,
+            s.lbl_screensaver_idle,
+            !s.sub_screensaver_idle.is_empty(),
+            &ss_labels,
+        );
+        let card3_h = h_ss_idle + H_ROW;
+        self.draw_card(rect(x, y, x + w, y + card3_h));
+        let ry3 = self.draw_segmented_row(
+            x,
+            y,
+            w,
+            s.lbl_screensaver_idle,
+            s.sub_screensaver_idle,
+            &ss_opts,
+            self.config.screensaver_idle_mins,
+            true,
+            Action::SetScreensaverIdleMins,
+        );
+        let btn_w = (estimate_text_width_dip(s.btn_screensaver_preview) + 40.0).clamp(112.0, 200.0);
+        let btn_rc = rect(
+            x + w - SP_4 - btn_w,
+            ry3 + (H_ROW - H_CTRL) * 0.5,
+            x + w - SP_4,
+            ry3 + (H_ROW + H_CTRL) * 0.5,
+        );
+        self.renderer.draw_text(
+            s.lbl_screensaver_preview,
+            rect(x + SP_4, ry3, btn_rc.left - SP_3, ry3 + H_ROW),
+            &self.renderer.font_body,
+            self.palette.text_primary,
+            false,
+            false,
+            true,
+        );
+        self.draw_button_v2(
+            btn_rc,
+            Some("\u{E768}"),
+            s.btn_screensaver_preview,
+            ButtonKind::Secondary,
+            Action::PreviewScreensaver,
+        );
+        y + card3_h
     }
 
     /// Power, Sleep & Occlusion, and Per-App Rules settings (Spec 6.3).

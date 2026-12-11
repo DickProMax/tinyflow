@@ -131,6 +131,8 @@ struct WorkerControl {
     dst_w: u32,
     dst_h: u32,
     notify_eof: bool,
+    screensaver_hwnd: isize,
+    screensaver_fade_out: bool,
     stop: bool,
 }
 
@@ -174,6 +176,8 @@ impl MonitorPlayer {
                 dst_w: dst_w.max(2),
                 dst_h: dst_h.max(2),
                 notify_eof,
+                screensaver_hwnd: 0,
+                screensaver_fade_out: false,
                 stop: false,
             }),
             Condvar::new(),
@@ -283,6 +287,34 @@ impl MonitorPlayer {
         }
     }
 
+    pub fn set_screensaver_hwnd(&self, ss_hwnd: Option<HWND>) {
+        let (lock, cvar) = &*self.control;
+        if let Ok(mut guard) = lock.lock() {
+            let raw = ss_hwnd.map(|h| h.0 as isize).unwrap_or(0);
+            if guard.screensaver_hwnd != raw || guard.screensaver_fade_out {
+                guard.screensaver_hwnd = raw;
+                guard.screensaver_fade_out = false;
+                cvar.notify_all();
+                if let Some(ref p) = self.pacer {
+                    p.wake();
+                }
+            }
+        }
+    }
+
+    pub fn begin_screensaver_fade_out(&self) {
+        let (lock, cvar) = &*self.control;
+        if let Ok(mut guard) = lock.lock() {
+            if guard.screensaver_hwnd != 0 && !guard.screensaver_fade_out {
+                guard.screensaver_fade_out = true;
+                cvar.notify_all();
+                if let Some(ref p) = self.pacer {
+                    p.wake();
+                }
+            }
+        }
+    }
+
     pub fn set_state(&self, desired_state: PlaybackState, fps_cap: u32) {
         let (lock, cvar) = &*self.control;
         if let Ok(mut guard) = lock.lock() {
@@ -376,12 +408,29 @@ fn run_worker_loop(
     let mut last_tele_sig: Option<(PlaybackState, RenderPath, bool, u32, u32)> = None;
     let mut dwm_poll_counter = 0u32;
     let mut cached_dwm_timing: Option<(i64, i64, i64)> = None; // (qpc_freq, qpc_vblank, refresh_period)
+    let mut attached_ss_hwnd: isize = 0;
+    let mut ss_fade_started = false;
 
     loop {
         let cfg = {
             let (lock, cvar) = &*control;
             let mut guard = lock.lock().unwrap();
             loop {
+                // Keep same-timeline DirectComposition screensaver binding synced even while paused/idle.
+                if guard.screensaver_hwnd != attached_ss_hwnd {
+                    attached_ss_hwnd = guard.screensaver_hwnd;
+                    ss_fade_started = false;
+                    if attached_ss_hwnd != 0 {
+                        let _ = presenter
+                            .attach_screensaver(&gpu, HWND(attached_ss_hwnd as *mut _));
+                    } else {
+                        presenter.detach_screensaver(&gpu);
+                    }
+                } else if guard.screensaver_fade_out && !ss_fade_started && attached_ss_hwnd != 0 {
+                    ss_fade_started = true;
+                    presenter.begin_screensaver_fade_out(&gpu);
+                }
+
                 if guard.stop {
                     break guard.clone();
                 }
@@ -757,7 +806,9 @@ fn run_worker_loop(
                                     | PlaybackState::Hibernated
                                     | PlaybackState::NoVideo
                             )
-                            || guard.video_path != opened_path;
+                            || guard.video_path != opened_path
+                            || guard.screensaver_hwnd != attached_ss_hwnd
+                            || (guard.screensaver_fade_out && !ss_fade_started);
                         if !stop_or_idle {
                             p.reset_wake();
                         }
@@ -782,6 +833,19 @@ fn run_worker_loop(
                         drop(staged);
                         continue;
                     }
+                    if guard.screensaver_hwnd != attached_ss_hwnd {
+                        attached_ss_hwnd = guard.screensaver_hwnd;
+                        ss_fade_started = false;
+                        if attached_ss_hwnd != 0 {
+                            let _ = presenter
+                                .attach_screensaver(&gpu, HWND(attached_ss_hwnd as *mut _));
+                        } else {
+                            presenter.detach_screensaver(&gpu);
+                        }
+                    } else if guard.screensaver_fade_out && !ss_fade_started && attached_ss_hwnd != 0 {
+                        ss_fade_started = true;
+                        presenter.begin_screensaver_fade_out(&gpu);
+                    }
                 } else {
                     let (lock, cvar) = &*control;
                     let guard = lock.lock().unwrap();
@@ -797,6 +861,19 @@ fn run_worker_loop(
                     {
                         drop(staged);
                         continue;
+                    }
+                    if guard.screensaver_hwnd != attached_ss_hwnd {
+                        attached_ss_hwnd = guard.screensaver_hwnd;
+                        ss_fade_started = false;
+                        if attached_ss_hwnd != 0 {
+                            let _ = presenter
+                                .attach_screensaver(&gpu, HWND(attached_ss_hwnd as *mut _));
+                        } else {
+                            presenter.detach_screensaver(&gpu);
+                        }
+                    } else if guard.screensaver_fade_out && !ss_fade_started && attached_ss_hwnd != 0 {
+                        ss_fade_started = true;
+                        presenter.begin_screensaver_fade_out(&gpu);
                     }
                 }
             } else if now > next_frame_due + frame_interval * 2 {

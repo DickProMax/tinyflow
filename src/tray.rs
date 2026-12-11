@@ -26,6 +26,7 @@ pub const CMD_TOGGLE_PAUSE: usize = 1003;
 pub const CMD_NEXT_WALL: usize = 1004;
 pub const CMD_REATTACH: usize = 1005;
 pub const CMD_TRIM_VRAM: usize = 1006;
+pub const CMD_SCREENSAVER: usize = 1007;
 pub const CMD_QUIT: usize = 1099;
 pub const CMD_RECENT_BASE: usize = 1200;
 pub const CMD_RECENT_MAX: usize = 6;
@@ -212,6 +213,12 @@ pub fn show_tray_context_menu(
             MF_STRING,
             CMD_REATTACH,
             &HSTRING::from(s.tray_reattach),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            CMD_SCREENSAVER,
+            &HSTRING::from(s.tray_screensaver),
         );
         let _ = AppendMenuW(menu, MF_STRING, CMD_TRIM_VRAM, &HSTRING::from(s.tray_trim));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
