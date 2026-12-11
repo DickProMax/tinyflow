@@ -129,8 +129,9 @@ pub struct Strings {
     pub loading_thumb: &'static str,
     pub lbl_library_count: &'static str,
 
-    // Eco & Playback tab
-    pub sec_playback: &'static str,
+    // Playback & Power tabs
+    pub sec_display: &'static str,
+    pub sec_pacing: &'static str,
     pub lbl_scale: &'static str,
     pub sub_scale: &'static str,
     pub opt_cover: &'static str,
@@ -161,7 +162,7 @@ pub struct Strings {
     pub ctx_delete_file: &'static str,
     pub ctx_confirm_delete_file: &'static str,
 
-    pub sec_occlusion: &'static str,
+    pub sec_sleep: &'static str,
     pub lbl_occ: &'static str,
     pub sub_occ: &'static str,
     pub opt_occ_smart: &'static str,
@@ -173,15 +174,13 @@ pub struct Strings {
     pub tog_battery_saver: &'static str,
     pub tog_static_sync: &'static str,
     pub tog_hotkeys: &'static str,
+    pub sub_hotkeys: &'static str,
 
-    pub sec_laptop_auto: &'static str,
+    pub sec_power: &'static str,
     pub lbl_battery: &'static str,
     pub sub_battery: &'static str,
     pub opt_bat_pause: &'static str,
-    pub lbl_playlist: &'static str,
-    pub sub_playlist: &'static str,
     pub lbl_playlist_order: &'static str,
-    pub sub_playlist_order: &'static str,
     pub opt_order_seq: &'static str,
     pub opt_order_rand: &'static str,
     pub opt_on_video_end: &'static str,
@@ -226,6 +225,7 @@ pub struct Strings {
     pub no_video_selected: &'static str,
     pub daemon_offline_diag: &'static str,
 
+    pub sec_general: &'static str,
     pub sec_install: &'static str,
     pub lbl_language: &'static str,
     pub opt_lang_auto: &'static str,
@@ -258,10 +258,13 @@ pub struct Strings {
     pub star_btn_later: &'static str,
     pub star_btn_never: &'static str,
     pub toast_star_thanks: &'static str,
-    #[allow(dead_code)]
     pub state_on: &'static str,
-    #[allow(dead_code)]
     pub state_off: &'static str,
+    pub st_engine_active: &'static str,
+    pub st_engine_eco: &'static str,
+    pub st_engine_paused: &'static str,
+    pub st_engine_hibernated: &'static str,
+    pub st_engine_idle: &'static str,
 
     // Tray & dialogs
     pub tray_tip_default: &'static str,
@@ -351,7 +354,8 @@ static STR_ZH: Strings = Strings {
     loading_thumb: "生成预览...",
     lbl_library_count: "{n} 个视频 · 拖动排序",
 
-    sec_playback: "显示与播放",
+    sec_display: "画面",
+    sec_pacing: "播放",
     lbl_scale: "填充模式",
     sub_scale: "设置视频适配屏幕的方式：裁切填充、等比完整居中或拉伸铺满。",
     opt_cover: "裁切填充",
@@ -382,7 +386,7 @@ static STR_ZH: Strings = Strings {
     ctx_delete_file: "移至回收站",
     ctx_confirm_delete_file: "确认移至回收站？",
 
-    sec_occlusion: "节能与防闪烁",
+    sec_sleep: "休眠与遮挡",
     lbl_occ: "遮挡检测",
     sub_occ: "当桌面被其他窗口遮挡时自动暂停播放。智能区域按覆盖面积判定，最大化窗口仅在窗口最大化时触发。",
     opt_occ_smart: "智能区域",
@@ -394,15 +398,13 @@ static STR_ZH: Strings = Strings {
     tog_battery_saver: "系统节能模式自动休眠",
     tog_static_sync: "同步首帧至系统静态壁纸（防止闪烁）",
     tog_hotkeys: "启用全局快捷键 (Ctrl+Alt+Shift+P/N)",
+    sub_hotkeys: "全局快捷键：Ctrl+Alt+Shift+P 暂停/恢复播放，Ctrl+Alt+Shift+N 切换下一张壁纸。",
 
-    sec_laptop_auto: "电源与轮播",
+    sec_power: "电源",
     lbl_battery: "电池供电策略",
     sub_battery: "设备切换至电池供电时，自动按所选策略限制帧率或暂停休眠。",
     opt_bat_pause: "暂停休眠",
-    lbl_playlist: "轮播间隔",
-    sub_playlist: "启用壁纸分组后，按播完、固定间隔或每次启动自动切换至组内下一张壁纸。",
     lbl_playlist_order: "轮播顺序",
-    sub_playlist_order: "设置分组内壁纸的切换方式：按排序依次循环，或每轮不重复随机播放。",
     opt_order_seq: "顺序循环",
     opt_order_rand: "随机轮播",
     opt_on_video_end: "播完切换",
@@ -446,7 +448,8 @@ static STR_ZH: Strings = Strings {
     no_video_selected: "未选择壁纸",
     daemon_offline_diag: "后台引擎未运行（启动 tinyflow.exe 后将实时显示渲染路径、显卡与内存诊断）",
 
-    sec_install: "常规设置与应用管理",
+    sec_general: "常规",
+    sec_install: "安装",
     lbl_language: "界面语言",
     opt_lang_auto: "跟随系统",
     lbl_ui_theme: "外观主题",
@@ -480,6 +483,11 @@ static STR_ZH: Strings = Strings {
     toast_star_thanks: "感谢支持！已打开 GitHub 项目主页",
     state_on: "开",
     state_off: "关",
+    st_engine_active: "播放中",
+    st_engine_eco: "节能限帧",
+    st_engine_paused: "已暂停",
+    st_engine_hibernated: "深度休眠",
+    st_engine_idle: "空闲",
 
     tray_tip_default: "TinyFlow — 轻量化动态壁纸引擎",
     tray_open_settings: "打开主界面...",
@@ -557,7 +565,8 @@ static STR_JA: Strings = Strings {
     loading_thumb: "読込中...",
     lbl_library_count: "{n} 本の動画 · ドラッグで並替",
 
-    sec_playback: "映像と再生",
+    sec_display: "映像",
+    sec_pacing: "再生",
     lbl_scale: "表示サイズ",
     sub_scale: "画面への表示方法を設定します（切り抜き・全体表示・引き伸ばし）。",
     opt_cover: "切り抜き",
@@ -588,7 +597,7 @@ static STR_JA: Strings = Strings {
     ctx_delete_file: "ファイルを削除",
     ctx_confirm_delete_file: "ゴミ箱へ移動しますか？",
 
-    sec_occlusion: "休止と保護",
+    sec_sleep: "休止と遮蔽",
     lbl_occ: "遮蔽で停止",
     sub_occ: "ウィンドウでデスクトップが隠れた際に再生を一時停止します。",
     opt_occ_smart: "精密判定",
@@ -600,15 +609,13 @@ static STR_JA: Strings = Strings {
     tog_battery_saver: "Win11 バッテリー節約時休止",
     tog_static_sync: "先頭フレームを静止画壁紙に同期",
     tog_hotkeys: "ホットキー (Ctrl+Alt+Shift+P/N)",
+    sub_hotkeys: "グローバルホットキー：Ctrl+Alt+Shift+P 一時停止/再開、Ctrl+Alt+Shift+N 次の壁紙へ切替。",
 
-    sec_laptop_auto: "電源と切替",
+    sec_power: "電源",
     lbl_battery: "バッテリー駆動",
     sub_battery: "バッテリー駆動に切り替わった際のフレームレート制限または休止動作を設定します。",
     opt_bat_pause: "自動休止",
-    lbl_playlist: "グループ切替",
-    sub_playlist: "動画グループ再生時、終了時・一定時間・起動時に次の動画へ切り替えます。",
     lbl_playlist_order: "グループ再生順",
-    sub_playlist_order: "グループ内の再生順を選択順にループするか、重複なしでランダム再生するか設定します。",
     opt_order_seq: "順番ループ",
     opt_order_rand: "ランダム",
     opt_on_video_end: "終了時",
@@ -652,7 +659,8 @@ static STR_JA: Strings = Strings {
     no_video_selected: "動画未設定",
     daemon_offline_diag: "常駐プロセス未起動（tinyflow.exe 起動後に MPO / GPU 診断を表示）",
 
-    sec_install: "一般と管理",
+    sec_general: "一般",
+    sec_install: "インストール",
     lbl_language: "表示言語",
     opt_lang_auto: "自動",
     lbl_ui_theme: "テーマ",
@@ -686,6 +694,11 @@ static STR_JA: Strings = Strings {
     toast_star_thanks: "応援ありがとうございます！GitHub を開きました",
     state_on: "オン",
     state_off: "オフ",
+    st_engine_active: "再生中",
+    st_engine_eco: "省電力",
+    st_engine_paused: "一時停止",
+    st_engine_hibernated: "休止中",
+    st_engine_idle: "待機中",
 
     tray_tip_default: "TinyFlow — 超省電力ライブ壁紙",
     tray_open_settings: "TinyFlow 設定を開く...",
@@ -763,7 +776,8 @@ static STR_EN: Strings = Strings {
     loading_thumb: "Loading...",
     lbl_library_count: "{n} videos · Drag to reorder",
 
-    sec_playback: "Display & Playback",
+    sec_display: "Display",
+    sec_pacing: "Playback",
     lbl_scale: "Scaling Mode",
     sub_scale: "Choose how the video fits the screen: Crop to Fill, Fit (Aspect Ratio), or Stretch.",
     opt_cover: "Crop to Fill",
@@ -794,7 +808,7 @@ static STR_EN: Strings = Strings {
     ctx_delete_file: "Move to Recycle Bin",
     ctx_confirm_delete_file: "Move to Recycle Bin?",
 
-    sec_occlusion: "Power Saving & Anti-Flicker",
+    sec_sleep: "Sleep & Occlusion",
     lbl_occ: "Occlusion Detection",
     sub_occ: "Automatically pauses playback when windows cover the desktop. Smart Region measures covered area; Maximized triggers on maximized windows.",
     opt_occ_smart: "Smart Region",
@@ -806,15 +820,13 @@ static STR_EN: Strings = Strings {
     tog_battery_saver: "Hibernate when Windows Energy Saver is active",
     tog_static_sync: "Sync first frame to static desktop wallpaper",
     tog_hotkeys: "Enable global shortcuts (Ctrl+Alt+Shift+P/N)",
+    sub_hotkeys: "Global shortcuts: Ctrl+Alt+Shift+P to Pause/Resume, Ctrl+Alt+Shift+N for Next Wallpaper.",
 
-    sec_laptop_auto: "Power & Rotation",
+    sec_power: "Power",
     lbl_battery: "Battery Policy",
     sub_battery: "Limits frame rate or hibernates playback automatically when running on battery power.",
     opt_bat_pause: "Hibernate",
-    lbl_playlist: "Rotation Interval",
-    sub_playlist: "Switches to the next wallpaper in the active group on video end, fixed interval, or app launch.",
     lbl_playlist_order: "Rotation Order",
-    sub_playlist_order: "Plays wallpapers in the active group sequentially or in non-repeating random order.",
     opt_order_seq: "Sequential",
     opt_order_rand: "Shuffle",
     opt_on_video_end: "On End",
@@ -858,7 +870,8 @@ static STR_EN: Strings = Strings {
     no_video_selected: "No wallpaper selected",
     daemon_offline_diag: "Engine offline (launch tinyflow.exe to inspect live render path, GPU, and RAM metrics)",
 
-    sec_install: "General & Installation",
+    sec_general: "General",
+    sec_install: "Installation",
     lbl_language: "Language",
     opt_lang_auto: "System Default",
     lbl_ui_theme: "Appearance",
@@ -892,6 +905,11 @@ static STR_EN: Strings = Strings {
     toast_star_thanks: "Thank you! Opened TinyFlow on GitHub",
     state_on: "On",
     state_off: "Off",
+    st_engine_active: "Playing",
+    st_engine_eco: "Eco Throttled",
+    st_engine_paused: "Paused",
+    st_engine_hibernated: "Sleeping",
+    st_engine_idle: "Idle",
 
     tray_tip_default: "TinyFlow — Ultra-Low-Power Live Wallpaper",
     tray_open_settings: "Open TinyFlow Settings...",
@@ -969,7 +987,8 @@ static STR_ES: Strings = Strings {
     loading_thumb: "Cargando...",
     lbl_library_count: "{n} videos · Arrastra para ordenar",
 
-    sec_playback: "Reproducción",
+    sec_display: "Pantalla",
+    sec_pacing: "Reproducción",
     lbl_scale: "Ajuste",
     sub_scale: "Define cómo se adapta el video a la pantalla: rellenar recortando, contener completo o estirar.",
     opt_cover: "Rellenar",
@@ -1000,7 +1019,7 @@ static STR_ES: Strings = Strings {
     ctx_delete_file: "Eliminar archivo",
     ctx_confirm_delete_file: "¿Enviar a la papelera?",
 
-    sec_occlusion: "Oclusión y pausa",
+    sec_sleep: "Suspensión y oclusión",
     lbl_occ: "Pausa auto",
     sub_occ: "Pausa la reproducción cuando las ventanas cubren el escritorio (por área cubierta o ventana maximizada).",
     opt_occ_smart: "Inteligente",
@@ -1012,15 +1031,13 @@ static STR_ES: Strings = Strings {
     tog_battery_saver: "Hibernar en Ahorro de Win11",
     tog_static_sync: "Sincronizar cuadro 0 al fondo estático",
     tog_hotkeys: "Atajos globales (Ctrl+Alt+Shift+P/N)",
+    sub_hotkeys: "Atajos globales: Ctrl+Alt+Shift+P para Pausar/Reanudar, Ctrl+Alt+Shift+N para Siguiente fondo.",
 
-    sec_laptop_auto: "Batería y grupo",
+    sec_power: "Energía",
     lbl_battery: "Con batería",
     sub_battery: "Reduce los FPS o hiberna la reproducción automáticamente al usar batería.",
     opt_bat_pause: "Hibernar",
-    lbl_playlist: "Cambio de grupo",
-    sub_playlist: "Cambia al siguiente video del grupo activo al finalizar, por intervalo fijo o al iniciar.",
     lbl_playlist_order: "Modo del grupo",
-    sub_playlist_order: "Reproduce el grupo en el orden seleccionado o en orden aleatorio sin repetir por ciclo.",
     opt_order_seq: "Secuencial",
     opt_order_rand: "Aleatorio",
     opt_on_video_end: "Al fin",
@@ -1064,7 +1081,8 @@ static STR_ES: Strings = Strings {
     no_video_selected: "Sin video",
     daemon_offline_diag: "Servicio inactivo (abre tinyflow.exe para ver MPO, GPU y memoria)",
 
-    sec_install: "General e instalación",
+    sec_general: "General",
+    sec_install: "Instalación",
     lbl_language: "Idioma",
     opt_lang_auto: "Auto",
     lbl_ui_theme: "Tema",
@@ -1098,6 +1116,11 @@ static STR_ES: Strings = Strings {
     toast_star_thanks: "¡Gracias! Se abrió TinyFlow en GitHub",
     state_on: "Activado",
     state_off: "Desactivado",
+    st_engine_active: "Reproduciendo",
+    st_engine_eco: "Modo eco",
+    st_engine_paused: "Pausado",
+    st_engine_hibernated: "Hibernado",
+    st_engine_idle: "Inactivo",
 
     tray_tip_default: "TinyFlow — Fondo animado de bajo consumo",
     tray_open_settings: "Abrir ajustes de TinyFlow...",
@@ -1175,7 +1198,8 @@ static STR_FR: Strings = Strings {
     loading_thumb: "Chargement...",
     lbl_library_count: "{n} vidéos · Glisser pour trier",
 
-    sec_playback: "Lecture",
+    sec_display: "Affichage",
+    sec_pacing: "Lecture",
     lbl_scale: "Remplissage",
     sub_scale: "Définit l'adaptation à l'écran : remplir en recadrant, adapter entièrement ou étirer.",
     opt_cover: "Remplir",
@@ -1206,7 +1230,7 @@ static STR_FR: Strings = Strings {
     ctx_delete_file: "Supprimer le fichier",
     ctx_confirm_delete_file: "Mettre à la corbeille ?",
 
-    sec_occlusion: "Veille et protection",
+    sec_sleep: "Veille et occlusion",
     lbl_occ: "Pause auto",
     sub_occ: "Met la lecture en pause lorsque le bureau est recouvert par des fenêtres.",
     opt_occ_smart: "Intelligent",
@@ -1218,15 +1242,13 @@ static STR_FR: Strings = Strings {
     tog_battery_saver: "Veille en économiseur Win11",
     tog_static_sync: "Synchro image 0 sur le fond statique",
     tog_hotkeys: "Raccourcis globaux (Ctrl+Alt+Shift+P/N)",
+    sub_hotkeys: "Raccourcis globaux : Ctrl+Alt+Shift+P pour Pause/Lire, Ctrl+Alt+Shift+N pour Fond suivant.",
 
-    sec_laptop_auto: "Batterie et groupe",
+    sec_power: "Alimentation",
     lbl_battery: "Sur batterie",
     sub_battery: "Limite les FPS ou met en veille automatiquement lors du passage sur batterie.",
     opt_bat_pause: "Veille",
-    lbl_playlist: "Changement groupe",
-    sub_playlist: "Passe à la vidéo suivante du groupe actif en fin de vidéo, par intervalle ou au démarrage.",
     lbl_playlist_order: "Mode du groupe",
-    sub_playlist_order: "Lit le groupe dans l'ordre sélectionné ou en ordre aléatoire sans répétition par cycle.",
     opt_order_seq: "Séquentiel",
     opt_order_rand: "Aléatoire",
     opt_on_video_end: "En fin",
@@ -1270,7 +1292,8 @@ static STR_FR: Strings = Strings {
     no_video_selected: "Aucune vidéo",
     daemon_offline_diag: "Service arrêté (lancez tinyflow.exe pour voir MPO, GPU et RAM)",
 
-    sec_install: "Général et installation",
+    sec_general: "Général",
+    sec_install: "Installation",
     lbl_language: "Langue",
     opt_lang_auto: "Auto",
     lbl_ui_theme: "Thème",
@@ -1304,6 +1327,11 @@ static STR_FR: Strings = Strings {
     toast_star_thanks: "Merci ! Page GitHub de TinyFlow ouverte",
     state_on: "Activé",
     state_off: "Désactivé",
+    st_engine_active: "Lecture",
+    st_engine_eco: "Éco",
+    st_engine_paused: "En pause",
+    st_engine_hibernated: "En veille",
+    st_engine_idle: "Inactif",
 
     tray_tip_default: "TinyFlow — Fond animé ultra-économe",
     tray_open_settings: "Ouvrir les paramètres TinyFlow...",
@@ -1349,6 +1377,17 @@ static STR_FR: Strings = Strings {
     uninstall_done_body: "TinyFlow a été désinstallé proprement (service, démarrage auto, Menu Démarrer et entrée Apps supprimés).",
 };
 
+pub fn localized_engine_state(lang: Lang, st: &str) -> &'static str {
+    let s = tr(lang);
+    match st {
+        "Active" => s.st_engine_active,
+        "EcoThrottled" => s.st_engine_eco,
+        "Paused" => s.st_engine_paused,
+        "Hibernated" => s.st_engine_hibernated,
+        _ => s.st_engine_idle,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1362,5 +1401,19 @@ mod tests {
         assert_eq!(lang_from_win32_langid(0x0C0A), Lang::Es); // es-ES
         assert_eq!(lang_from_win32_langid(0x040C), Lang::Fr); // fr-FR
         assert_eq!(lang_from_win32_langid(0x0407), Lang::En); // de-DE fallback -> En
+    }
+
+    #[test]
+    fn localized_engine_state_covers_all_states_and_languages() {
+        let langs = [Lang::Zh, Lang::Ja, Lang::En, Lang::Es, Lang::Fr];
+        let states = ["Active", "EcoThrottled", "Paused", "Hibernated", "Idle"];
+        for lang in langs {
+            for st in states {
+                let text = localized_engine_state(lang, st);
+                assert!(!text.is_empty());
+                assert_ne!(text, "EcoThrottled");
+                assert_ne!(text, "Hibernated");
+            }
+        }
     }
 }

@@ -51,7 +51,7 @@ use crate::config::{
     ImportResolution, OcclusionMode, PlaylistOrder, PlaylistScheduler, ScaleMode, UiLayout,
     UiThemeStyle, PLAYLIST_ON_BOOT, PLAYLIST_ON_VIDEO_END,
 };
-use crate::i18n::{tr, Lang, LanguageSetting};
+use crate::i18n::{localized_engine_state, tr, Lang, LanguageSetting};
 use crate::icon::{create_window_icons, render_app_icon_bgra};
 use crate::install::{
     copy_text_to_clipboard, detect_install_status, install_self, open_github_star_page,
@@ -61,14 +61,17 @@ use crate::ipc::{self, DaemonTelemetry};
 use crate::monitor::occlusion::enumerate_running_window_apps;
 use crate::tray::{pick_executable_name, pick_video_files};
 use metrics::{
-    CONTENT_MAX_W, DEFAULT_H_DIP, DEFAULT_W_DIP, H_CTRL, H_ROW, H_STATUS, MIN_H_DIP, MIN_W_DIP,
-    NAV_COLLAPSE_BELOW, NAV_ITEM_H, NAV_W, NAV_W_COMPACT, PAGE_PAD_TOP, PAGE_PAD_X, R_CARD,
-    R_CTRL, R_INNER, SP_1, SP_2, SP_3, SP_4, SP_5,
+    CONTENT_MAX_W, DEFAULT_H_DIP, DEFAULT_W_DIP, H_CTRL, H_ROW, H_ROW_COMPACT, H_STATUS,
+    MIN_H_DIP, MIN_W_DIP, NAV_COLLAPSE_BELOW, NAV_ITEM_H, NAV_W, NAV_W_COMPACT, PAGE_PAD_TOP,
+    PAGE_PAD_X, R_CARD, R_CTRL, R_INNER, SECTION_GAP, SP_1, SP_2, SP_3, SP_4, SP_5,
 };
 use renderer::D2DRenderer;
 use theme::{apply_win11_mica, rgba, ThemePalette};
 use thumbnails::{ThumbnailLoader, WM_THUMBNAIL_READY};
-use widgets::{measure_segmented_width, strip_legacy_icon_prefix, ButtonKind, InfoBarKind};
+use widgets::{
+    measure_segmented_row_height, measure_segmented_width, strip_legacy_icon_prefix, ButtonKind,
+    InfoBarKind,
+};
 
 const SETTINGS_CLASS: PCWSTR = w!("TinyFlowSettingsWindow");
 const BRAND_ICON_KEY: &str = "__tinyflow_brand_icon__";
@@ -1968,7 +1971,7 @@ impl SettingsApp {
                     s.tab_playback,
                     None,
                 );
-                self.draw_playback_page_legacy(content_x, y_p, content_w)
+                self.draw_playback_page(content_x, y_p, content_w)
             }
             Tab::Power => {
                 let y_p = self.draw_page_header(
@@ -1978,7 +1981,7 @@ impl SettingsApp {
                     s.tab_power,
                     None,
                 );
-                self.draw_power_page_legacy(content_x, y_p, content_w)
+                self.draw_power_page(content_x, y_p, content_w)
             }
             Tab::System => {
                 let y_p = self.draw_page_header(
@@ -1988,7 +1991,7 @@ impl SettingsApp {
                     s.tab_system,
                     None,
                 );
-                self.draw_system_diag_page(content_x, y_p, content_w)
+                self.draw_system_page(content_x, y_p, content_w)
             }
         };
 
@@ -2374,7 +2377,7 @@ impl SettingsApp {
                 );
                 self.renderer.fill_circle(cx + 5.0, card_rc.top + 19.0, 3.5, dot_col);
                 self.renderer.draw_text(
-                    st,
+                    localized_engine_state(self.lang, st),
                     rect(cx + 15.0, card_rc.top + 10.0, cr, card_rc.top + 28.0),
                     &self.renderer.font_body_semi,
                     p.text_primary,
@@ -3876,11 +3879,11 @@ impl SettingsApp {
 
         let preview_slot_w = (w * 0.36).clamp(168.0, 218.0);
         let preview_slot_h = (row_h - 16.0).max(62.0);
-        let preview_slot_r = x + w - 12.0;
+        let preview_slot_r = x + w - SP_4;
         let preview_slot_l = preview_slot_r - preview_slot_w;
         let preview_slot_t = y + (row_h - preview_slot_h) * 0.5;
 
-        let left_l = x + 12.0;
+        let left_l = x + SP_4;
         let left_r = (preview_slot_l - 14.0).max(left_l + 160.0);
 
         // Row 1 (left): crisp title + info icon
@@ -4193,333 +4196,387 @@ impl SettingsApp {
         });
     }
 
-    /// Playback, Color, Pacing, Occlusion, Anti-Flash, Battery, Playlist & App Rules.
-    fn draw_playback_page_legacy(&mut self, x: f32, mut y: f32, w: f32) -> f32 {
+    /// Display & Pacing settings (Spec 6.2).
+    fn draw_playback_page(&mut self, x: f32, mut y: f32, w: f32) -> f32 {
         let s = tr(self.lang);
-        let row_h = 34.0;
 
-        // Section 1: Display, Color & Pacing (4 rows, + inline Cover framing box when Cover is active)
-        y = self.draw_section_label(x, y, w, s.sec_playback);
+        // Section 1: Display & Framing
+        y = self.draw_section_label_v2(x, y, w, s.sec_display);
+        let scale_opts = [
+            (s.opt_cover, ScaleMode::Cover),
+            (s.opt_contain, ScaleMode::Contain),
+            (s.opt_stretch, ScaleMode::Stretch),
+        ];
+        let scale_labels = [s.opt_cover, s.opt_contain, s.opt_stretch];
+        let dim_opts = [
+            ("0%", 0u8),
+            ("15%", 15u8),
+            ("30%", 30u8),
+            ("45%", 45u8),
+            ("60%", 60u8),
+        ];
+        let dim_labels = ["0%", "15%", "30%", "45%", "60%"];
+
+        let h_scale = measure_segmented_row_height(
+            w,
+            s.lbl_scale,
+            !s.sub_scale.is_empty(),
+            &scale_labels,
+        );
         let show_cover_box = self.config.scale_mode == ScaleMode::Cover;
-        let cover_box_h = if show_cover_box { 88.0 } else { 0.0 };
-        let grp1_h = row_h * 4.0 + cover_box_h;
-        let grp1 = rect(x, y, x + w, y + grp1_h);
-        self.renderer.fill_glass(grp1, 8.0, self.palette.card_bg, self.palette.glass_rim);
-        self.renderer
-            .stroke_round_rect(grp1, 8.0, self.palette.card_border, 1.0);
+        let cover_box_h = if show_cover_box { 92.0 } else { 0.0 };
+        let h_dim =
+            measure_segmented_row_height(w, s.lbl_dim, !s.sub_dim.is_empty(), &dim_labels);
+        let card1_h = h_scale + cover_box_h + h_dim;
 
-        let mut ry = y;
-        self.draw_inline_segmented(
+        self.draw_card(rect(x, y, x + w, y + card1_h));
+        let mut ry = self.draw_segmented_row(
             x,
-            ry,
+            y,
             w,
             s.lbl_scale,
             s.sub_scale,
-            &[
-                (s.opt_cover, ScaleMode::Cover),
-                (s.opt_contain, ScaleMode::Contain),
-                (s.opt_stretch, ScaleMode::Stretch),
-            ],
+            &scale_opts,
             self.config.scale_mode,
+            true,
             Action::SetScaleMode,
         );
-        ry += row_h;
-        self.draw_divider(x, ry, w);
-
         if show_cover_box {
             self.draw_cover_framing_row(x, ry, w, cover_box_h);
             ry += cover_box_h;
-            self.draw_divider(x, ry, w);
+            self.draw_row_divider(x, ry, w);
         }
-
-        self.draw_inline_segmented(
-            x,
-            ry,
-            w,
-            s.lbl_fps,
-            s.sub_fps,
-            &[
-                ("24", 24u32),
-                (s.opt_fps_rec, 30u32),
-                ("60", 60u32),
-                (s.opt_fps_native, 0u32),
-            ],
-            self.config.fps_cap,
-            Action::SetFpsCap,
-        );
-        ry += row_h;
-        self.draw_divider(x, ry, w);
-
-        self.draw_inline_segmented(
-            x,
-            ry,
-            w,
-            s.lbl_speed,
-            s.sub_speed,
-            &[
-                ("0.5x", 50u32),
-                ("0.75x", 75u32),
-                ("1.0x", 100u32),
-                ("1.25x", 125u32),
-            ],
-            self.config.speed_percent,
-            Action::SetSpeedPercent,
-        );
-        ry += row_h;
-        self.draw_divider(x, ry, w);
-
-        self.draw_inline_segmented(
+        let _ = self.draw_segmented_row(
             x,
             ry,
             w,
             s.lbl_dim,
             s.sub_dim,
-            &[
-                ("0%", 0u8),
-                ("15%", 15u8),
-                ("30%", 30u8),
-                ("45%", 45u8),
-                ("60%", 60u8),
-            ],
+            &dim_opts,
             self.config.dim_percent,
+            false,
             Action::SetDimPercent,
         );
-        y += grp1_h + 7.0;
-        y
+        y += card1_h + SECTION_GAP;
+
+        // Section 2: Playback Pacing
+        y = self.draw_section_label_v2(x, y, w, s.sec_pacing);
+        let fps_opts = [
+            ("24", 24u32),
+            (s.opt_fps_rec, 30u32),
+            ("60", 60u32),
+            (s.opt_fps_native, 0u32),
+        ];
+        let fps_labels = ["24", s.opt_fps_rec, "60", s.opt_fps_native];
+        let speed_opts = [
+            ("0.5x", 50u32),
+            ("0.75x", 75u32),
+            ("1.0x", 100u32),
+            ("1.25x", 125u32),
+        ];
+        let speed_labels = ["0.5x", "0.75x", "1.0x", "1.25x"];
+
+        let h_fps =
+            measure_segmented_row_height(w, s.lbl_fps, !s.sub_fps.is_empty(), &fps_labels);
+        let h_speed = measure_segmented_row_height(
+            w,
+            s.lbl_speed,
+            !s.sub_speed.is_empty(),
+            &speed_labels,
+        );
+        let card2_h = h_fps + h_speed;
+
+        self.draw_card(rect(x, y, x + w, y + card2_h));
+        let ry2 = self.draw_segmented_row(
+            x,
+            y,
+            w,
+            s.lbl_fps,
+            s.sub_fps,
+            &fps_opts,
+            self.config.fps_cap,
+            true,
+            Action::SetFpsCap,
+        );
+        let _ = self.draw_segmented_row(
+            x,
+            ry2,
+            w,
+            s.lbl_speed,
+            s.sub_speed,
+            &speed_opts,
+            self.config.speed_percent,
+            false,
+            Action::SetSpeedPercent,
+        );
+        y + card2_h
     }
 
-    fn draw_power_page_legacy(&mut self, x: f32, mut y: f32, w: f32) -> f32 {
+    /// Power, Sleep & Occlusion, and Per-App Rules settings (Spec 6.3).
+    fn draw_power_page(&mut self, x: f32, mut y: f32, w: f32) -> f32 {
+        let p = self.palette;
         let s = tr(self.lang);
-        let row_h = 34.0;
 
-        // Section 2: Battery & Playlist Group (4 rows)
-        y = self.draw_section_label(x, y, w, s.sec_laptop_auto);
-        let grp2 = rect(x, y, x + w, y + row_h * 4.0);
-        self.renderer.fill_glass(grp2, 8.0, self.palette.card_bg, self.palette.glass_rim);
-        self.renderer
-            .stroke_round_rect(grp2, 8.0, self.palette.card_border, 1.0);
+        // Section 1: Power & Battery
+        y = self.draw_section_label_v2(x, y, w, s.sec_power);
+        let bat_opts = [
+            (s.opt_bat_pause, BatteryPolicy::Pause),
+            ("24", BatteryPolicy::Fps24),
+            (s.opt_fps_rec, BatteryPolicy::Fps30),
+            ("60", BatteryPolicy::Fps60),
+            (s.opt_fps_native, BatteryPolicy::Native),
+        ];
+        let bat_labels = [
+            s.opt_bat_pause,
+            "24",
+            s.opt_fps_rec,
+            "60",
+            s.opt_fps_native,
+        ];
+        let h_bat = measure_segmented_row_height(
+            w,
+            s.lbl_battery,
+            !s.sub_battery.is_empty(),
+            &bat_labels,
+        );
+        let card1_h = h_bat + H_ROW * 3.0;
+        self.draw_card(rect(x, y, x + w, y + card1_h));
 
-        self.draw_inline_segmented(
+        let mut ry = self.draw_segmented_row(
             x,
             y,
             w,
             s.lbl_battery,
             s.sub_battery,
-            &[
-                (s.opt_bat_pause, BatteryPolicy::Pause),
-                ("24", BatteryPolicy::Fps24),
-                (s.opt_fps_rec, BatteryPolicy::Fps30),
-                ("60", BatteryPolicy::Fps60),
-                (s.opt_fps_native, BatteryPolicy::Native),
-            ],
+            &bat_opts,
             self.config.battery_policy,
+            true,
             Action::SetBatteryPolicy,
         );
-        self.draw_divider(x, y + row_h, w);
-
-        self.draw_inline_segmented(
+        ry = self.draw_toggle_row(
             x,
-            y + row_h,
+            ry,
             w,
-            s.lbl_playlist,
-            s.sub_playlist,
-            &[
-                (s.opt_off, 0u32),
-                (s.opt_on_video_end, PLAYLIST_ON_VIDEO_END),
-                ("5m", 5u32),
-                ("15m", 15u32),
-                ("30m", 30u32),
-                ("60m", 60u32),
-                (s.opt_on_boot, PLAYLIST_ON_BOOT),
-            ],
-            self.config.playlist_interval_mins,
-            Action::SetPlaylistInterval,
+            s.tog_battery_saver,
+            "",
+            self.config.pause_on_battery_saver,
+            true,
+            Action::TogglePauseBatterySaver,
         );
-        self.draw_divider(x, y + row_h * 2.0, w);
-
-        self.draw_inline_segmented(
+        ry = self.draw_toggle_row(
             x,
-            y + row_h * 2.0,
+            ry,
             w,
-            s.lbl_playlist_order,
-            s.sub_playlist_order,
-            &[
-                (s.opt_order_seq, PlaylistOrder::Sequential),
-                (s.opt_order_rand, PlaylistOrder::Random),
-            ],
-            self.config.playlist_order,
-            Action::SetPlaylistOrder,
+            s.tog_prefer_igpu,
+            "",
+            self.config.prefer_igpu,
+            true,
+            Action::TogglePreferIgpu,
         );
-        self.draw_divider(x, y + row_h * 3.0, w);
-
-        self.draw_paired_toggles(
+        let _ = self.draw_toggle_row(
             x,
-            y + row_h * 3.0,
+            ry,
             w,
-            (
-                s.tog_prefer_igpu,
-                self.config.prefer_igpu,
-                Action::TogglePreferIgpu,
-            ),
-            (s.tog_eco_qos, self.config.eco_qos, Action::ToggleEcoQos),
+            s.tog_eco_qos,
+            "",
+            self.config.eco_qos,
+            false,
+            Action::ToggleEcoQos,
         );
-        y += row_h * 4.0 + 7.0;
+        y += card1_h + SECTION_GAP;
 
-        // Section 3: Occlusion Hibernate, Anti-Flash & Hotkeys (4 rows)
-        y = self.draw_section_label(x, y, w, s.sec_occlusion);
-        let grp3 = rect(x, y, x + w, y + row_h * 4.0);
-        self.renderer.fill_glass(grp3, 8.0, self.palette.card_bg, self.palette.glass_rim);
-        self.renderer
-            .stroke_round_rect(grp3, 8.0, self.palette.card_border, 1.0);
+        // Section 2: Smart Sleep & Occlusion
+        y = self.draw_section_label_v2(x, y, w, s.sec_sleep);
+        let occ_opts = [
+            (s.opt_occ_smart, OcclusionMode::SmartPerMonitor),
+            (s.opt_occ_max, OcclusionMode::MaximizedOnly),
+            (s.opt_off, OcclusionMode::Never),
+        ];
+        let occ_labels = [s.opt_occ_smart, s.opt_occ_max, s.opt_off];
+        let hib_opts = [
+            ("5s", 5u32),
+            ("15s", 15u32),
+            ("30s", 30u32),
+            ("60s", 60u32),
+            (s.opt_off, 0u32),
+        ];
+        let hib_labels = ["5s", "15s", "30s", "60s", s.opt_off];
 
-        self.draw_inline_segmented(
+        let h_occ =
+            measure_segmented_row_height(w, s.lbl_occ, !s.sub_occ.is_empty(), &occ_labels);
+        let h_hib = measure_segmented_row_height(
+            w,
+            s.lbl_hib_delay,
+            !s.sub_hib_delay.is_empty(),
+            &hib_labels,
+        );
+        let card2_h = h_occ + h_hib + H_ROW;
+        self.draw_card(rect(x, y, x + w, y + card2_h));
+
+        let mut ry2 = self.draw_segmented_row(
             x,
             y,
             w,
             s.lbl_occ,
             s.sub_occ,
-            &[
-                (s.opt_occ_smart, OcclusionMode::SmartPerMonitor),
-                (s.opt_occ_max, OcclusionMode::MaximizedOnly),
-                (s.opt_off, OcclusionMode::Never),
-            ],
+            &occ_opts,
             self.config.occlusion_mode,
+            true,
             Action::SetOcclusionMode,
         );
-        self.draw_divider(x, y + row_h, w);
-
-        self.draw_inline_segmented(
+        ry2 = self.draw_segmented_row(
             x,
-            y + row_h,
+            ry2,
             w,
             s.lbl_hib_delay,
             s.sub_hib_delay,
-            &[
-                ("5s", 5u32),
-                ("15s", 15u32),
-                ("30s", 30u32),
-                ("60s", 60u32),
-                (s.opt_off, 0u32),
-            ],
+            &hib_opts,
             self.config.hibernate_delay_secs,
+            true,
             Action::SetHibernateDelay,
         );
-        self.draw_divider(x, y + row_h * 2.0, w);
-
-        self.draw_paired_toggles(
+        let _ = self.draw_toggle_row(
             x,
-            y + row_h * 2.0,
+            ry2,
             w,
-            (
-                s.tog_fs_hibernate,
-                self.config.hibernate_on_fullscreen,
-                Action::ToggleHibernateFullscreen,
-            ),
-            (
-                s.tog_battery_saver,
-                self.config.pause_on_battery_saver,
-                Action::TogglePauseBatterySaver,
-            ),
+            s.tog_fs_hibernate,
+            "",
+            self.config.hibernate_on_fullscreen,
+            false,
+            Action::ToggleHibernateFullscreen,
         );
-        self.draw_divider(x, y + row_h * 3.0, w);
+        y += card2_h + SECTION_GAP;
 
-        self.draw_paired_toggles(
-            x,
-            y + row_h * 3.0,
-            w,
-            (
-                s.tog_static_sync,
-                self.config.sync_static_wallpaper,
-                Action::ToggleSyncStatic,
-            ),
-            (
-                s.tog_hotkeys,
-                self.config.hotkeys_enabled,
-                Action::ToggleHotkeys,
-            ),
-        );
-        let p = self.palette;
-        y += row_h * 4.0 + 7.0;
-
-        // Section 4: Zero-INI Graphical Per-App Rules (Blacklist & Whitelist + Running Apps + .exe Picker)
-        y = self.draw_section_label(x, y, w, s.sec_app_rules);
-
+        // Section 3: Per-App Rules (Blacklist & Whitelist + Running Apps + .exe Picker)
+        y = self.draw_section_label_v2(x, y, w, s.sec_app_rules);
         let bl_chips = self.build_app_rule_chips(true);
         let wl_chips = self.build_app_rule_chips(false);
-        let bl_h = measure_chip_flow_height(w - 24.0, &bl_chips);
-        let wl_h = measure_chip_flow_height(w - 24.0, &wl_chips);
-        let block1_h = 30.0 + bl_h + 8.0;
-        let block2_h = 30.0 + wl_h + 8.0;
-        let grp4_h = block1_h + block2_h;
+        let flow_w = (w - SP_4 * 2.0).max(120.0);
+        let bl_h = measure_chip_flow_height(flow_w, &bl_chips);
+        let wl_h = measure_chip_flow_height(flow_w, &wl_chips);
 
-        let grp4 = rect(x, y, x + w, y + grp4_h);
-        self.renderer.fill_glass(grp4, 8.0, p.card_bg, p.glass_rim);
-        self.renderer
-            .stroke_round_rect(grp4, 8.0, p.card_border, 1.0);
+        let pick_clean = strip_legacy_icon_prefix(s.btn_pick_exe);
+        let pick_w = (estimate_text_width_dip(pick_clean) + 38.0).clamp(88.0, 152.0);
+        let refresh_lbl = s
+            .lbl_running_apps
+            .trim_end_matches(':')
+            .trim_end_matches('：')
+            .trim();
+        let refresh_w = (estimate_text_width_dip(refresh_lbl) + 38.0).clamp(88.0, 156.0);
 
-        // Sub-block 1: Force-Hibernate Blacklist (compact header + click-to-open info icon)
-        let bl_max_x = x + w - 216.0;
+        let bl_title_need = estimate_text_width_dip(s.lbl_blacklist) + 28.0;
+        let bl_wrap = bl_title_need + pick_w + refresh_w + SP_4 * 2.0 + SP_2 * 2.0 > w;
+        let bl_hdr_h = if bl_wrap { 40.0 + H_CTRL + SP_2 } else { 44.0 };
+
+        let wl_title_need = estimate_text_width_dip(s.lbl_whitelist) + 28.0;
+        let wl_wrap = wl_title_need + pick_w + SP_4 * 2.0 + SP_2 > w;
+        let wl_hdr_h = if wl_wrap { 40.0 + H_CTRL + SP_2 } else { 44.0 };
+
+        let block1_h = bl_hdr_h + bl_h + SP_4;
+        let block2_h = wl_hdr_h + wl_h + SP_4;
+        let card3_h = block1_h + block2_h;
+
+        self.draw_card(rect(x, y, x + w, y + card3_h));
+
+        // Sub-block 1: Blacklist
+        let bl_title_r = if bl_wrap {
+            x + w - SP_4
+        } else {
+            x + w - SP_4 - pick_w - refresh_w - SP_2 * 2.0
+        };
+        let bl_title_max = if s.sub_blacklist.is_empty() {
+            bl_title_r
+        } else {
+            bl_title_r - 22.0
+        };
         self.renderer.draw_text(
             s.lbl_blacklist,
-            rect(x + 12.0, y + 4.0, bl_max_x - 20.0, y + 28.0),
+            rect(x + SP_4, y + 10.0, bl_title_max.max(x + SP_4 + 40.0), y + 34.0),
             &self.renderer.font_body_semi,
             p.text_primary,
             false,
             false,
             true,
         );
-        let bl_info_cx = (x + 12.0 + estimate_text_width_dip(s.lbl_blacklist) + 12.0)
-            .min(bl_max_x - 8.0);
-        self.draw_info_button(bl_info_cx, y + 16.0, s.sub_blacklist);
-        self.draw_button(
-            rect(x + w - 198.0, y + 5.0, x + w - 110.0, y + 27.0),
+        if !s.sub_blacklist.is_empty() {
+            let bl_info_cx =
+                (x + SP_4 + estimate_text_width_dip(s.lbl_blacklist) + 12.0).min(bl_title_r - 10.0);
+            self.draw_info_button(bl_info_cx, y + 22.0, s.sub_blacklist);
+        }
+        let (bl_btn_y, bl_pick_x, bl_ref_x) = if bl_wrap {
+            (y + 40.0, x + SP_4, x + SP_4 + pick_w + SP_2)
+        } else {
+            (
+                y + 7.0,
+                x + w - SP_4 - refresh_w - SP_2 - pick_w,
+                x + w - SP_4 - refresh_w,
+            )
+        };
+        self.draw_button_v2(
+            rect(bl_pick_x, bl_btn_y, bl_pick_x + pick_w, bl_btn_y + H_CTRL),
+            Some("\u{E710}"),
             s.btn_pick_exe,
-            false,
+            ButtonKind::Secondary,
             Action::PickBlacklistExe,
         );
-        let refresh_lbl = format!(
-            "↻ {}",
-            s.lbl_running_apps
-                .trim_end_matches(':')
-                .trim_end_matches('：')
-                .trim()
-        );
-        self.draw_button(
-            rect(x + w - 104.0, y + 5.0, x + w - 12.0, y + 27.0),
-            &refresh_lbl,
-            false,
+        self.draw_button_v2(
+            rect(bl_ref_x, bl_btn_y, bl_ref_x + refresh_w, bl_btn_y + H_CTRL),
+            Some("\u{E72C}"),
+            refresh_lbl,
+            ButtonKind::Secondary,
             Action::RefreshRunningApps,
         );
-        self.draw_chip_flow(x + 12.0, y + 32.0, w - 24.0, &bl_chips);
+        self.draw_chip_flow(x + SP_4, y + bl_hdr_h, flow_w, &bl_chips);
 
         // Divider between Blacklist & Whitelist
         let mid_y = y + block1_h;
-        self.draw_divider(x, mid_y, w);
+        self.draw_row_divider(x, mid_y, w);
 
-        // Sub-block 2: Ignore-Occlusion Whitelist (compact header + click-to-open info icon)
-        let wl_max_x = x + w - 116.0;
+        // Sub-block 2: Whitelist
+        let wl_title_r = if wl_wrap {
+            x + w - SP_4
+        } else {
+            x + w - SP_4 - pick_w - SP_2
+        };
+        let wl_title_max = if s.sub_whitelist.is_empty() {
+            wl_title_r
+        } else {
+            wl_title_r - 22.0
+        };
         self.renderer.draw_text(
             s.lbl_whitelist,
-            rect(x + 12.0, mid_y + 4.0, wl_max_x - 20.0, mid_y + 28.0),
+            rect(
+                x + SP_4,
+                mid_y + 10.0,
+                wl_title_max.max(x + SP_4 + 40.0),
+                mid_y + 34.0,
+            ),
             &self.renderer.font_body_semi,
             p.text_primary,
             false,
             false,
             true,
         );
-        let wl_info_cx = (x + 12.0 + estimate_text_width_dip(s.lbl_whitelist) + 12.0)
-            .min(wl_max_x - 8.0);
-        self.draw_info_button(wl_info_cx, mid_y + 16.0, s.sub_whitelist);
-        self.draw_button(
-            rect(x + w - 100.0, mid_y + 5.0, x + w - 12.0, mid_y + 27.0),
+        if !s.sub_whitelist.is_empty() {
+            let wl_info_cx = (x + SP_4 + estimate_text_width_dip(s.lbl_whitelist) + 12.0)
+                .min(wl_title_r - 10.0);
+            self.draw_info_button(wl_info_cx, mid_y + 22.0, s.sub_whitelist);
+        }
+        let (wl_btn_y, wl_pick_x) = if wl_wrap {
+            (mid_y + 40.0, x + SP_4)
+        } else {
+            (mid_y + 7.0, x + w - SP_4 - pick_w)
+        };
+        self.draw_button_v2(
+            rect(wl_pick_x, wl_btn_y, wl_pick_x + pick_w, wl_btn_y + H_CTRL),
+            Some("\u{E710}"),
             s.btn_pick_exe,
-            false,
+            ButtonKind::Secondary,
             Action::PickWhitelistExe,
         );
-        self.draw_chip_flow(x + 12.0, mid_y + 32.0, w - 24.0, &wl_chips);
+        self.draw_chip_flow(x + SP_4, mid_y + wl_hdr_h, flow_w, &wl_chips);
 
-        y += grp4_h + 7.0;
-        y
+        y + card3_h
     }
 
     fn build_app_rule_chips(&self, is_blacklist: bool) -> Vec<(String, bool, Action)> {
@@ -4574,29 +4631,28 @@ impl SettingsApp {
     ) {
         let mut cx = x;
         let mut cy = y;
-        let chip_h = 22.0;
-        let gap_x = 6.0;
-        let gap_y = 6.0;
+        let chip_h = 28.0;
+        let gap = SP_2;
 
         for (label, active, action) in chips {
             let cw = chip_width_dip(label);
             if cx > x && cx + cw > x + max_w {
                 cx = x;
-                cy += chip_h + gap_y;
+                cy += chip_h + gap;
             }
             let crc = rect(cx, cy, cx + cw, cy + chip_h);
-            self.draw_button(crc, label, *active, action.clone());
-            cx += cw + gap_x;
+            self.draw_chip(crc, label, *active, false, action.clone());
+            cx += cw + gap;
         }
     }
 
-    /// Compact System, Language Switcher, Installation Management & Live Hardware Diagnostics tab.
-    fn draw_system_diag_page(&mut self, x: f32, mut y: f32, w: f32) -> f32 {
+    /// System diagnostics, General preferences, Installation & About page (Spec 6.4).
+    fn draw_system_page(&mut self, x: f32, mut y: f32, w: f32) -> f32 {
         let p = self.palette;
         let s = tr(self.lang);
 
-        // Unified list-style live telemetry card (2 paired key-value rows + per-monitor list)
-        y = self.draw_section_label(x, y, w, s.sec_telemetry);
+        // 1. Running Status (2x2 KPI grid + Monitor card or Offline InfoBar)
+        y = self.draw_section_label_v2(x, y, w, s.sec_telemetry);
         if let Some(tele) = self.telemetry.clone() {
             let kpis = [
                 (
@@ -4627,102 +4683,49 @@ impl SettingsApp {
                 ),
             ];
 
-            if self.config.ui_layout == UiLayout::List {
-                let kpi_row_h = 30.0;
-                let kpi_card_h = kpi_row_h * 2.0;
-                let krc = rect(x, y, x + w, y + kpi_card_h);
-                self.renderer.fill_glass(krc, 8.0, p.card_bg, p.glass_rim);
-                self.renderer
-                    .stroke_round_rect(krc, 8.0, p.card_border, 1.0);
-                let mid = x + w * 0.5;
-                for row in 0..2 {
-                    let ry = y + row as f32 * kpi_row_h;
-                    if row > 0 {
-                        self.draw_divider(x, ry, w);
-                    }
-                    self.renderer
-                        .draw_line(mid, ry + 6.0, mid, ry + kpi_row_h - 6.0, p.divider, 1.0);
-
-                    let (ll, lv) = &kpis[row * 2];
-                    self.renderer.draw_text(
-                        ll,
-                        rect(x + 12.0, ry, x + 98.0, ry + kpi_row_h),
-                        &self.renderer.font_small,
-                        p.text_secondary,
-                        false,
-                        false,
-                        true,
-                    );
-                    self.renderer.draw_text(
-                        lv,
-                        rect(x + 98.0, ry, mid - 12.0, ry + kpi_row_h),
-                        &self.renderer.font_body_semi,
-                        p.text_primary,
-                        false,
-                        true,
-                        true,
-                    );
-
-                    let (rl, rv) = &kpis[row * 2 + 1];
-                    self.renderer.draw_text(
-                        rl,
-                        rect(mid + 12.0, ry, mid + 98.0, ry + kpi_row_h),
-                        &self.renderer.font_small,
-                        p.text_secondary,
-                        false,
-                        false,
-                        true,
-                    );
-                    self.renderer.draw_text(
-                        rv,
-                        rect(mid + 98.0, ry, x + w - 12.0, ry + kpi_row_h),
-                        &self.renderer.font_body_semi,
-                        p.text_primary,
-                        false,
-                        true,
-                        true,
-                    );
-                }
-                y += kpi_card_h + 7.0;
-            } else {
-                let gap = 7.0;
-                let kw = (w - gap * 3.0) / 4.0;
-                let kh = 40.0;
-                for (i, (lbl, val)) in kpis.iter().enumerate() {
-                    let kx = x + i as f32 * (kw + gap);
-                    let krc = rect(kx, y, kx + kw, y + kh);
-                    self.renderer.fill_glass(krc, 8.0, p.card_bg, p.glass_rim);
-                    self.renderer
-                        .stroke_round_rect(krc, 8.0, p.card_border, 1.0);
-                    self.renderer.draw_text(
-                        lbl,
-                        rect(kx + 10.0, y + 4.0, kx + kw - 8.0, y + 17.0),
-                        &self.renderer.font_caption,
-                        p.text_secondary,
-                        false,
-                        false,
-                        true,
-                    );
-                    self.renderer.draw_text(
-                        val,
-                        rect(kx + 10.0, y + 17.0, kx + kw - 8.0, y + 36.0),
-                        &self.renderer.font_body_semi,
-                        p.text_primary,
-                        false,
-                        false,
-                        true,
-                    );
-                }
-                y += kh + 7.0;
+            let cols = if w < 520.0 { 1usize } else { 2usize };
+            let kw = if cols == 1 { w } else { (w - SP_2) * 0.5 };
+            let kh = 56.0;
+            let kpi_rows = if cols == 1 { 4 } else { 2 };
+            for (i, (lbl, val)) in kpis.iter().enumerate() {
+                let col = i % cols;
+                let row = i / cols;
+                let kx = x + col as f32 * (kw + SP_2);
+                let ky = y + row as f32 * (kh + SP_2);
+                let krc = rect(kx, ky, kx + kw, ky + kh);
+                self.draw_card(krc);
+                self.renderer.draw_text(
+                    lbl,
+                    rect(kx + SP_3, ky + 8.0, kx + kw - SP_3, ky + 24.0),
+                    &self.renderer.font_caption,
+                    p.text_secondary,
+                    false,
+                    false,
+                    true,
+                );
+                self.renderer.draw_text(
+                    val,
+                    rect(kx + SP_3, ky + 26.0, kx + kw - SP_3, ky + 48.0),
+                    &self.renderer.font_body_semi,
+                    p.text_primary,
+                    false,
+                    false,
+                    true,
+                );
             }
+            y += kpi_rows as f32 * kh + (kpi_rows - 1) as f32 * SP_2 + SP_3;
 
             if let Some(ref m) = tele.primary {
-                let mrc = rect(x, y, x + w, y + 40.0);
-                self.renderer.fill_glass(mrc, 8.0, p.card_bg, p.glass_rim);
+                let b_reattach_w = (estimate_text_width_dip(s.btn_reattach) + 24.0).clamp(96.0, 156.0);
+                let b_trim_w = (estimate_text_width_dip(s.btn_trim) + 24.0).clamp(84.0, 146.0);
+                let stack_btns = w < 620.0;
+                let mon_h = if stack_btns { 56.0 + H_CTRL + SP_3 } else { 60.0 };
+                let mrc = rect(x, y, x + w, y + mon_h);
+                self.draw_card(mrc);
+
+                let dot_col = state_color(&p, &m.state);
                 self.renderer
-                    .stroke_round_rect(mrc, 8.0, p.card_border, 1.0);
-                self.renderer
-                    .fill_circle(x + 13.0, y + 13.0, 3.6, state_color(&p, &m.state));
+                    .fill_circle(x + SP_4 + 4.0, y + 19.0, 3.8, dot_col);
 
                 let hw = if m.state == "Hibernated" || m.state == "NoVideo" {
                     s.state_sleeping
@@ -4731,13 +4734,19 @@ impl SettingsApp {
                 } else {
                     s.sw_decode_warn
                 };
+                let state_lbl = localized_engine_state(self.lang, &m.state);
                 let l1 = format!(
                     "{}×{}  ·  {}  ·  {}  ·  {}  ·  {:.1} fps",
-                    m.width, m.height, m.state, m.render_path, hw, m.fps
+                    m.width, m.height, state_lbl, m.render_path, hw, m.fps
                 );
+                let text_right = if stack_btns {
+                    x + w - SP_4
+                } else {
+                    x + w - SP_4 - b_reattach_w - b_trim_w - SP_2 * 2.0
+                };
                 self.renderer.draw_text(
                     &l1,
-                    rect(x + 23.0, y + 3.0, x + w - 12.0, y + 21.0),
+                    rect(x + SP_4 + 14.0, y + 9.0, text_right, y + 29.0),
                     &self.renderer.font_body_semi,
                     p.text_primary,
                     false,
@@ -4751,103 +4760,148 @@ impl SettingsApp {
                 };
                 self.renderer.draw_text(
                     &src_line,
-                    rect(x + 23.0, y + 20.0, x + w - 12.0, y + 37.0),
+                    rect(x + SP_4 + 14.0, y + 31.0, text_right, y + 49.0),
                     &self.renderer.font_caption,
                     p.text_secondary,
                     false,
                     false,
                     true,
                 );
-                y += 46.0;
+
+                let (btn_y, rx_reattach, rx_trim) = if stack_btns {
+                    (y + 54.0, x + SP_4, x + SP_4 + b_reattach_w + SP_2)
+                } else {
+                    (
+                        y + (mon_h - H_CTRL) * 0.5,
+                        x + w - SP_4 - b_trim_w - SP_2 - b_reattach_w,
+                        x + w - SP_4 - b_trim_w,
+                    )
+                };
+                self.draw_button_v2(
+                    rect(rx_reattach, btn_y, rx_reattach + b_reattach_w, btn_y + H_CTRL),
+                    None,
+                    s.btn_reattach,
+                    ButtonKind::Secondary,
+                    Action::ReattachDesktop,
+                );
+                self.draw_button_v2(
+                    rect(rx_trim, btn_y, rx_trim + b_trim_w, btn_y + H_CTRL),
+                    None,
+                    s.btn_trim,
+                    ButtonKind::Secondary,
+                    Action::TrimVram,
+                );
+                y += mon_h;
             }
         } else {
-            let empty = rect(x, y, x + w, y + 38.0);
-            self.renderer.fill_glass(empty, 8.0, p.card_bg, p.glass_rim);
-            self.renderer
-                .stroke_round_rect(empty, 8.0, p.card_border, 1.0);
-            self.renderer.draw_text(
+            y = self.draw_info_bar(
+                x,
+                y,
+                w,
+                InfoBarKind::Warn,
                 s.daemon_offline_diag,
-                rect(x + 12.0, y, x + w - 114.0, y + 38.0),
-                &self.renderer.font_small,
-                p.text_secondary,
-                false,
-                false,
-                true,
+                Some((s.btn_start_engine, Action::StartDaemon)),
+                None,
             );
-            self.draw_button(
-                rect(x + w - 104.0, y + 6.0, x + w - 10.0, y + 32.0),
-                s.btn_start_engine,
-                true,
-                Action::StartDaemon,
-            );
-            y += 45.0;
         }
+        y += SECTION_GAP;
 
-        // Language, Theme, Layout, Installation, Autostart & Maintenance card
-        y += 2.0;
-        y = self.draw_section_label(x, y, w, s.sec_install);
-        let row_h = 34.0;
-        let card_h = row_h * 3.0 + 30.0 + 34.0 + 38.0; // 204.0
-        let card = rect(x, y, x + w, y + card_h);
-        self.renderer.fill_glass(card, 8.0, p.card_bg, p.glass_rim);
-        self.renderer
-            .stroke_round_rect(card, 8.0, p.card_border, 1.0);
+        // 2. General Card (Language, Theme, Layout, Autostart, Static Sync, Hotkeys)
+        y = self.draw_section_label_v2(x, y, w, s.sec_general);
+        let lang_opts = [
+            (s.opt_lang_auto, LanguageSetting::Auto),
+            ("中文", LanguageSetting::Zh),
+            ("日本語", LanguageSetting::Ja),
+            ("EN", LanguageSetting::En),
+            ("ES", LanguageSetting::Es),
+            ("FR", LanguageSetting::Fr),
+        ];
+        let lang_labels = [s.opt_lang_auto, "中文", "日本語", "EN", "ES", "FR"];
+        let theme_opts = [
+            (s.opt_theme_win11, UiThemeStyle::Win11),
+            (s.opt_theme_warm, UiThemeStyle::Warm),
+            (s.opt_theme_ocean, UiThemeStyle::Ocean),
+        ];
+        let theme_labels = [s.opt_theme_win11, s.opt_theme_warm, s.opt_theme_ocean];
+        let layout_opts = [
+            (s.opt_layout_grid, UiLayout::Grid),
+            (s.opt_layout_list, UiLayout::List),
+        ];
+        let layout_labels = [s.opt_layout_grid, s.opt_layout_list];
 
-        // Row 1: 5-Language Selector (Auto | 中文 | 日本語 | EN | ES | FR)
-        self.draw_inline_segmented(
+        let h_lang = measure_segmented_row_height(w, s.lbl_language, false, &lang_labels);
+        let h_theme = measure_segmented_row_height(w, s.lbl_ui_theme, false, &theme_labels);
+        let h_layout = measure_segmented_row_height(w, s.lbl_ui_layout, false, &layout_labels);
+        let gen_h = h_lang + h_theme + h_layout + H_ROW * 3.0;
+
+        self.draw_card(rect(x, y, x + w, y + gen_h));
+        let mut gy = self.draw_segmented_row(
             x,
             y,
             w,
             s.lbl_language,
             "",
-            &[
-                (s.opt_lang_auto, LanguageSetting::Auto),
-                ("中文", LanguageSetting::Zh),
-                ("日本語", LanguageSetting::Ja),
-                ("EN", LanguageSetting::En),
-                ("ES", LanguageSetting::Es),
-                ("FR", LanguageSetting::Fr),
-            ],
+            &lang_opts,
             self.config.language,
+            true,
             Action::SetLanguage,
         );
-        self.draw_divider(x, y + row_h, w);
-
-        // Row 2: Visual Theme Style (默认 | 暖色调 | 冷色调)
-        self.draw_inline_segmented(
+        gy = self.draw_segmented_row(
             x,
-            y + row_h,
+            gy,
             w,
             s.lbl_ui_theme,
             "",
-            &[
-                (s.opt_theme_win11, UiThemeStyle::Win11),
-                (s.opt_theme_warm, UiThemeStyle::Warm),
-                (s.opt_theme_ocean, UiThemeStyle::Ocean),
-            ],
+            &theme_opts,
             self.config.ui_theme,
+            true,
             Action::SetUiTheme,
         );
-        self.draw_divider(x, y + row_h * 2.0, w);
-
-        // Row 3: UI Layout Style (卡片 | 列表)
-        self.draw_inline_segmented(
+        gy = self.draw_segmented_row(
             x,
-            y + row_h * 2.0,
+            gy,
             w,
             s.lbl_ui_layout,
             "",
-            &[
-                (s.opt_layout_grid, UiLayout::Grid),
-                (s.opt_layout_list, UiLayout::List),
-            ],
+            &layout_opts,
             self.config.ui_layout,
+            true,
             Action::SetUiLayout,
         );
-        self.draw_divider(x, y + row_h * 3.0, w);
+        gy = self.draw_toggle_row(
+            x,
+            gy,
+            w,
+            s.tog_autostart,
+            "",
+            self.config.autostart,
+            true,
+            Action::ToggleAutostart,
+        );
+        gy = self.draw_toggle_row(
+            x,
+            gy,
+            w,
+            s.tog_static_sync,
+            "",
+            self.config.sync_static_wallpaper,
+            true,
+            Action::ToggleSyncStatic,
+        );
+        let _ = self.draw_toggle_row(
+            x,
+            gy,
+            w,
+            s.tog_hotkeys,
+            s.sub_hotkeys,
+            self.config.hotkeys_enabled,
+            false,
+            Action::ToggleHotkeys,
+        );
+        y += gen_h + SECTION_GAP;
 
-        // Row 4: Install Status
-        let r2y = y + row_h * 3.0;
+        // 3. Installation Card
+        y = self.draw_section_label_v2(x, y, w, s.sec_install);
         let (status_dot, status_text, is_installed) = match &self.install_status {
             InstallStatus::InstalledAndRunningFromInstallDir => (
                 p.status_active,
@@ -4866,262 +4920,133 @@ impl SettingsApp {
             InstallStatus::PortableInDownloads => (p.status_eco, s.st_portable_dl.to_string(), false),
             InstallStatus::Portable => (p.status_paused, s.st_portable.to_string(), false),
         };
+        let inst_lbl = if is_installed {
+            s.btn_repair_shortcuts
+        } else {
+            s.btn_install_now
+        };
+        let b_inst_w = (estimate_text_width_dip(inst_lbl) + 26.0).clamp(96.0, 168.0);
+        let b_open_w = (estimate_text_width_dip(s.btn_open_folder) + 24.0).clamp(88.0, 156.0);
+        let b_rel_w = (estimate_text_width_dip(s.btn_check_update) + 24.0).clamp(88.0, 156.0);
+        let btns_total_w = b_inst_w + b_open_w + b_rel_w + SP_2 * 2.0;
+        let inst_two_rows = w < 680.0 || btns_total_w + 240.0 > w;
+        let inst_h = if inst_two_rows {
+            H_ROW_COMPACT + H_CTRL + SP_3
+        } else {
+            54.0
+        };
 
+        self.draw_card(rect(x, y, x + w, y + inst_h));
+        let status_row_h = if inst_two_rows { H_ROW_COMPACT } else { inst_h };
         self.renderer
-            .fill_circle(x + 14.0, r2y + 15.0, 3.6, status_dot);
+            .fill_circle(x + SP_4 + 4.0, y + status_row_h * 0.5, 3.8, status_dot);
+        let status_r = if inst_two_rows {
+            x + w - SP_4
+        } else {
+            x + w - SP_4 - btns_total_w - SP_3
+        };
         self.renderer.draw_text(
             &status_text,
-            rect(x + 24.0, r2y, x + w - 12.0, r2y + 30.0),
-            &self.renderer.font_small,
+            rect(x + SP_4 + 14.0, y, status_r, y + status_row_h),
+            &self.renderer.font_body,
             p.text_primary,
             false,
             false,
             true,
         );
-        self.draw_divider(x, r2y + 30.0, w);
-
-        // Row 4: Autostart toggle + Open folder + GitHub Releases
-        let r3y = r2y + 30.0;
-        let auto_rc = rect(x + 10.0, r3y + 2.0, x + w - 224.0, r3y + 32.0);
-        self.renderer.draw_text(
-            s.tog_autostart,
-            rect(x + 12.0, r3y, x + w - 282.0, r3y + 34.0),
-            &self.renderer.font_small,
-            p.text_primary,
-            false,
-            false,
-            true,
-        );
-        self.draw_toggle_pill(x + w - 274.0, r3y + 7.0, self.config.autostart);
-        self.hits.push(HitRegion {
-            rect: auto_rc,
-            action: Action::ToggleAutostart,
-        });
-
-        self.draw_button(
-            rect(x + w - 216.0, r3y + 5.0, x + w - 116.0, r3y + 29.0),
-            s.btn_open_folder,
-            false,
-            Action::OpenInstallFolder,
-        );
-        self.draw_button(
-            rect(x + w - 110.0, r3y + 5.0, x + w - 12.0, r3y + 29.0),
-            s.btn_check_update,
-            false,
-            Action::OpenReleases,
-        );
-        self.draw_divider(x, r3y + 34.0, w);
-
-        // Row 5: 3 compact maintenance action buttons
-        let bg = 7.0;
-        let bw = (w - 24.0 - bg * 2.0) / 3.0;
-        let by1 = r3y + 40.0;
-        let by2 = r3y + 66.0;
-
-        self.draw_button(
-            rect(x + 12.0, by1, x + 12.0 + bw, by2),
+        let (inst_by, b1_x) = if inst_two_rows {
+            (y + H_ROW_COMPACT, x + SP_4)
+        } else {
+            (y + (inst_h - H_CTRL) * 0.5, x + w - SP_4 - btns_total_w)
+        };
+        let b2_x = b1_x + b_inst_w + SP_2;
+        let b3_x = b2_x + b_open_w + SP_2;
+        self.draw_button_v2(
+            rect(b1_x, inst_by, b1_x + b_inst_w, inst_by + H_CTRL),
+            None,
+            inst_lbl,
             if is_installed {
-                s.btn_repair_shortcuts
+                ButtonKind::Secondary
             } else {
-                s.btn_install_now
+                ButtonKind::Primary
             },
-            !is_installed,
             Action::InstallToMachine,
         );
-        self.draw_button(
-            rect(x + 12.0 + (bw + bg), by1, x + 12.0 + bw * 2.0 + bg, by2),
-            s.btn_reattach,
-            false,
-            Action::ReattachDesktop,
+        self.draw_button_v2(
+            rect(b2_x, inst_by, b2_x + b_open_w, inst_by + H_CTRL),
+            None,
+            s.btn_open_folder,
+            ButtonKind::Secondary,
+            Action::OpenInstallFolder,
         );
-        self.draw_button(
-            rect(x + 12.0 + (bw + bg) * 2.0, by1, x + w - 12.0, by2),
-            s.btn_trim,
-            false,
-            Action::TrimVram,
+        self.draw_button_v2(
+            rect(b3_x, inst_by, b3_x + b_rel_w, inst_by + H_CTRL),
+            None,
+            s.btn_check_update,
+            ButtonKind::Secondary,
+            Action::OpenReleases,
         );
+        y += inst_h + SECTION_GAP;
 
-        y += card_h + 8.0;
+        // 4. About / Credits Card
+        y = self.draw_section_label_v2(x, y, w, s.sec_credits);
+        let devs = [
+            ("fUrUa", p.accent_start, s.btn_github_star, Action::OpenGithubStar),
+            (
+                "搞哥毛哥首席大技霸",
+                p.accent_end,
+                s.btn_share_project,
+                Action::ShareProject,
+            ),
+        ];
+        let stack_devs = w < 580.0;
+        let dev_h = if stack_devs {
+            SP_2 * 2.0 + 38.0 * 2.0 + SP_2
+        } else {
+            52.0
+        };
+        self.draw_card(rect(x, y, x + w, y + dev_h));
 
-        // Project Developers credits card
-        y = self.draw_section_label(x, y, w, s.sec_credits);
-        let dev_h = 38.0;
-        let dev_card = rect(x, y, x + w, y + dev_h);
-        self.renderer.fill_glass(dev_card, 8.0, p.card_bg, p.glass_rim);
-        self.renderer
-            .stroke_round_rect(dev_card, 8.0, p.card_border, 1.0);
-
-        let devs = ["fUrUa", "搞哥毛哥首席大技霸"];
-        let dev_gap = 8.0;
-        let dev_col_w = (w - 24.0 - dev_gap) * 0.5;
-        for (i, name) in devs.iter().enumerate() {
-            let dx = x + 12.0 + i as f32 * (dev_col_w + dev_gap);
-            let pill = rect(dx, y + 6.0, dx + dev_col_w, y + dev_h - 6.0);
-            self.renderer.fill_round_rect(pill, 6.0, p.control_bg);
-            self.renderer
-                .stroke_round_rect(pill, 6.0, p.control_border, 1.0);
-            self.renderer.fill_circle(
-                dx + 12.0,
-                y + dev_h * 0.5,
-                3.2,
-                if i == 0 { p.accent_start } else { p.accent_end },
-            );
-            let (btn_lbl, btn_act) = if i == 0 {
-                (s.btn_github_star, Action::OpenGithubStar)
+        let dev_col_w = if stack_devs {
+            w - SP_4 * 2.0
+        } else {
+            (w - SP_4 * 2.0 - SP_2) * 0.5
+        };
+        for (i, (name, dot_col, btn_lbl, btn_act)) in devs.iter().enumerate() {
+            let (dx, dy, pill_h) = if stack_devs {
+                (x + SP_4, y + SP_2 + i as f32 * (38.0 + SP_2), 38.0)
             } else {
-                (s.btn_share_project, Action::ShareProject)
+                (x + SP_4 + i as f32 * (dev_col_w + SP_2), y + 8.0, 36.0)
             };
-            let name_w = estimate_text_width_dip(name).max(40.0);
-            let btn_w = (estimate_text_width_dip(btn_lbl) + 18.0)
-                .clamp(68.0, (dev_col_w - 60.0).max(68.0));
-            let btn_x = (dx + 22.0 + name_w + 8.0).min(dx + dev_col_w - btn_w - 6.0);
-            let name_right = (btn_x - 6.0).max(dx + 32.0);
+            let pill = rect(dx, dy, dx + dev_col_w, dy + pill_h);
+            self.renderer.fill_round_rect(pill, R_CTRL, p.control_bg);
+            self.renderer
+                .stroke_round_rect(pill, R_CTRL, p.control_border, 1.0);
+            self.renderer
+                .fill_circle(dx + SP_3, dy + pill_h * 0.5, 3.4, *dot_col);
+
+            let btn_w = (estimate_text_width_dip(btn_lbl) + 22.0)
+                .clamp(76.0, (dev_col_w - 84.0).max(76.0));
+            let btn_x = dx + dev_col_w - btn_w - 6.0;
             self.renderer.draw_text(
                 name,
-                rect(dx + 22.0, y + 6.0, name_right, y + dev_h - 6.0),
+                rect(dx + 22.0, dy, btn_x - SP_2, dy + pill_h),
                 &self.renderer.font_body_semi,
                 p.text_primary,
                 false,
                 false,
                 true,
             );
-            let btn_rc = rect(btn_x, y + 9.0, btn_x + btn_w, y + dev_h - 9.0);
-            let hov = !self.star_prompt_open && pt_in_rect(self.mouse_x, self.mouse_y, btn_rc);
-            if hov {
-                self.renderer.fill_round_rect_gradient(
-                    btn_rc,
-                    5.0,
-                    p.accent_hover_start,
-                    p.accent_hover_mid,
-                    p.accent_hover_end,
-                );
-            } else {
-                self.renderer.fill_round_rect(btn_rc, 5.0, p.mint_soft);
-                self.renderer
-                    .stroke_round_rect(btn_rc, 5.0, p.accent, 0.95);
-            }
-            self.renderer.draw_text(
-                btn_lbl,
-                btn_rc,
-                &self.renderer.font_caption,
-                if hov { p.accent_text } else { p.accent },
-                true,
-                false,
-                true,
+            let btn_rc = rect(
+                btn_x,
+                dy + (pill_h - 26.0) * 0.5,
+                btn_x + btn_w,
+                dy + (pill_h + 26.0) * 0.5,
             );
-            self.hits.push(HitRegion {
-                rect: btn_rc,
-                action: btn_act,
-            });
+            self.draw_button_v2(btn_rc, None, btn_lbl, ButtonKind::Secondary, btn_act.clone());
         }
 
-        y + dev_h + 6.0
-    }
-
-    fn draw_divider(&self, x: f32, y: f32, w: f32) {
-        self.renderer
-            .draw_line(x + 12.0, y, x + w - 12.0, y, self.palette.divider, 1.0);
-    }
-
-    fn draw_section_label(&self, x: f32, y: f32, w: f32, title: &str) -> f32 {
-        let p = self.palette;
-        self.renderer.fill_round_rect_gradient(
-            rect(x + 2.0, y + 3.0, x + 5.0, y + 14.0),
-            1.5,
-            p.accent_start,
-            p.accent_mid,
-            p.accent_end,
-        );
-        self.renderer.draw_text(
-            title,
-            rect(x + 10.0, y, x + w, y + 17.0),
-            &self.renderer.font_heading,
-            p.text_primary,
-            false,
-            false,
-            true,
-        );
-        y + 20.0
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_inline_segmented<T: Copy + PartialEq>(
-        &mut self,
-        x: f32,
-        y: f32,
-        w: f32,
-        title: &str,
-        sub: &str,
-        options: &[(&str, T)],
-        current: T,
-        make_action: fn(T) -> Action,
-    ) {
-        let p = self.palette;
-        let label_col_w = (w * 0.24).clamp(132.0, 154.0);
-        let seg_area_w = (w - label_col_w - 24.0).max(240.0);
-        let left_max = x + 12.0 + label_col_w;
-        let has_info = !sub.is_empty();
-        let title_right = if has_info { left_max - 20.0 } else { left_max };
-
-        self.renderer.draw_text(
-            title,
-            rect(x + 12.0, y, title_right, y + 34.0),
-            &self.renderer.font_body_semi,
-            p.text_primary,
-            false,
-            false,
-            true,
-        );
-        if has_info {
-            let info_cx = (x + 12.0 + estimate_text_width_dip(title) + 12.0).min(left_max - 8.0);
-            self.draw_info_button(info_cx, y + 17.0, sub);
-        }
-
-        let gap = 4.0;
-        let n = options.len().max(1);
-        let bw = (seg_area_w - gap * (n - 1) as f32) / n as f32;
-        let start_x = x + w - 12.0 - seg_area_w;
-
-        for (i, (lbl, val)) in options.iter().enumerate() {
-            let bx = start_x + i as f32 * (bw + gap);
-            let brc = rect(bx, y + 5.0, bx + bw, y + 29.0);
-            let active = *val == current;
-            let hov = pt_in_rect(self.mouse_x, self.mouse_y, brc);
-
-            if active {
-                self.renderer.fill_round_rect_gradient(brc, 6.0, p.accent_start, p.accent_mid, p.accent_end);
-                self.renderer.draw_text(
-                    lbl,
-                    brc,
-                    &self.renderer.font_caption,
-                    p.accent_text,
-                    true,
-                    false,
-                    true,
-                );
-            } else {
-                self.renderer.fill_round_rect(
-                    brc,
-                    6.0,
-                    if hov { p.card_hover } else { p.control_bg },
-                );
-                self.renderer
-                    .stroke_round_rect(brc, 6.0, p.control_border, 0.9);
-                self.renderer.draw_text(
-                    lbl,
-                    brc,
-                    &self.renderer.font_small,
-                    p.text_primary,
-                    true,
-                    false,
-                    true,
-                );
-            }
-            self.hits.push(HitRegion {
-                rect: brc,
-                action: make_action(*val),
-            });
-        }
+        y + dev_h + SP_2
     }
 
     /// Circular `i` info badge right next to a setting title; clicking toggles the floating info popover.
@@ -5616,115 +5541,6 @@ impl SettingsApp {
         });
     }
 
-    fn draw_paired_toggles(
-        &mut self,
-        x: f32,
-        y: f32,
-        w: f32,
-        left: (&str, bool, Action),
-        right: (&str, bool, Action),
-    ) {
-        let p = self.palette;
-        let mid = x + w * 0.5;
-        self.renderer
-            .draw_line(mid, y + 6.0, mid, y + 28.0, p.divider, 1.0);
-
-        let lrc = rect(x + 4.0, y + 2.0, mid - 4.0, y + 32.0);
-        if pt_in_rect(self.mouse_x, self.mouse_y, lrc) {
-            self.renderer.fill_round_rect(lrc, 6.0, p.nav_hover);
-        }
-        self.renderer.draw_text(
-            left.0,
-            rect(x + 12.0, y, mid - 56.0, y + 34.0),
-            &self.renderer.font_small,
-            p.text_primary,
-            false,
-            false,
-            true,
-        );
-        self.draw_toggle_pill(mid - 50.0, y + 7.0, left.1);
-        self.hits.push(HitRegion {
-            rect: lrc,
-            action: left.2,
-        });
-
-        let rrc = rect(mid + 4.0, y + 2.0, x + w - 4.0, y + 32.0);
-        if pt_in_rect(self.mouse_x, self.mouse_y, rrc) {
-            self.renderer.fill_round_rect(rrc, 6.0, p.nav_hover);
-        }
-        self.renderer.draw_text(
-            right.0,
-            rect(mid + 12.0, y, x + w - 56.0, y + 34.0),
-            &self.renderer.font_small,
-            p.text_primary,
-            false,
-            false,
-            true,
-        );
-        self.draw_toggle_pill(x + w - 50.0, y + 7.0, right.1);
-        self.hits.push(HitRegion {
-            rect: rrc,
-            action: right.2,
-        });
-    }
-
-    fn draw_toggle_pill(&self, x: f32, y: f32, on: bool) {
-        let p = self.palette;
-        let sw = rect(x, y, x + 38.0, y + 20.0);
-        if on {
-            self.renderer.fill_round_rect_gradient(sw, 10.0, p.accent_start, p.accent_mid, p.accent_end);
-            self.renderer
-                .fill_circle(sw.right - 10.0, y + 10.0, 6.2, p.accent_text);
-        } else {
-            self.renderer.fill_round_rect(sw, 10.0, p.control_bg);
-            self.renderer
-                .stroke_round_rect(sw, 10.0, p.control_border, 1.1);
-            self.renderer
-                .fill_circle(sw.left + 10.0, y + 10.0, 5.8, p.text_secondary);
-        }
-    }
-
-    fn draw_button(&mut self, brc: D2D_RECT_F, label: &str, primary: bool, action: Action) {
-        let p = self.palette;
-        let hov = pt_in_rect(self.mouse_x, self.mouse_y, brc);
-        if primary {
-            if hov {
-                self.renderer
-                    .fill_round_rect_gradient(brc, 6.0, p.accent_hover_start, p.accent_hover_mid, p.accent_hover_end);
-            } else {
-                self.renderer
-                    .fill_round_rect_gradient(brc, 6.0, p.accent_start, p.accent_mid, p.accent_end);
-            }
-            self.renderer.draw_text(
-                label,
-                brc,
-                &self.renderer.font_caption,
-                p.accent_text,
-                true,
-                false,
-                true,
-            );
-        } else {
-            self.renderer.fill_round_rect(
-                brc,
-                6.0,
-                if hov { p.card_hover } else { p.control_bg },
-            );
-            self.renderer
-                .stroke_round_rect(brc, 6.0, p.control_border, 0.9);
-            self.renderer.draw_text(
-                label,
-                brc,
-                &self.renderer.font_small,
-                p.text_primary,
-                true,
-                false,
-                true,
-            );
-        }
-        self.hits.push(HitRegion { rect: brc, action });
-    }
-
     fn draw_status_bar(&self, w: f32, h: f32) {
         let p = self.palette;
         let s = tr(self.lang);
@@ -5781,7 +5597,13 @@ impl SettingsApp {
                     .unwrap_or(("Idle", "Idle", 0.0));
                 (
                     state_color(&p, st),
-                    format!("{} · {} · {} · {:.0}fps", st, short_gpu_name(&t.adapter_name), path, fps),
+                    format!(
+                        "{} · {} · {} · {:.0}fps",
+                        localized_engine_state(self.lang, st),
+                        short_gpu_name(&t.adapter_name),
+                        path,
+                        fps
+                    ),
                 )
             } else {
                 (p.text_secondary, s.status_offline_bar.to_string())
@@ -5832,12 +5654,12 @@ fn toggle_app_rule(list: &mut Vec<String>, proc_name: &str) {
 }
 
 fn chip_width_dip(label: &str) -> f32 {
-    (label.chars().count() as f32 * 6.8 + 18.0).clamp(58.0, 148.0)
+    (estimate_text_width_dip(label) + 24.0).clamp(64.0, 168.0)
 }
 
 fn measure_chip_flow_height(max_w: f32, chips: &[(String, bool, Action)]) -> f32 {
     if chips.is_empty() {
-        return 24.0;
+        return 28.0;
     }
     let mut cx = 0.0f32;
     let mut rows = 1usize;
@@ -5847,9 +5669,9 @@ fn measure_chip_flow_height(max_w: f32, chips: &[(String, bool, Action)]) -> f32
             cx = 0.0;
             rows += 1;
         }
-        cx += cw + 6.0;
+        cx += cw + SP_2;
     }
-    rows as f32 * 28.0 - 4.0
+    rows as f32 * 28.0 + (rows.saturating_sub(1) as f32) * SP_2
 }
 
 pub(super) fn estimate_text_width_dip(s: &str) -> f32 {

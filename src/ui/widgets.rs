@@ -50,6 +50,17 @@ pub(super) fn measure_segmented_width(labels: &[&str]) -> f32 {
     4.0 + widths.iter().sum::<f32>() + (n.saturating_sub(1) as f32) * 2.0
 }
 
+pub(super) fn measure_segmented_row_height(
+    w: f32,
+    title: &str,
+    has_info: bool,
+    labels: &[&str],
+) -> f32 {
+    let seg_widths = compute_segmented_widths(labels);
+    let title_w = estimate_text_width_dip(title);
+    compute_segmented_row_layout(0.0, 0.0, w, title_w, has_info, &seg_widths).row_h
+}
+
 pub(super) fn compute_segmented_row_layout(
     x: f32,
     y: f32,
