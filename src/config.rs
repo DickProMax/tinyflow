@@ -480,11 +480,14 @@ impl AppConfig {
     }
 
     pub fn load() -> Self {
+        Self::load_from_path(&Self::config_path())
+    }
+
+    pub fn load_from_path(path: &Path) -> Self {
         let mut cfg = Self::default();
         let mut ignore_loaded = false;
         let mut legacy_cover_offset_x: Option<u8> = None;
-        let path = Self::config_path();
-        if let Ok(text) = fs::read_to_string(&path) {
+        if let Some(text) = read_config_text_with_recovery(path) {
             for raw_line in text.lines() {
                 let line = raw_line.trim();
                 if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
@@ -655,8 +658,13 @@ impl AppConfig {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let dir = Self::config_dir();
-        fs::create_dir_all(&dir)?;
+        self.save_to_path(&Self::config_path())
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
 
         let mut out = String::with_capacity(1536);
         out.push_str("# TinyFlow configuration (UTF-8 INI)\n");
@@ -769,10 +777,7 @@ impl AppConfig {
             }
         }
 
-        let path = Self::config_path();
-        let tmp = dir.join(format!("config.ini.{}.tmp", std::process::id()));
-        fs::write(&tmp, out)?;
-        atomic_replace_file(&tmp, &path)?;
+        write_text_atomic_with_backup(path, &out)?;
         Ok(())
     }
 
@@ -1094,25 +1099,98 @@ impl PlaylistScheduler {
 }
 
 /// Atomically replaces `dst` with `src` using Windows `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`,
-/// eliminating the zero-file window of `remove_file + rename` across concurrent processes.
+/// retrying briefly across transient AV/reader sharing locks so concurrent Daemon/Settings access
+/// never fails or leaves a zero-byte window.
 pub fn atomic_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
     let src_h = HSTRING::from(src.as_os_str());
     let dst_h = HSTRING::from(dst.as_os_str());
-    let ok = unsafe {
-        MoveFileExW(
-            &src_h,
-            &dst_h,
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-        .is_ok()
-    };
-    if ok {
-        Ok(())
-    } else {
-        let err = std::io::Error::last_os_error();
-        let _ = fs::remove_file(src);
-        Err(err)
+    let mut last_err = None;
+    for attempt in 0..4u32 {
+        let ok = unsafe {
+            MoveFileExW(
+                &src_h,
+                &dst_h,
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+            .is_ok()
+        };
+        if ok {
+            return Ok(());
+        }
+        last_err = Some(std::io::Error::last_os_error());
+        if attempt < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(25 * (attempt as u64 + 1)));
+        }
     }
+    let _ = fs::remove_file(src);
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("MoveFileExW failed")))
+}
+
+fn config_backup_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".bak");
+    PathBuf::from(os)
+}
+
+fn is_valid_config_text(text: &str) -> bool {
+    !text.is_empty()
+        && !text.contains('\0')
+        && text.lines().any(|raw| {
+            let line = raw.trim();
+            !line.is_empty() && !line.starts_with('#') && line.contains('=')
+        })
+}
+
+fn read_config_text_with_recovery(path: &Path) -> Option<String> {
+    if let Ok(primary) = fs::read_to_string(path) {
+        if is_valid_config_text(&primary) {
+            return Some(primary);
+        }
+    }
+    let bak = config_backup_path(path);
+    if let Ok(backup) = fs::read_to_string(&bak) {
+        if is_valid_config_text(&backup) {
+            return Some(backup);
+        }
+    }
+    None
+}
+
+/// Writes UTF-8 config text to a sibling temporary file with `sync_all()`, snapshots any existing
+/// valid primary file into a rolling `.bak` backup, and atomically swaps into place.
+pub fn write_text_atomic_with_backup(dst: &Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = dst.parent().unwrap_or_else(|| Path::new("."));
+    let fname = dst
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config.ini");
+    let pid = std::process::id();
+
+    // Snapshot previous valid primary config into `.bak` before replacing.
+    if let Ok(prev) = fs::read_to_string(dst) {
+        if is_valid_config_text(&prev) {
+            let bak = config_backup_path(dst);
+            let bak_tmp = dir.join(format!("{}.{}.bak.tmp", fname, pid));
+            if let Ok(mut bf) = fs::File::create(&bak_tmp) {
+                if bf.write_all(prev.as_bytes()).is_ok() && bf.sync_all().is_ok() {
+                    drop(bf);
+                    let _ = atomic_replace_file(&bak_tmp, &bak);
+                } else {
+                    drop(bf);
+                    let _ = fs::remove_file(&bak_tmp);
+                }
+            }
+        }
+    }
+
+    let tmp = dir.join(format!("{}.{}.tmp", fname, pid));
+    {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+    }
+    atomic_replace_file(&tmp, dst)
 }
 
 /// Inspects a PE executable for an appended self-extracting TinyFlow MP4 trailer.
@@ -1828,5 +1906,43 @@ mod tests {
 
         let uid = current_windows_user_id().expect("Windows USERNAME should be present");
         assert!(!uid.trim().is_empty());
+    }
+
+    #[test]
+    fn atomic_config_save_creates_backup_and_recovers_from_corrupt_primary() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tinyflow_cfg_atomic_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let cfg_path = tmp_dir.join("config.ini");
+        let bak_path = config_backup_path(&cfg_path);
+
+        let mut cfg = AppConfig::default();
+        cfg.video_path = r"D:\wall\sunset.mp4".to_string();
+        cfg.fps_cap = 60;
+        cfg.dim_percent = 30;
+        cfg.save_to_path(&cfg_path).unwrap();
+        assert!(cfg_path.is_file());
+
+        // Second save snapshots the previous valid config into `.bak`.
+        cfg.fps_cap = 24;
+        cfg.save_to_path(&cfg_path).unwrap();
+        assert!(bak_path.is_file());
+
+        // Corrupt primary with NUL bytes -> load must transparently recover from `.bak`.
+        fs::write(&cfg_path, "\0\0\0\0").unwrap();
+        let recovered = AppConfig::load_from_path(&cfg_path);
+        assert_eq!(recovered.video_path, r"D:\wall\sunset.mp4");
+        assert_eq!(recovered.fps_cap, 60);
+        assert_eq!(recovered.dim_percent, 30);
+
+        // Missing primary -> also recovers from `.bak`.
+        fs::remove_file(&cfg_path).unwrap();
+        let recovered2 = AppConfig::load_from_path(&cfg_path);
+        assert_eq!(recovered2.video_path, r"D:\wall\sunset.mp4");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
