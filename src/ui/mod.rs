@@ -61,14 +61,14 @@ use crate::ipc::{self, DaemonTelemetry};
 use crate::monitor::occlusion::enumerate_running_window_apps;
 use crate::tray::{pick_executable_name, pick_video_files};
 use metrics::{
-    CONTENT_MAX_W, DEFAULT_H_DIP, DEFAULT_W_DIP, H_CTRL, H_STATUS, MIN_H_DIP, MIN_W_DIP,
-    NAV_COLLAPSE_BELOW, NAV_ITEM_H, NAV_W, NAV_W_COMPACT, PAGE_PAD_TOP, PAGE_PAD_X, R_CTRL,
-    R_INNER, SP_1, SP_2, SP_3, SP_4,
+    CONTENT_MAX_W, DEFAULT_H_DIP, DEFAULT_W_DIP, H_CTRL, H_ROW, H_STATUS, MIN_H_DIP, MIN_W_DIP,
+    NAV_COLLAPSE_BELOW, NAV_ITEM_H, NAV_W, NAV_W_COMPACT, PAGE_PAD_TOP, PAGE_PAD_X, R_CARD,
+    R_CTRL, R_INNER, SP_1, SP_2, SP_3, SP_4, SP_5,
 };
 use renderer::D2DRenderer;
 use theme::{apply_win11_mica, rgba, ThemePalette};
 use thumbnails::{ThumbnailLoader, WM_THUMBNAIL_READY};
-use widgets::ButtonKind;
+use widgets::{measure_segmented_width, strip_legacy_icon_prefix, ButtonKind, InfoBarKind};
 
 const SETTINGS_CLASS: PCWSTR = w!("TinyFlowSettingsWindow");
 const BRAND_ICON_KEY: &str = "__tinyflow_brand_icon__";
@@ -146,6 +146,7 @@ pub(super) enum Action {
     QuitDaemon,
     ToggleInfo(String, f32, f32),
     OpenCardMenu(String, f32, f32),
+    OpenGroupMenu(f32, f32),
     CardMenuExec(CardMenuCmd),
 }
 
@@ -156,6 +157,8 @@ pub(super) enum CardMenuCmd {
     Reveal,
     RemoveFromLibrary,
     DeleteFile,
+    ClearGroup,
+    DeleteGroup,
 }
 
 #[derive(Clone)]
@@ -863,8 +866,36 @@ impl SettingsApp {
         self.request_repaint();
     }
 
+    fn open_group_context_menu(&mut self, anchor_x: f32, anchor_y: f32) {
+        let s = tr(self.lang);
+        let items = vec![
+            CardMenuItem {
+                label: s.menu_clear_group.to_string(),
+                cmd: Some(CardMenuCmd::ClearGroup),
+                disabled: false,
+                danger: false,
+            },
+            CardMenuItem {
+                label: s.menu_delete_group.to_string(),
+                cmd: Some(CardMenuCmd::DeleteGroup),
+                disabled: false,
+                danger: true,
+            },
+        ];
+        self.active_info = None;
+        self.card_menu = Some(CardContextMenu {
+            path: String::new(),
+            anchor_x,
+            anchor_y,
+            rect: rect(0.0, 0.0, 0.0, 0.0),
+            items,
+            confirm_delete: false,
+        });
+        self.request_repaint();
+    }
+
     fn handle_card_menu_cmd(&mut self, cmd: CardMenuCmd) {
-        if cmd == CardMenuCmd::DeleteFile {
+        if matches!(cmd, CardMenuCmd::DeleteFile | CardMenuCmd::DeleteGroup) {
             let confirmed = self
                 .card_menu
                 .as_ref()
@@ -908,6 +939,12 @@ impl SettingsApp {
             }
             CardMenuCmd::DeleteFile => {
                 self.delete_wallpaper_file_async(path);
+            }
+            CardMenuCmd::ClearGroup => {
+                let _ = self.execute_action(Action::ClearActiveGroup);
+            }
+            CardMenuCmd::DeleteGroup => {
+                let _ = self.execute_action(Action::DeleteActiveGroup);
             }
         }
     }
@@ -1381,6 +1418,10 @@ impl SettingsApp {
             self.active_info = None;
         }
 
+        self.execute_action(action)
+    }
+
+    fn execute_action(&mut self, action: Action) -> Option<DeferredUiTask> {
         let s = tr(self.lang);
         match action {
             Action::SelectTab(tab) => {
@@ -1780,6 +1821,9 @@ impl SettingsApp {
             Action::OpenCardMenu(path, ax, ay) => {
                 self.open_card_context_menu(path, ax, ay);
             }
+            Action::OpenGroupMenu(ax, ay) => {
+                self.open_group_context_menu(ax, ay);
+            }
             Action::CardMenuExec(cmd) => {
                 self.handle_card_menu_cmd(cmd);
             }
@@ -1898,12 +1942,21 @@ impl SettingsApp {
         let s = tr(self.lang);
         let end_y = match self.tab {
             Tab::Wallpapers => {
+                let has_active_group = (!self.config.library.is_empty()
+                    || !self.config.groups.is_empty())
+                    && !self.config.active_group.is_empty()
+                    && self.config.active_group_ref().is_some();
+                let import_kind = if has_active_group || self.config.library.is_empty() {
+                    ButtonKind::Secondary
+                } else {
+                    ButtonKind::Primary
+                };
                 let y_p = self.draw_page_header(
                     content_x,
                     y_body,
                     content_w,
                     s.tab_wallpapers,
-                    None,
+                    Some(("\u{E710}", s.btn_import, import_kind, Action::ImportVideo)),
                 );
                 self.draw_wallpapers_page(content_x, y_p, content_w)
             }
@@ -2465,561 +2518,83 @@ impl SettingsApp {
     fn draw_wallpapers_page(&mut self, x: f32, mut y: f32, w: f32) -> f32 {
         let p = self.palette;
         let s = tr(self.lang);
-
-        // Compact portable-mode installation prompt banner (dismissible, hidden once installed).
-        let show_install_banner = !self.config.dismiss_install_banner
-            && matches!(
-                self.install_status,
-                InstallStatus::PortableInDownloads | InstallStatus::Portable
-            );
-        if show_install_banner {
-            let brc = rect(x, y, x + w, y + 34.0);
-            let tint = D2D1_COLOR_F {
-                r: p.accent.r,
-                g: p.accent.g,
-                b: p.accent.b,
-                a: if p.dark { 0.13 } else { 0.10 },
-            };
-            self.renderer.fill_round_rect(brc, 8.0, tint);
-            self.renderer.stroke_round_rect(brc, 8.0, p.accent, 0.9);
-
-            let tip = if self.install_status == InstallStatus::PortableInDownloads {
-                s.banner_downloads
-            } else {
-                s.banner_portable
-            };
-            self.renderer.draw_text(
-                tip,
-                rect(x + 12.0, y, x + w - 126.0, y + 34.0),
-                &self.renderer.font_small,
-                p.text_primary,
-                false,
-                false,
-                true,
-            );
-            self.draw_button(
-                rect(x + w - 118.0, y + 5.0, x + w - 34.0, y + 29.0),
-                s.btn_quick_install,
-                true,
-                Action::InstallToMachine,
-            );
-            let close_rc = rect(x + w - 28.0, y + 6.0, x + w - 6.0, y + 28.0);
-            self.renderer.draw_text(
-                "×",
-                close_rc,
-                &self.renderer.font_body_semi,
-                p.text_secondary,
-                true,
-                false,
-                true,
-            );
-            self.hits.push(HitRegion {
-                rect: close_rc,
-                action: Action::DismissInstallBanner,
-            });
-            y += 42.0;
-        }
-
         let active_path = self.active_video_for_selected().to_string();
         let lib = self.config.library.clone();
 
-        // Pre-measure the Video Groups section so Monitor/Import + Video Groups share ONE unified glass card
-        let show_groups = !lib.is_empty() || !self.config.groups.is_empty();
-        let has_active_group = show_groups
-            && !self.config.active_group.is_empty()
-            && self.config.active_group_ref().is_some();
-        let tab_start_x = x + 66.0;
-        let tab_max_x = x + w - 10.0;
-        let mut tab_items: Vec<(String, Action, bool, bool)> = Vec::new();
-        let mut tabs_h = 0.0f32;
-        let mut grp_h = 0.0f32;
-        if show_groups {
-            tab_items.push((
-                s.lbl_group_single.to_string(),
-                Action::SelectGroup(String::new()),
-                !has_active_group,
-                false,
-            ));
-            for g in &self.config.groups {
-                tab_items.push((
-                    format!("{} ({})", g.name, g.videos.len()),
-                    Action::SelectGroup(g.name.clone()),
-                    has_active_group && self.config.active_group == g.name,
-                    false,
-                ));
-            }
-            tab_items.push((
-                s.btn_group_new.to_string(),
-                Action::CreateGroup,
-                false,
-                true,
-            ));
-
-            let mut tab_rows = 1usize;
-            let mut measure_x = tab_start_x;
-            for (lbl, _, _, _) in &tab_items {
-                let cw = (estimate_text_width_dip(lbl) + 20.0).clamp(52.0, 148.0);
-                if measure_x > tab_start_x && measure_x + cw > tab_max_x {
-                    measure_x = tab_start_x;
-                    tab_rows += 1;
-                }
-                measure_x += cw + 5.0;
-            }
-
-            tabs_h = 12.0 + tab_rows as f32 * 24.0 + (tab_rows.saturating_sub(1) as f32 * 4.0);
-            grp_h = if has_active_group {
-                tabs_h + 36.0 + 34.0
-            } else {
-                tabs_h
-            };
-        }
-
-        // Unified Top Control Card: Monitor selector + MultiMonitor + Import, plus Video Groups below divider
-        let top_card_h = 42.0 + grp_h;
-        let bar_rc = rect(x, y, x + w, y + top_card_h);
-        self.renderer.fill_glass(bar_rc, 8.0, p.card_bg, p.glass_rim);
-        self.renderer.stroke_round_rect(
-            bar_rc,
-            8.0,
-            if self.editing_group && has_active_group {
-                p.mint_border
-            } else {
-                p.card_border
-            },
-            if self.editing_group && has_active_group {
-                1.4
-            } else {
-                1.0
-            },
-        );
-
-        let primary_mon = self.telemetry.as_ref().and_then(|t| t.primary.as_ref());
-        let right_reserved = 112.0;
-
-        if let (Some(tele), Some(m)) = (self.telemetry.as_ref(), primary_mon) {
-            let avail = (w - right_reserved - 8.0).clamp(120.0, 320.0);
-            let mrc = rect(x + 8.0, y + 6.0, x + 8.0 + avail, y + 36.0);
-            self.renderer.fill_round_rect(mrc, 6.0, p.mint_soft);
-            self.renderer.stroke_round_rect(mrc, 6.0, p.accent, 1.2);
-            self.renderer
-                .fill_circle(x + 19.0, y + 21.0, 3.6, state_color(&p, &m.state));
-            let lbl = format!(
-                "{}×{} · {:.0} fps · RAM {:.0}M · VRAM {:.0}M",
-                m.width, m.height, m.fps, tele.working_set_mb, tele.vram_mb
-            );
-            self.renderer.draw_text(
-                &lbl,
-                rect(x + 27.0, y + 6.0, x + 8.0 + avail - 6.0, y + 36.0),
-                &self.renderer.font_small,
-                p.text_primary,
-                false,
-                false,
-                true,
-            );
-        } else {
-            self.draw_button(
-                rect(x + 8.0, y + 7.0, x + 104.0, y + 35.0),
-                s.btn_start_engine,
-                true,
-                Action::StartDaemon,
-            );
-            self.renderer.draw_text(
-                s.daemon_offline_short,
-                rect(x + 112.0, y, x + w - right_reserved, y + 42.0),
-                &self.renderer.font_small,
-                p.text_secondary,
-                false,
-                false,
-                true,
-            );
-        }
-
-        self.draw_button(
-            rect(x + w - 104.0, y + 7.0, x + w - 8.0, y + 35.0),
-            s.btn_import,
-            true,
-            Action::ImportVideo,
-        );
-        y += 42.0;
-
-        // Integrated Video Groups section inside the same unified top glass card
-        if show_groups {
-            self.draw_divider(x, y, w);
-
-            // Row 1: "视频组" label + Single + named group chips + "+ 新建组"
-            self.renderer.draw_text(
-                s.lbl_group_bar,
-                rect(x + 10.0, y + 6.0, x + 64.0, y + 30.0),
-                &self.renderer.font_body_semi,
-                p.text_primary,
-                false,
-                false,
-                true,
-            );
-
-            let mut cx_tab = tab_start_x;
-            let mut cy_tab = y + 6.0;
-            for (lbl, act, is_sel, is_new) in tab_items {
-                let cw = (estimate_text_width_dip(&lbl) + 20.0).clamp(52.0, 148.0);
-                if cx_tab > tab_start_x && cx_tab + cw > tab_max_x {
-                    cx_tab = tab_start_x;
-                    cy_tab += 28.0;
-                }
-                let brc = rect(cx_tab, cy_tab, cx_tab + cw, cy_tab + 24.0);
-                let hov = pt_in_rect(self.mouse_x, self.mouse_y, brc);
-                if is_sel {
-                    self.renderer.fill_round_rect_gradient(brc, 6.0, p.accent_start, p.accent_mid, p.accent_end);
-                    self.renderer.draw_text(
-                        &lbl,
-                        brc,
-                        &self.renderer.font_caption,
-                        p.accent_text,
-                        true,
-                        false,
-                        true,
-                    );
-                } else if is_new {
-                    self.renderer.fill_round_rect(
-                        brc,
-                        6.0,
-                        if hov { p.card_hover } else { p.mint_soft },
-                    );
-                    self.renderer
-                        .stroke_round_rect(brc, 6.0, p.mint_border, 1.0);
-                    self.renderer.draw_text(
-                        &lbl,
-                        brc,
-                        &self.renderer.font_caption,
-                        p.mint_text,
-                        true,
-                        false,
-                        true,
-                    );
-                } else {
-                    self.renderer.fill_round_rect(
-                        brc,
-                        6.0,
-                        if hov { p.card_hover } else { p.control_bg },
-                    );
-                    self.renderer
-                        .stroke_round_rect(brc, 6.0, p.control_border, 0.9);
-                    self.renderer.draw_text(
-                        &lbl,
-                        brc,
-                        &self.renderer.font_caption,
-                        p.text_primary,
-                        true,
-                        false,
-                        true,
-                    );
-                }
-                self.hits.push(HitRegion {
-                    rect: brc,
-                    action: act,
-                });
-                cx_tab += cw + 5.0;
-            }
-
-            if has_active_group {
-                let r2y = y + tabs_h;
-                self.draw_divider(x, r2y, w);
-
-                // Row 2: Unified Order segmented track (Sequential / Random) on left;
-                // grouped Playback cluster (Edit / Play / Next) | Management cluster (Clear / Delete) on right.
-                let order_opts = [
-                    (s.opt_order_seq, PlaylistOrder::Sequential),
-                    (s.opt_order_rand, PlaylistOrder::Random),
-                ];
-                let seg_w = ((w * 0.24).clamp(112.0, 144.0)).min((w - 280.0).max(96.0));
-                let seg_rc = rect(x + 10.0, r2y + 6.0, x + 10.0 + seg_w, r2y + 30.0);
-                self.renderer.fill_round_rect(seg_rc, 6.0, p.control_bg);
-                self.renderer
-                    .stroke_round_rect(seg_rc, 6.0, p.control_border, 0.9);
-                let cell_w = (seg_w - 4.0) * 0.5;
-                for (i, (olbl, oval)) in order_opts.iter().enumerate() {
-                    let cx = seg_rc.left + 2.0 + i as f32 * cell_w;
-                    let brc = rect(cx, seg_rc.top + 2.0, cx + cell_w, seg_rc.bottom - 2.0);
-                    let active = self.config.playlist_order == *oval;
-                    let hov = pt_in_rect(self.mouse_x, self.mouse_y, brc);
-                    if active {
-                        self.renderer.fill_round_rect_gradient(
-                            brc,
-                            4.5,
-                            p.accent_start,
-                            p.accent_mid,
-                            p.accent_end,
-                        );
-                        self.renderer.draw_text(
-                            olbl,
-                            brc,
-                            &self.renderer.font_caption,
-                            p.accent_text,
-                            true,
-                            false,
-                            true,
-                        );
-                    } else {
-                        if hov {
-                            self.renderer.fill_round_rect(brc, 4.5, p.card_hover);
-                        }
-                        self.renderer.draw_text(
-                            olbl,
-                            brc,
-                            &self.renderer.font_caption,
-                            p.text_primary,
-                            true,
-                            false,
-                            true,
-                        );
-                    }
-                    self.hits.push(HitRegion {
-                        rect: brc,
-                        action: Action::SetPlaylistOrder(*oval),
-                    });
-                }
-
-                // Right-aligned action clusters with responsive scaling so they never collide on narrow windows
-                let avail_right = (w - 20.0 - seg_w - 12.0).max(220.0);
-                let base_w = 74.0 + 68.0 + 60.0 + 44.0 + 44.0 + 4.0 * 3.0 + 13.0; // 315px
-                let k = (avail_right / base_w).min(1.0);
-                let del_w = (44.0 * k).round();
-                let clr_w = (44.0 * k).round();
-                let next_w = (60.0 * k).round();
-                let play_w = (68.0 * k).round();
-                let edit_w = (74.0 * k).round();
-                let del_l = x + w - 10.0 - del_w;
-                let clr_l = del_l - 4.0 - clr_w;
-                let sep_x = clr_l - 7.0;
-                let next_l = sep_x - 7.0 - next_w;
-                let play_l = next_l - 4.0 - play_w;
-                let edit_l = play_l - 4.0 - edit_w;
-
-                // Subtle vertical separator between playback actions and destructive actions
-                self.renderer
-                    .draw_line(sep_x, r2y + 10.0, sep_x, r2y + 26.0, p.divider, 1.0);
-
-                // Edit/Pick-order toggle button (highlighted teal when actively checking videos in order)
-                let edit_rc = rect(edit_l, r2y + 6.0, edit_l + edit_w, r2y + 30.0);
-                let edit_hov = pt_in_rect(self.mouse_x, self.mouse_y, edit_rc);
-                if self.editing_group {
-                    if edit_hov {
-                        self.renderer.fill_round_rect_gradient(
-                            edit_rc,
-                            6.0,
-                            p.accent_hover_start,
-                            p.accent_hover_mid,
-                            p.accent_hover_end,
-                        );
-                    } else {
-                        self.renderer.fill_round_rect_gradient(
-                            edit_rc,
-                            6.0,
-                            p.mint_start,
-                            p.mint_mid,
-                            p.mint_end,
-                        );
-                    }
-                    self.renderer.draw_text(
-                        s.btn_group_done,
-                        edit_rc,
-                        &self.renderer.font_caption,
-                        p.mint_on_fill,
-                        true,
-                        false,
-                        true,
-                    );
-                } else {
-                    self.renderer.fill_round_rect(
-                        edit_rc,
-                        6.0,
-                        if edit_hov { p.card_hover } else { p.control_bg },
-                    );
-                    self.renderer
-                        .stroke_round_rect(edit_rc, 6.0, p.control_border, 0.9);
-                    self.renderer.draw_text(
-                        s.btn_group_edit,
-                        edit_rc,
-                        &self.renderer.font_caption,
-                        p.text_primary,
-                        true,
-                        false,
-                        true,
-                    );
-                }
-                self.hits.push(HitRegion {
-                    rect: edit_rc,
-                    action: Action::ToggleGroupEditMode,
-                });
-
-                self.draw_button(
-                    rect(play_l, r2y + 6.0, play_l + play_w, r2y + 30.0),
-                    s.btn_group_play,
-                    !self.editing_group,
-                    Action::PlayActiveGroup,
-                );
-                self.draw_button(
-                    rect(next_l, r2y + 6.0, next_l + next_w, r2y + 30.0),
-                    s.btn_next_now,
-                    false,
-                    Action::NextInGroup,
-                );
-                self.draw_button(
-                    rect(clr_l, r2y + 6.0, clr_l + clr_w, r2y + 30.0),
-                    s.btn_group_clear,
-                    false,
-                    Action::ClearActiveGroup,
-                );
-
-                // Delete group button (subtle danger tint)
-                let del_rc = rect(del_l, r2y + 6.0, del_l + del_w, r2y + 30.0);
-                let del_hov = pt_in_rect(self.mouse_x, self.mouse_y, del_rc);
-                self.renderer.fill_round_rect(
-                    del_rc,
-                    6.0,
-                    if del_hov {
-                        rgba(220, 38, 38, 0.22)
-                    } else {
-                        p.control_bg
-                    },
-                );
-                self.renderer
-                    .stroke_round_rect(del_rc, 6.0, p.control_border, 0.9);
+        // Subtitle: library count + optional Clean Missing button
+        if !lib.is_empty() {
+            let count_lbl = s.lbl_library_count.replace("{n}", &lib.len().to_string());
+            let missing_n = self.missing_paths.len();
+            if missing_n > 0 {
+                let clean_lbl = format!("{} ({})", s.btn_clean_missing, missing_n);
+                let clean_w = (estimate_text_width_dip(&clean_lbl) + 24.0).clamp(112.0, 190.0);
                 self.renderer.draw_text(
-                    s.btn_group_delete,
-                    del_rc,
-                    &self.renderer.font_caption,
-                    p.danger,
-                    true,
-                    false,
-                    true,
-                );
-                self.hits.push(HitRegion {
-                    rect: del_rc,
-                    action: Action::DeleteActiveGroup,
-                });
-
-                // Row 3: Switch trigger + circled 'i' info popover (showing playback sequence / pick-order hint)
-                let r3y = r2y + 36.0;
-                self.draw_divider(x, r3y, w);
-
-                let group_videos = self
-                    .config
-                    .active_group_ref()
-                    .map(|g| g.videos.clone())
-                    .unwrap_or_default();
-                let strip_text = if group_videos.is_empty() {
-                    s.tip_group_pick_order.to_string()
-                } else {
-                    let parts: Vec<String> = group_videos
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, vp)| {
-                            let name = Path::new(vp)
-                                .file_stem()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or(vp);
-                            format!("#{} {}", idx + 1, name)
-                        })
-                        .collect();
-                    let prefix = if self.config.playlist_order == PlaylistOrder::Random {
-                        format!("🎲 {}", s.lbl_group_seq_prefix)
-                    } else {
-                        s.lbl_group_seq_prefix.to_string()
-                    };
-                    format!("{}{}", prefix, parts.join("  →  "))
-                };
-
-                let track_l = x + 104.0;
-                let track_r = x + w - 10.0;
-                self.renderer.draw_text(
-                    s.lbl_group_trigger,
-                    rect(x + 10.0, r3y, track_l - 22.0, r3y + 34.0),
+                    &count_lbl,
+                    rect(x, y - 8.0, x + w - clean_w - SP_2, y + 18.0),
                     &self.renderer.font_small,
                     p.text_secondary,
                     false,
                     false,
                     true,
                 );
-                let trigger_info_cx =
-                    (x + 10.0 + estimate_text_width_dip(s.lbl_group_trigger) + 11.0)
-                        .min(track_l - 12.0);
-                self.draw_info_button(trigger_info_cx, r3y + 17.0, &strip_text);
-
-                let triggers = [
-                    (s.opt_off, 0u32),
-                    (s.opt_on_video_end, PLAYLIST_ON_VIDEO_END),
-                    ("5m", 5u32),
-                    ("15m", 15u32),
-                    ("30m", 30u32),
-                    ("60m", 60u32),
-                    (s.opt_on_boot, PLAYLIST_ON_BOOT),
-                ];
-                let track_rc = rect(track_l, r3y + 5.0, track_r, r3y + 29.0);
-                self.renderer.fill_round_rect(track_rc, 6.0, p.control_bg);
-                self.renderer
-                    .stroke_round_rect(track_rc, 6.0, p.control_border, 0.9);
-                let inner_w = (track_r - track_l - 4.0).max(140.0);
-                let t_cell_w = inner_w / triggers.len() as f32;
-                for (i, (tlbl, tval)) in triggers.iter().enumerate() {
-                    let tx = track_l + 2.0 + i as f32 * t_cell_w;
-                    let brc = rect(tx, track_rc.top + 2.0, tx + t_cell_w, track_rc.bottom - 2.0);
-                    let active = self.config.playlist_interval_mins == *tval;
-                    let hov = pt_in_rect(self.mouse_x, self.mouse_y, brc);
-                    if active {
-                        self.renderer.fill_round_rect_gradient(
-                            brc,
-                            4.5,
-                            p.accent_start,
-                            p.accent_mid,
-                            p.accent_end,
-                        );
-                        self.renderer.draw_text(
-                            tlbl,
-                            brc,
-                            &self.renderer.font_caption,
-                            p.accent_text,
-                            true,
-                            false,
-                            true,
-                        );
-                    } else {
-                        if hov {
-                            self.renderer.fill_round_rect(brc, 4.5, p.card_hover);
-                        }
-                        self.renderer.draw_text(
-                            tlbl,
-                            brc,
-                            &self.renderer.font_caption,
-                            p.text_primary,
-                            true,
-                            false,
-                            true,
-                        );
-                    }
-                    self.hits.push(HitRegion {
-                        rect: brc,
-                        action: Action::SetPlaylistInterval(*tval),
-                    });
-                }
+                self.draw_button_v2(
+                    rect(x + w - clean_w, y - 10.0, x + w, y + 20.0),
+                    None,
+                    &clean_lbl,
+                    ButtonKind::Secondary,
+                    Action::CleanMissingVideos,
+                );
+                y += 26.0;
+            } else {
+                self.renderer.draw_text(
+                    &count_lbl,
+                    rect(x, y - 8.0, x + w, y + 14.0),
+                    &self.renderer.font_small,
+                    p.text_secondary,
+                    false,
+                    false,
+                    true,
+                );
+                y += 20.0;
             }
-
-            y += grp_h;
         }
-        y += 10.0;
 
-        // Proactive oversize MP4 prompt banner (ONLY shown when a newly loaded MP4 is large enough
-        // to risk noticeably higher GPU/RAM overhead and compressing offers a real reduction).
-        if let Some(prompt) = self.oversize_prompt.clone() {
-            let prc = rect(x, y, x + w, y + 34.0);
-            let tint = D2D1_COLOR_F {
-                r: p.accent.r,
-                g: p.accent.g,
-                b: p.accent.b,
-                a: if p.dark { 0.14 } else { 0.10 },
+        // InfoBars: portable install, engine offline, oversize MP4 compression
+        let show_install_banner = !self.config.dismiss_install_banner
+            && matches!(
+                self.install_status,
+                InstallStatus::PortableInDownloads | InstallStatus::Portable
+            );
+        if show_install_banner {
+            let tip = if self.install_status == InstallStatus::PortableInDownloads {
+                s.banner_downloads
+            } else {
+                s.banner_portable
             };
-            self.renderer.fill_round_rect(prc, 7.0, tint);
-            self.renderer.stroke_round_rect(prc, 7.0, p.accent, 0.9);
+            y = self.draw_info_bar(
+                x,
+                y,
+                w,
+                InfoBarKind::Info,
+                tip,
+                Some((s.btn_quick_install, Action::InstallToMachine)),
+                Some(Action::DismissInstallBanner),
+            ) + SP_2;
+        }
 
+        if self.telemetry.is_none() {
+            y = self.draw_info_bar(
+                x,
+                y,
+                w,
+                InfoBarKind::Warn,
+                s.daemon_offline_short,
+                Some((s.btn_start_engine, Action::StartDaemon)),
+                None,
+            ) + SP_2;
+        }
+
+        if let Some(prompt) = self.oversize_prompt.clone() {
             let target_tag = if self.config.import_resolution == ImportResolution::Original {
                 "2K"
             } else {
@@ -3039,220 +2614,430 @@ impl SettingsApp {
                 s.banner_oversize_suffix,
                 target_tag,
             );
-            self.renderer.draw_text(
+            y = self.draw_info_bar(
+                x,
+                y,
+                w,
+                InfoBarKind::Warn,
                 &msg,
-                rect(x + 10.0, y, x + w - 134.0, y + 34.0),
-                &self.renderer.font_small,
+                Some((
+                    if self.optimizing { "..." } else { s.btn_make_compressed },
+                    Action::ConfirmCompressPrompt,
+                )),
+                Some(Action::DismissCompressPrompt),
+            ) + SP_2;
+        }
+
+        // Video Groups chip row
+        let show_groups = !lib.is_empty() || !self.config.groups.is_empty();
+        let has_active_group = show_groups
+            && !self.config.active_group.is_empty()
+            && self.config.active_group_ref().is_some();
+
+        if show_groups {
+            let group_lbl_w = estimate_text_width_dip(s.lbl_group_bar).clamp(48.0, 96.0);
+            let chip_start_x = x + group_lbl_w + SP_3;
+            let chip_max_x = x + w;
+            let chip_h = 28.0f32;
+            let chip_gap_x = SP_2;
+            let chip_gap_y = 6.0f32;
+
+            let mut chip_items: Vec<(String, Action, bool, bool)> = Vec::new();
+            chip_items.push((
+                s.lbl_group_single.to_string(),
+                Action::SelectGroup(String::new()),
+                !has_active_group,
+                false,
+            ));
+            for g in &self.config.groups {
+                chip_items.push((
+                    format!("{} ({})", g.name, g.videos.len()),
+                    Action::SelectGroup(g.name.clone()),
+                    has_active_group && self.config.active_group == g.name,
+                    false,
+                ));
+            }
+            chip_items.push((
+                s.btn_group_new.to_string(),
+                Action::CreateGroup,
+                false,
+                true,
+            ));
+
+            self.renderer.draw_text(
+                s.lbl_group_bar,
+                rect(x, y, x + group_lbl_w, y + chip_h),
+                &self.renderer.font_body_semi,
                 p.text_primary,
                 false,
                 false,
                 true,
             );
-            self.draw_button(
-                rect(x + w - 126.0, y + 5.0, x + w - 32.0, y + 29.0),
-                if self.optimizing { "..." } else { s.btn_make_compressed },
-                true,
-                Action::ConfirmCompressPrompt,
+
+            let mut cx_chip = chip_start_x;
+            let mut cy_chip = y;
+            for (lbl, act, is_sel, is_new) in chip_items {
+                let cw = if is_new {
+                    let clean = strip_legacy_icon_prefix(&lbl);
+                    (estimate_text_width_dip(clean) + 34.0).clamp(76.0, 176.0)
+                } else {
+                    (estimate_text_width_dip(&lbl) + 24.0).clamp(56.0, 176.0)
+                };
+                if cx_chip > chip_start_x && cx_chip + cw > chip_max_x {
+                    cx_chip = chip_start_x;
+                    cy_chip += chip_h + chip_gap_y;
+                }
+                let brc = rect(cx_chip, cy_chip, cx_chip + cw, cy_chip + chip_h);
+                self.draw_chip(brc, &lbl, is_sel, is_new, act);
+                cx_chip += cw + chip_gap_x;
+            }
+            y = cy_chip + chip_h + SP_3;
+        }
+
+        // Group Toolbar Card (only when a named group is active)
+        if has_active_group {
+            let inner_x = x + SP_4;
+            let inner_w = (w - SP_4 * 2.0).max(200.0);
+
+            let order_opts = [
+                (s.opt_order_seq, PlaylistOrder::Sequential),
+                (s.opt_order_rand, PlaylistOrder::Random),
+            ];
+            let order_lbl_w = estimate_text_width_dip(s.lbl_playlist_order) + SP_2;
+            let order_seg_w = measure_segmented_width(&[s.opt_order_seq, s.opt_order_rand]);
+
+            let triggers = [
+                (s.opt_off, 0u32),
+                (s.opt_on_video_end, PLAYLIST_ON_VIDEO_END),
+                ("5m", 5u32),
+                ("15m", 15u32),
+                ("30m", 30u32),
+                ("60m", 60u32),
+                (s.opt_on_boot, PLAYLIST_ON_BOOT),
+            ];
+            let trig_lbl_w = estimate_text_width_dip(s.lbl_group_trigger) + 28.0;
+            let trig_seg_w = measure_segmented_width(&[
+                s.opt_off,
+                s.opt_on_video_end,
+                "5m",
+                "15m",
+                "30m",
+                "60m",
+                s.opt_on_boot,
+            ]);
+
+            let row1_inline = order_lbl_w + order_seg_w + SP_4 + trig_lbl_w + trig_seg_w <= inner_w;
+            let trig_fits_with_lbl = trig_lbl_w + trig_seg_w <= inner_w;
+            let row1_h = if row1_inline {
+                H_ROW
+            } else if trig_fits_with_lbl {
+                38.0 + 38.0 + SP_1
+            } else {
+                38.0 + 24.0 + H_CTRL + SP_2
+            };
+            let edit_hint_h = if self.editing_group { 26.0 } else { 0.0 };
+            let row2_h = 44.0f32;
+            let row3_h = 34.0f32;
+            let card_h = edit_hint_h + row1_h + row2_h + row3_h;
+            let card_rc = rect(x, y, x + w, y + card_h);
+            self.draw_card(card_rc);
+            if self.editing_group {
+                self.renderer
+                    .stroke_round_rect(card_rc, R_CARD, p.accent, 1.5);
+            }
+
+            let mut cy = y;
+            if self.editing_group {
+                self.renderer.draw_text(
+                    s.tip_group_pick_order,
+                    rect(inner_x, cy + 4.0, inner_x + inner_w, cy + edit_hint_h),
+                    &self.renderer.font_small,
+                    p.accent,
+                    false,
+                    false,
+                    true,
+                );
+                cy += edit_hint_h;
+                self.draw_row_divider(x, cy, w);
+            }
+
+            let group_videos = self
+                .config
+                .active_group_ref()
+                .map(|g| g.videos.clone())
+                .unwrap_or_default();
+            let strip_text = if group_videos.is_empty() {
+                s.tip_group_pick_order.to_string()
+            } else {
+                let parts: Vec<String> = group_videos
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, vp)| {
+                        let name = Path::new(vp)
+                            .file_stem()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(vp);
+                        format!("#{} {}", idx + 1, name)
+                    })
+                    .collect();
+                let prefix = if self.config.playlist_order == PlaylistOrder::Random {
+                    format!("🎲 {}", s.lbl_group_seq_prefix)
+                } else {
+                    s.lbl_group_seq_prefix.to_string()
+                };
+                format!("{}{}", prefix, parts.join("  →  "))
+            };
+
+            // Row 1: Order + Schedule segmented controls
+            if row1_inline {
+                let r1_cy = cy + H_ROW * 0.5;
+                self.renderer.draw_text(
+                    s.lbl_playlist_order,
+                    rect(inner_x, cy, inner_x + order_lbl_w, cy + H_ROW),
+                    &self.renderer.font_small,
+                    p.text_secondary,
+                    false,
+                    false,
+                    true,
+                );
+                self.draw_segmented(
+                    inner_x + order_lbl_w + order_seg_w,
+                    r1_cy,
+                    &order_opts,
+                    self.config.playlist_order,
+                    Action::SetPlaylistOrder,
+                );
+
+                let trig_lbl_x = inner_x + inner_w - trig_seg_w - trig_lbl_w;
+                self.renderer.draw_text(
+                    s.lbl_group_trigger,
+                    rect(trig_lbl_x, cy, trig_lbl_x + trig_lbl_w - 24.0, cy + H_ROW),
+                    &self.renderer.font_small,
+                    p.text_secondary,
+                    false,
+                    false,
+                    true,
+                );
+                let info_cx = trig_lbl_x + estimate_text_width_dip(s.lbl_group_trigger) + 12.0;
+                self.draw_info_button(info_cx, r1_cy, &strip_text);
+                self.draw_segmented(
+                    inner_x + inner_w,
+                    r1_cy,
+                    &triggers,
+                    self.config.playlist_interval_mins,
+                    Action::SetPlaylistInterval,
+                );
+            } else {
+                let r1a_cy = cy + 20.0;
+                self.renderer.draw_text(
+                    s.lbl_playlist_order,
+                    rect(inner_x, cy + 4.0, inner_x + order_lbl_w, cy + 36.0),
+                    &self.renderer.font_small,
+                    p.text_secondary,
+                    false,
+                    false,
+                    true,
+                );
+                self.draw_segmented(
+                    inner_x + inner_w,
+                    r1a_cy,
+                    &order_opts,
+                    self.config.playlist_order,
+                    Action::SetPlaylistOrder,
+                );
+
+                let r1b_y = cy + 38.0;
+                if trig_fits_with_lbl {
+                    let r1b_cy = r1b_y + 19.0;
+                    self.renderer.draw_text(
+                        s.lbl_group_trigger,
+                        rect(inner_x, r1b_y, inner_x + trig_lbl_w - 24.0, r1b_y + 38.0),
+                        &self.renderer.font_small,
+                        p.text_secondary,
+                        false,
+                        false,
+                        true,
+                    );
+                    let info_cx = inner_x + estimate_text_width_dip(s.lbl_group_trigger) + 12.0;
+                    self.draw_info_button(info_cx, r1b_cy, &strip_text);
+                    self.draw_segmented(
+                        inner_x + inner_w,
+                        r1b_cy,
+                        &triggers,
+                        self.config.playlist_interval_mins,
+                        Action::SetPlaylistInterval,
+                    );
+                } else {
+                    self.renderer.draw_text(
+                        s.lbl_group_trigger,
+                        rect(inner_x, r1b_y, inner_x + inner_w - 28.0, r1b_y + 22.0),
+                        &self.renderer.font_small,
+                        p.text_secondary,
+                        false,
+                        false,
+                        true,
+                    );
+                    let info_cx = (inner_x + estimate_text_width_dip(s.lbl_group_trigger) + 12.0)
+                        .min(inner_x + inner_w - 10.0);
+                    self.draw_info_button(info_cx, r1b_y + 11.0, &strip_text);
+                    let track_rc = rect(
+                        inner_x,
+                        r1b_y + 24.0,
+                        inner_x + inner_w,
+                        r1b_y + 24.0 + H_CTRL,
+                    );
+                    self.draw_segmented_equal(
+                        track_rc,
+                        &triggers,
+                        self.config.playlist_interval_mins,
+                        Action::SetPlaylistInterval,
+                    );
+                }
+            }
+            cy += row1_h;
+            self.draw_row_divider(x, cy, w);
+
+            // Row 2: [Play Group] [Next] [Edit Order / Done] ... [⋯]
+            let btn_top = cy + (row2_h - H_CTRL) * 0.5;
+            let btn_bot = btn_top + H_CTRL;
+            let mut bx = inner_x;
+
+            let play_clean = strip_legacy_icon_prefix(s.btn_group_play);
+            let play_w = (estimate_text_width_dip(play_clean) + 42.0).clamp(96.0, 148.0);
+            self.draw_button_v2(
+                rect(bx, btn_top, bx + play_w, btn_bot),
+                Some("\u{E768}"),
+                s.btn_group_play,
+                if self.editing_group {
+                    ButtonKind::Secondary
+                } else {
+                    ButtonKind::Primary
+                },
+                Action::PlayActiveGroup,
             );
-            let close_rc = rect(x + w - 26.0, y + 6.0, x + w - 6.0, y + 28.0);
+            bx += play_w + SP_2;
+
+            let next_w = (estimate_text_width_dip(s.btn_next_now) + 28.0).clamp(78.0, 126.0);
+            self.draw_button_v2(
+                rect(bx, btn_top, bx + next_w, btn_bot),
+                None,
+                s.btn_next_now,
+                ButtonKind::Secondary,
+                Action::NextInGroup,
+            );
+            bx += next_w + SP_2;
+
+            let (edit_icon, edit_lbl, edit_kind) = if self.editing_group {
+                ("\u{E73E}", s.btn_group_done, ButtonKind::Primary)
+            } else {
+                ("\u{E70F}", s.btn_group_edit, ButtonKind::Secondary)
+            };
+            let edit_clean = strip_legacy_icon_prefix(edit_lbl);
+            let edit_w = (estimate_text_width_dip(edit_clean) + 42.0).clamp(96.0, 152.0);
+            self.draw_button_v2(
+                rect(bx, btn_top, bx + edit_w, btn_bot),
+                Some(edit_icon),
+                edit_lbl,
+                edit_kind,
+                Action::ToggleGroupEditMode,
+            );
+
+            let more_rc = rect(inner_x + inner_w - 32.0, btn_top - 1.0, inner_x + inner_w, btn_top + 31.0);
+            self.draw_icon_button(
+                more_rc,
+                "\u{E712}",
+                false,
+                Action::OpenGroupMenu(more_rc.right, more_rc.bottom + 2.0),
+            );
+            cy += row2_h;
+            self.draw_row_divider(x, cy, w);
+
+            // Row 3: single-line sequence summary + `i` popover trigger
             self.renderer.draw_text(
-                "×",
-                close_rc,
-                &self.renderer.font_body_semi,
+                &strip_text,
+                rect(inner_x, cy, inner_x + inner_w - 28.0, cy + row3_h),
+                &self.renderer.font_small,
+                p.text_secondary,
+                false,
+                false,
+                true,
+            );
+            self.draw_info_button(inner_x + inner_w - 10.0, cy + row3_h * 0.5, &strip_text);
+            y += card_h + SP_4;
+        }
+
+        // Empty-library onboarding or grid/list
+        if lib.is_empty() {
+            let card = rect(x, y, x + w, y + 220.0);
+            self.draw_card(card);
+            self.renderer.draw_text(
+                s.onboard_title,
+                rect(x + SP_5, y + 20.0, x + w - SP_5, y + 46.0),
+                &self.renderer.font_title,
+                p.text_primary,
+                true,
+                false,
+                true,
+            );
+            self.renderer.draw_text(
+                s.onboard_subtitle,
+                rect(x + SP_5, y + 48.0, x + w - SP_5, y + 70.0),
+                &self.renderer.font_body,
                 p.text_secondary,
                 true,
                 false,
                 true,
             );
-            self.hits.push(HitRegion {
-                rect: close_rc,
-                action: Action::DismissCompressPrompt,
-            });
-            y += 42.0;
-        }
 
-        if lib.is_empty() {
-            if self.config.ui_layout == UiLayout::List {
-                // First-run vertical list-style onboarding card
-                let card_h = 204.0;
-                let card = rect(x, y, x + w, y + card_h);
-                self.renderer.fill_glass(card, 8.0, p.card_bg, p.glass_rim);
-                self.renderer
-                    .stroke_round_rect(card, 8.0, p.card_border, 1.0);
+            let steps = [
+                (s.onboard_step1_t, s.onboard_step1_d),
+                (s.onboard_step2_t, s.onboard_step2_d),
+                (s.onboard_step3_t, s.onboard_step3_d),
+            ];
+            let sg = SP_3;
+            let sw = (w - SP_5 * 2.0 - sg * 2.0) / 3.0;
+            for (i, (st, sd)) in steps.iter().enumerate() {
+                let sx = x + SP_5 + i as f32 * (sw + sg);
+                let src = rect(sx, y + 84.0, sx + sw, y + 146.0);
+                self.renderer.fill_round_rect(src, R_CARD, p.control_bg);
                 self.renderer.draw_text(
-                    s.onboard_title,
-                    rect(x + 14.0, y + 10.0, x + w - 14.0, y + 32.0),
-                    &self.renderer.font_title,
+                    st,
+                    rect(sx + 10.0, y + 92.0, sx + sw - 10.0, y + 116.0),
+                    &self.renderer.font_body_semi,
                     p.text_primary,
-                    false,
+                    true,
                     false,
                     true,
                 );
                 self.renderer.draw_text(
-                    s.onboard_subtitle,
-                    rect(x + 14.0, y + 32.0, x + w - 14.0, y + 52.0),
+                    sd,
+                    rect(sx + 10.0, y + 118.0, sx + sw - 10.0, y + 140.0),
                     &self.renderer.font_small,
                     p.text_secondary,
-                    false,
-                    false,
-                    true,
-                );
-                self.draw_divider(x, y + 58.0, w);
-
-                let steps = [
-                    (s.onboard_step1_t, s.onboard_step1_d),
-                    (s.onboard_step2_t, s.onboard_step2_d),
-                    (s.onboard_step3_t, s.onboard_step3_d),
-                ];
-                let step_h = 32.0;
-                for (i, (st, sd)) in steps.iter().enumerate() {
-                    let sy = y + 58.0 + i as f32 * step_h;
-                    if i > 0 {
-                        self.draw_divider(x, sy, w);
-                    }
-                    self.renderer
-                        .fill_circle(x + 18.0, sy + step_h * 0.5, 3.0, p.accent);
-                    self.renderer.draw_text(
-                        st,
-                        rect(x + 28.0, sy, x + w * 0.44, sy + step_h),
-                        &self.renderer.font_body_semi,
-                        p.text_primary,
-                        false,
-                        false,
-                        true,
-                    );
-                    self.renderer.draw_text(
-                        sd,
-                        rect(x + w * 0.44, sy, x + w - 14.0, sy + step_h),
-                        &self.renderer.font_small,
-                        p.text_secondary,
-                        false,
-                        true,
-                        true,
-                    );
-                }
-                self.draw_divider(x, y + 58.0 + step_h * 3.0, w);
-
-                let cta_w = 186.0;
-                self.draw_button(
-                    rect(
-                        x + (w - cta_w) * 0.5,
-                        y + 163.0,
-                        x + (w + cta_w) * 0.5,
-                        y + 195.0,
-                    ),
-                    s.btn_pick_first,
-                    true,
-                    Action::ImportVideo,
-                );
-                y += card_h + 10.0;
-            } else {
-                // First-run 3-step card onboarding dropzone
-                let card = rect(x, y, x + w, y + 216.0);
-                self.renderer.fill_glass(card, 10.0, p.card_bg, p.glass_rim);
-                self.renderer
-                    .stroke_round_rect(card, 10.0, p.control_border, 1.2);
-                self.renderer.draw_text(
-                    s.onboard_title,
-                    rect(x + 20.0, y + 20.0, x + w - 20.0, y + 46.0),
-                    &self.renderer.font_title,
-                    p.text_primary,
                     true,
                     false,
                     true,
                 );
-                self.renderer.draw_text(
-                    s.onboard_subtitle,
-                    rect(x + 20.0, y + 48.0, x + w - 20.0, y + 70.0),
-                    &self.renderer.font_body,
-                    p.text_secondary,
-                    true,
-                    false,
-                    true,
-                );
-
-                let steps = [
-                    (s.onboard_step1_t, s.onboard_step1_d),
-                    (s.onboard_step2_t, s.onboard_step2_d),
-                    (s.onboard_step3_t, s.onboard_step3_d),
-                ];
-                let sg = 10.0;
-                let sw = (w - 40.0 - sg * 2.0) / 3.0;
-                for (i, (st, sd)) in steps.iter().enumerate() {
-                    let sx = x + 20.0 + i as f32 * (sw + sg);
-                    let src = rect(sx, y + 84.0, sx + sw, y + 144.0);
-                    self.renderer.fill_round_rect(src, 8.0, p.control_bg);
-                    self.renderer.draw_text(
-                        st,
-                        rect(sx + 10.0, y + 92.0, sx + sw - 10.0, y + 114.0),
-                        &self.renderer.font_body_semi,
-                        p.text_primary,
-                        true,
-                        false,
-                        true,
-                    );
-                    self.renderer.draw_text(
-                        sd,
-                        rect(sx + 10.0, y + 116.0, sx + sw - 10.0, y + 136.0),
-                        &self.renderer.font_small,
-                        p.text_secondary,
-                        true,
-                        false,
-                        true,
-                    );
-                }
-
-                let cta_w = 186.0;
-                self.draw_button(
-                    rect(
-                        x + (w - cta_w) * 0.5,
-                        y + 162.0,
-                        x + (w + cta_w) * 0.5,
-                        y + 196.0,
-                    ),
-                    s.btn_pick_first,
-                    true,
-                    Action::ImportVideo,
-                );
-                y += 226.0;
             }
+
+            let cta_w = 196.0;
+            self.draw_button_v2(
+                rect(
+                    x + (w - cta_w) * 0.5,
+                    y + 166.0,
+                    x + (w + cta_w) * 0.5,
+                    y + 166.0 + H_CTRL,
+                ),
+                Some("\u{E710}"),
+                s.btn_pick_first,
+                ButtonKind::Primary,
+                Action::ImportVideo,
+            );
+            y += 232.0;
+        } else if self.config.ui_layout == UiLayout::List {
+            y = self.draw_wallpapers_list(x, y, w, &lib, &active_path);
         } else {
-            if self.config.ui_layout == UiLayout::List {
-                y = self.draw_wallpapers_list(x, y, w, &lib, &active_path);
-            } else {
-                y = self.draw_wallpapers_grid(x, y, w, &lib, &active_path);
-            }
-            let missing_n = self.missing_paths.len();
-            if missing_n > 0 {
-                let clean_lbl = format!("{} ({})", s.btn_clean_missing, missing_n);
-                self.renderer.draw_text(
-                    s.tip_drag_drop,
-                    rect(x, y, x + w - 134.0, y + 24.0),
-                    &self.renderer.font_small,
-                    p.text_secondary,
-                    false,
-                    false,
-                    true,
-                );
-                self.draw_button(
-                    rect(x + w - 126.0, y, x + w, y + 24.0),
-                    &clean_lbl,
-                    false,
-                    Action::CleanMissingVideos,
-                );
-                y += 28.0;
-            } else {
-                self.renderer.draw_text(
-                    s.tip_drag_drop,
-                    rect(x, y, x + w, y + 20.0),
-                    &self.renderer.font_small,
-                    p.text_secondary,
-                    false,
-                    false,
-                    true,
-                );
-                y += 22.0;
-            }
+            y = self.draw_wallpapers_grid(x, y, w, &lib, &active_path);
         }
 
         y
@@ -3268,16 +3053,13 @@ impl SettingsApp {
     ) -> f32 {
         let p = self.palette;
         let s = tr(self.lang);
-        const ROW_H: f32 = 58.0;
-        const THUMB_W: f32 = 80.0;
-        const THUMB_H: f32 = 45.0;
+        const ROW_H: f32 = 64.0;
+        const THUMB_W: f32 = 96.0;
+        const THUMB_H: f32 = 54.0;
 
         let list_h = (lib.len() as f32 * ROW_H).max(ROW_H);
         let list_rc = rect(x, y, x + w, y + list_h);
-        self.renderer
-            .fill_glass(list_rc, 8.0, p.card_bg, p.glass_rim);
-        self.renderer
-            .stroke_round_rect(list_rc, 8.0, p.card_border, 1.0);
+        self.draw_card(list_rc);
 
         let (vp_top, vp_bottom) = self.body_bounds;
         let has_active_group =
@@ -3295,10 +3077,10 @@ impl SettingsApp {
                 continue;
             }
             if i > 0 {
-                self.draw_divider(x, ry, w);
+                self.draw_row_divider(x, ry, w);
             }
 
-            let row_rc = rect(x + 3.0, ry + 2.0, x + w - 3.0, ry + ROW_H - 2.0);
+            let row_rc = rect(x + 4.0, ry + 3.0, x + w - 4.0, ry + ROW_H - 3.0);
             self.library_items.push(LibraryItemGeom {
                 index: i,
                 path: path.clone(),
@@ -3321,44 +3103,44 @@ impl SettingsApp {
             if is_drag_src {
                 self.renderer.fill_round_rect(
                     row_rc,
-                    6.0,
+                    R_CTRL,
                     rgba(148, 163, 184, if p.dark { 0.14 } else { 0.18 }),
                 );
                 self.renderer
-                    .stroke_round_rect(row_rc, 6.0, p.accent, 1.2);
+                    .stroke_round_rect(row_rc, R_CTRL, p.accent, 1.5);
             } else if is_missing {
                 self.renderer.fill_round_rect(
                     row_rc,
-                    6.0,
+                    R_CTRL,
                     rgba(220, 38, 38, if p.dark { 0.13 } else { 0.08 }),
                 );
             } else if is_active {
                 self.renderer.fill_round_rect(
                     row_rc,
-                    6.0,
+                    R_CTRL,
                     D2D1_COLOR_F {
                         a: if p.dark { 0.14 } else { 0.10 },
-                        ..p.accent_start
+                        ..p.accent
                     },
                 );
                 self.renderer.fill_round_rect_gradient(
-                    rect(x + 5.0, ry + 11.0, x + 8.0, ry + ROW_H - 11.0),
+                    rect(x + 6.0, ry + 14.0, x + 9.0, ry + ROW_H - 14.0),
                     1.5,
                     p.accent_start,
                     p.accent_mid,
                     p.accent_end,
                 );
             } else if hovered {
-                self.renderer.fill_round_rect(row_rc, 6.0, p.nav_hover);
+                self.renderer.fill_round_rect(row_rc, R_CTRL, p.nav_hover);
             }
 
-            let thumb_x = x + 13.0;
+            let thumb_x = x + SP_4;
             let thumb_y = ry + (ROW_H - THUMB_H) * 0.5;
             let thumb_rc = rect(thumb_x, thumb_y, thumb_x + THUMB_W, thumb_y + THUMB_H);
             if is_missing {
                 self.renderer.fill_round_rect(
                     thumb_rc,
-                    5.5,
+                    R_CTRL,
                     rgba(220, 38, 38, if p.dark { 0.22 } else { 0.14 }),
                 );
                 self.renderer.draw_text(
@@ -3372,9 +3154,9 @@ impl SettingsApp {
                 );
             } else if !self
                 .renderer
-                .draw_thumbnail_rounded(path, thumb_rc, 5.5, false, false)
+                .draw_thumbnail_rounded(path, thumb_rc, R_CTRL, false, false)
             {
-                self.renderer.fill_round_rect(thumb_rc, 5.5, p.control_bg);
+                self.renderer.fill_round_rect(thumb_rc, R_CTRL, p.control_bg);
                 self.renderer.draw_text(
                     s.loading_thumb,
                     thumb_rc,
@@ -3387,7 +3169,7 @@ impl SettingsApp {
             }
             self.renderer.stroke_round_rect(
                 thumb_rc,
-                5.5,
+                R_CTRL,
                 if is_missing {
                     p.danger
                 } else if is_active {
@@ -3413,94 +3195,56 @@ impl SettingsApp {
                 },
             });
 
-            let mut right_cursor = x + w - 10.0;
+            let mut right_cursor = x + w - SP_3;
             if is_missing {
-                let del_rc = rect(right_cursor - 26.0, ry + 16.0, right_cursor, ry + 42.0);
-                let del_hov = self.card_menu.is_none()
-                    && in_vp
-                    && pt_in_rect(self.mouse_x, self.mouse_y, del_rc);
-                self.renderer.fill_round_rect(
+                let del_rc = rect(right_cursor - 28.0, ry + 18.0, right_cursor, ry + 46.0);
+                self.draw_icon_button(
                     del_rc,
-                    5.5,
-                    if del_hov {
-                        rgba(220, 38, 38, 0.24)
-                    } else {
-                        p.control_bg
-                    },
-                );
-                self.renderer.draw_text(
-                    "×",
-                    del_rc,
-                    &self.renderer.font_body_semi,
-                    p.danger,
+                    "\u{E711}",
                     true,
-                    false,
-                    true,
+                    Action::RemoveLibraryVideo(path.clone()),
                 );
-                self.hits.push(HitRegion {
-                    rect: del_rc,
-                    action: Action::RemoveLibraryVideo(path.clone()),
-                });
-                right_cursor -= 32.0;
+                right_cursor -= 34.0;
             } else {
-                let more_rc = rect(right_cursor - 26.0, ry + 16.0, right_cursor, ry + 42.0);
-                let more_hov = self.card_menu.is_none()
-                    && in_vp
-                    && pt_in_rect(self.mouse_x, self.mouse_y, more_rc);
-                if more_hov || hovered {
-                    self.renderer.fill_round_rect(
+                let more_rc = rect(right_cursor - 28.0, ry + 18.0, right_cursor, ry + 46.0);
+                if hovered || pt_in_rect(self.mouse_x, self.mouse_y, more_rc) {
+                    self.draw_icon_button(
                         more_rc,
-                        5.5,
-                        if more_hov { p.card_hover } else { p.control_bg },
+                        "\u{E712}",
+                        false,
+                        Action::OpenCardMenu(path.clone(), more_rc.right, more_rc.bottom + 2.0),
                     );
-                    self.renderer
-                        .stroke_round_rect(more_rc, 5.5, p.control_border, 0.8);
+                } else {
+                    self.renderer.draw_text(
+                        "\u{E712}",
+                        more_rc,
+                        &self.renderer.font_icon,
+                        p.text_secondary,
+                        true,
+                        false,
+                        true,
+                    );
+                    self.hits.push(HitRegion {
+                        rect: more_rc,
+                        action: Action::OpenCardMenu(path.clone(), more_rc.right, more_rc.bottom + 2.0),
+                    });
                 }
-                self.renderer.draw_text(
-                    "⋯",
-                    more_rc,
-                    &self.renderer.font_body_semi,
-                    if more_hov {
-                        p.text_primary
-                    } else {
-                        p.text_secondary
-                    },
-                    true,
-                    false,
-                    true,
-                );
-                self.hits.push(HitRegion {
-                    rect: more_rc,
-                    action: Action::OpenCardMenu(path.clone(), more_rc.right, more_rc.bottom + 2.0),
-                });
-                right_cursor -= 32.0;
+                right_cursor -= 34.0;
             }
 
             if has_active_group && !is_missing {
                 let grp_w = 56.0;
-                let grp_rc = rect(right_cursor - grp_w, ry + 18.0, right_cursor, ry + 40.0);
+                let grp_rc = rect(right_cursor - grp_w, ry + 20.0, right_cursor, ry + 44.0);
                 let grp_hov = self.card_menu.is_none()
                     && in_vp
                     && pt_in_rect(self.mouse_x, self.mouse_y, grp_rc);
                 if let Some(ord) = group_order {
                     let lbl = format!("✓ #{}", ord);
-                    if grp_hov {
-                        self.renderer.fill_round_rect_gradient(
-                            grp_rc,
-                            5.0,
-                            p.accent_hover_start,
-                            p.accent_hover_mid,
-                            p.accent_hover_end,
-                        );
-                    } else {
-                        self.renderer.fill_round_rect_gradient(
-                            grp_rc,
-                            5.0,
-                            p.mint_start,
-                            p.mint_mid,
-                            p.mint_end,
-                        );
-                    }
+                    self.renderer.fill_round_rect(
+                        grp_rc,
+                        R_INNER,
+                        if grp_hov { p.accent } else { p.mint_start },
+                    );
                     self.renderer.draw_text(
                         &lbl,
                         grp_rc,
@@ -3514,30 +3258,20 @@ impl SettingsApp {
                         rect: grp_rc,
                         action: Action::ToggleVideoInActiveGroup(path.clone()),
                     });
-                    right_cursor -= grp_w + 6.0;
+                    right_cursor -= grp_w + SP_2;
                 } else if self.editing_group || hovered || grp_hov {
                     if grp_hov {
-                        self.renderer.fill_round_rect_gradient(
-                            grp_rc,
-                            5.0,
-                            p.accent_start,
-                            p.accent_mid,
-                            p.accent_end,
-                        );
+                        self.renderer.fill_round_rect(grp_rc, R_INNER, p.accent);
                     } else {
-                        self.renderer.fill_round_rect(grp_rc, 5.0, p.control_bg);
+                        self.renderer.fill_round_rect(grp_rc, R_INNER, p.control_bg);
                         self.renderer
-                            .stroke_round_rect(grp_rc, 5.0, p.control_border, 0.8);
+                            .stroke_round_rect(grp_rc, R_INNER, p.control_border, 0.9);
                     }
                     self.renderer.draw_text(
                         s.btn_group_pick,
                         grp_rc,
                         &self.renderer.font_caption,
-                        if grp_hov {
-                            p.accent_text
-                        } else {
-                            p.text_primary
-                        },
+                        if grp_hov { p.accent_text } else { p.text_primary },
                         true,
                         false,
                         true,
@@ -3546,20 +3280,14 @@ impl SettingsApp {
                         rect: grp_rc,
                         action: Action::ToggleVideoInActiveGroup(path.clone()),
                     });
-                    right_cursor -= grp_w + 6.0;
+                    right_cursor -= grp_w + SP_2;
                 }
             }
 
             if is_active && !is_missing {
-                let act_w = (estimate_text_width_dip(s.badge_active) + 14.0).clamp(44.0, 64.0);
-                let act_rc = rect(right_cursor - act_w, ry + 18.0, right_cursor, ry + 40.0);
-                self.renderer.fill_round_rect_gradient(
-                    act_rc,
-                    5.0,
-                    p.accent_start,
-                    p.accent_mid,
-                    p.accent_end,
-                );
+                let act_w = (estimate_text_width_dip(s.badge_active) + 14.0).clamp(48.0, 70.0);
+                let act_rc = rect(right_cursor - act_w, ry + 20.0, right_cursor, ry + 44.0);
+                self.renderer.fill_round_rect(act_rc, R_INNER, p.accent);
                 self.renderer.draw_text(
                     s.badge_active,
                     act_rc,
@@ -3569,17 +3297,17 @@ impl SettingsApp {
                     false,
                     true,
                 );
-                right_cursor -= act_w + 6.0;
+                right_cursor -= act_w + SP_2;
             }
 
             let is_copy =
                 !is_missing && crate::player::transcode::is_compressed_copy_path(Path::new(path));
             if is_copy {
-                let copy_w = (estimate_text_width_dip(s.badge_copy) + 14.0).clamp(34.0, 54.0);
-                let copy_rc = rect(right_cursor - copy_w, ry + 18.0, right_cursor, ry + 40.0);
-                self.renderer.fill_round_rect(copy_rc, 5.0, p.mint_soft);
+                let copy_w = (estimate_text_width_dip(s.badge_copy) + 14.0).clamp(36.0, 56.0);
+                let copy_rc = rect(right_cursor - copy_w, ry + 20.0, right_cursor, ry + 44.0);
+                self.renderer.fill_round_rect(copy_rc, R_INNER, p.mint_soft);
                 self.renderer
-                    .stroke_round_rect(copy_rc, 5.0, p.accent, 0.85);
+                    .stroke_round_rect(copy_rc, R_INNER, p.accent, 0.85);
                 self.renderer.draw_text(
                     s.badge_copy,
                     copy_rc,
@@ -3589,11 +3317,11 @@ impl SettingsApp {
                     false,
                     true,
                 );
-                right_cursor -= copy_w + 6.0;
+                right_cursor -= copy_w + SP_2;
             }
 
-            let text_l = thumb_rc.right + 11.0;
-            let text_r = (right_cursor - 6.0).max(text_l + 60.0);
+            let text_l = thumb_rc.right + SP_3;
+            let text_r = (right_cursor - SP_2).max(text_l + 60.0);
             let title = Path::new(path)
                 .file_stem()
                 .and_then(|n| n.to_str())
@@ -3601,7 +3329,7 @@ impl SettingsApp {
                 .unwrap_or(path);
             self.renderer.draw_text(
                 title,
-                rect(text_l, ry + 9.0, text_r, ry + 30.0),
+                rect(text_l, ry + 11.0, text_r, ry + 32.0),
                 &self.renderer.font_body_semi,
                 if is_missing { p.danger } else { p.text_primary },
                 false,
@@ -3626,8 +3354,8 @@ impl SettingsApp {
             };
             self.renderer.draw_text(
                 &subtitle,
-                rect(text_l, ry + 30.0, text_r, ry + 49.0),
-                &self.renderer.font_caption,
+                rect(text_l, ry + 33.0, text_r, ry + 53.0),
+                &self.renderer.font_small,
                 p.text_secondary,
                 false,
                 false,
@@ -3652,7 +3380,7 @@ impl SettingsApp {
             }
         }
 
-        y + list_h + 8.0
+        y + list_h + SP_3
     }
 
     fn draw_wallpapers_grid(
@@ -3665,8 +3393,8 @@ impl SettingsApp {
     ) -> f32 {
         let p = self.palette;
         let s = tr(self.lang);
-        let cols = if w >= 540.0 { 3 } else { 2 };
-        let gap = 10.0;
+        let cols = (((w + 12.0) / (176.0 + 12.0)).floor() as usize).clamp(2, 5);
+        let gap = SP_3;
         let card_w = (w - gap * (cols - 1) as f32) / cols as f32;
         let card_h = (card_w * 9.0 / 16.0).round();
 
@@ -3713,7 +3441,7 @@ impl SettingsApp {
             if is_missing {
                 self.renderer.fill_round_rect(
                     inner,
-                    7.5,
+                    R_CARD,
                     rgba(220, 38, 38, if p.dark { 0.14 } else { 0.09 }),
                 );
                 self.renderer.draw_text(
@@ -3732,11 +3460,11 @@ impl SettingsApp {
                 );
             } else if self
                 .renderer
-                .draw_thumbnail_rounded(path, inner, 7.5, true, hovered)
+                .draw_thumbnail_rounded(path, inner, R_CARD, true, hovered)
             {
                 drew_thumb = true;
             } else {
-                self.renderer.fill_glass(inner, 7.5, p.card_bg, p.glass_rim);
+                self.renderer.fill_glass(inner, R_CARD, p.card_bg, p.glass_rim);
                 self.renderer.draw_text(
                     s.loading_thumb,
                     inner,
@@ -3751,13 +3479,13 @@ impl SettingsApp {
             if !drew_thumb {
                 let scrim = rect(
                     cx + 2.0,
-                    cy + card_h - 28.0,
+                    cy + card_h - 32.0,
                     cx + card_w - 2.0,
                     cy + card_h - 2.0,
                 );
                 self.renderer.fill_round_rect(
                     scrim,
-                    5.0,
+                    R_CTRL,
                     rgba(6, 16, 30, if hovered { 0.80 } else { 0.66 }),
                 );
             }
@@ -3766,12 +3494,17 @@ impl SettingsApp {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or(path);
+            let fname_right = if has_active_group && hovered {
+                cx + card_w - 32.0
+            } else {
+                cx + card_w - 8.0
+            };
             self.renderer.draw_text(
                 fname,
                 rect(
                     cx + 8.0,
                     cy + card_h - 27.0,
-                    cx + card_w - 28.0,
+                    fname_right,
                     cy + card_h - 3.0,
                 ),
                 &self.renderer.font_small,
@@ -3781,25 +3514,25 @@ impl SettingsApp {
                 true,
             );
 
-            // Unified top-left badge strip (`y = cy + 7..25`) so Active & Copy pills align cleanly
-            // and never collide with or jump away from the top-right Group badge on hover.
+            // Top-left badge strip (`Playing` + `Copy`)
             let mut left_badge_x = cx + 7.0;
             let top_badge_limit = if has_active_group {
-                cx + card_w - 62.0
+                cx + card_w - 64.0
+            } else if hovered {
+                cx + card_w - 36.0
             } else {
                 cx + card_w - 7.0
             };
 
             if is_active && !is_missing {
-                let act_w = (estimate_text_width_dip(s.badge_active) + 12.0).clamp(40.0, 64.0);
-                let badge = rect(left_badge_x, cy + 7.0, (left_badge_x + act_w).min(top_badge_limit), cy + 25.0);
-                self.renderer.fill_round_rect_gradient(
-                    badge,
-                    4.5,
-                    p.accent_start,
-                    p.accent_mid,
-                    p.accent_end,
+                let act_w = (estimate_text_width_dip(s.badge_active) + 12.0).clamp(44.0, 68.0);
+                let badge = rect(
+                    left_badge_x,
+                    cy + 7.0,
+                    (left_badge_x + act_w).min(top_badge_limit),
+                    cy + 25.0,
                 );
+                self.renderer.fill_round_rect(badge, R_INNER, p.accent);
                 self.renderer.draw_text(
                     s.badge_active,
                     badge,
@@ -3819,14 +3552,13 @@ impl SettingsApp {
                 let (copy_l, copy_t, copy_r, copy_b) = if left_badge_x + copy_w <= top_badge_limit {
                     (left_badge_x, cy + 7.0, left_badge_x + copy_w, cy + 25.0)
                 } else {
-                    // Narrow card fallback: wrap neatly onto row 2 on the left instead of colliding.
                     (cx + 7.0, cy + 29.0, cx + 7.0 + copy_w, cy + 47.0)
                 };
                 let copy_rc = rect(copy_l, copy_t, copy_r, copy_b);
                 self.renderer
-                    .fill_round_rect(copy_rc, 4.5, rgba(12, 22, 38, 0.84));
+                    .fill_round_rect(copy_rc, R_INNER, rgba(12, 22, 38, 0.84));
                 self.renderer
-                    .stroke_round_rect(copy_rc, 4.5, p.accent, 0.95);
+                    .stroke_round_rect(copy_rc, R_INNER, p.accent, 0.95);
                 self.renderer.draw_text(
                     s.badge_copy,
                     copy_rc,
@@ -3842,11 +3574,16 @@ impl SettingsApp {
                     let tag_w =
                         (estimate_text_width_dip(&meta_txt) + 14.0).clamp(88.0, card_w - 14.0);
                     let tag_y = if copy_t > cy + 20.0 { cy + 51.0 } else { cy + 29.0 };
-                    let tag_rc = rect(cx + 7.0, tag_y, (cx + 7.0 + tag_w).min(cx + card_w - 7.0), tag_y + 18.0);
+                    let tag_rc = rect(
+                        cx + 7.0,
+                        tag_y,
+                        (cx + 7.0 + tag_w).min(cx + card_w - 7.0),
+                        tag_y + 18.0,
+                    );
                     self.renderer
-                        .fill_round_rect(tag_rc, 4.5, rgba(8, 16, 30, 0.90));
+                        .fill_round_rect(tag_rc, R_INNER, rgba(8, 16, 30, 0.90));
                     self.renderer
-                        .stroke_round_rect(tag_rc, 4.5, p.accent, 0.9);
+                        .stroke_round_rect(tag_rc, R_INNER, p.accent, 0.9);
                     self.renderer.draw_text(
                         &meta_txt,
                         tag_rc,
@@ -3868,21 +3605,19 @@ impl SettingsApp {
                 );
                 self.renderer.stroke_round_rect(
                     glow_rc,
-                    9.5,
+                    R_CARD + 1.5,
                     D2D1_COLOR_F {
-                        a: if p.dark { 0.28 } else { 0.22 },
-                        ..p.accent_end
+                        a: if p.dark { 0.24 } else { 0.18 },
+                        ..p.accent
                     },
-                    2.5,
+                    2.0,
                 );
             }
             self.renderer.stroke_round_rect(
                 crc,
-                8.5,
+                R_CARD,
                 if is_missing {
                     p.danger
-                } else if self.editing_group && group_order.is_some() {
-                    p.mint_border
                 } else if is_active {
                     p.accent
                 } else if group_order.is_some() {
@@ -3915,23 +3650,11 @@ impl SettingsApp {
                     && pt_in_rect(self.mouse_x, self.mouse_y, grp_rc);
                 if let Some(ord) = group_order {
                     let lbl = format!("✓ #{}", ord);
-                    if grp_hov {
-                        self.renderer.fill_round_rect_gradient(
-                            grp_rc,
-                            4.5,
-                            p.accent_hover_start,
-                            p.accent_hover_mid,
-                            p.accent_hover_end,
-                        );
-                    } else {
-                        self.renderer.fill_round_rect_gradient(
-                            grp_rc,
-                            4.5,
-                            p.mint_start,
-                            p.mint_mid,
-                            p.mint_end,
-                        );
-                    }
+                    self.renderer.fill_round_rect(
+                        grp_rc,
+                        R_INNER,
+                        if grp_hov { p.accent } else { p.mint_start },
+                    );
                     self.renderer.draw_text(
                         &lbl,
                         grp_rc,
@@ -3943,16 +3666,10 @@ impl SettingsApp {
                     );
                 } else if self.editing_group || hovered || grp_hov {
                     if grp_hov {
-                        self.renderer.fill_round_rect_gradient(
-                            grp_rc,
-                            4.5,
-                            p.accent_start,
-                            p.accent_mid,
-                            p.accent_end,
-                        );
+                        self.renderer.fill_round_rect(grp_rc, R_INNER, p.accent);
                     } else {
                         self.renderer
-                            .fill_round_rect(grp_rc, 4.5, rgba(20, 14, 22, 0.78));
+                            .fill_round_rect(grp_rc, R_INNER, rgba(20, 14, 22, 0.78));
                     }
                     self.renderer.draw_text(
                         s.btn_group_pick,
@@ -3974,45 +3691,69 @@ impl SettingsApp {
                 });
             }
 
-            if !(self.editing_group && has_active_group) {
+            if is_missing {
                 let del_rc = rect(
-                    cx + card_w - 24.0,
-                    cy + card_h - 24.0,
+                    cx + card_w - 28.0,
+                    cy + 6.0,
                     cx + card_w - 6.0,
-                    cy + card_h - 6.0,
+                    cy + 28.0,
                 );
-                let del_hov = self.card_menu.is_none()
-                    && in_vp
-                    && pt_in_rect(self.mouse_x, self.mouse_y, del_rc);
-                if hovered || del_hov {
-                    if del_hov {
-                        self.renderer
-                            .fill_round_rect(del_rc, 4.0, rgba(248, 113, 113, 0.35));
-                    }
-                    self.renderer.draw_text(
-                        "×",
+                if hovered || pt_in_rect(self.mouse_x, self.mouse_y, del_rc) {
+                    self.renderer
+                        .fill_round_rect(del_rc, R_INNER, rgba(20, 14, 22, 0.78));
+                    self.draw_icon_button(
                         del_rc,
-                        &self.renderer.font_body_semi,
-                        rgba(248, 250, 252, 0.9),
+                        "\u{E711}",
                         true,
-                        false,
-                        true,
+                        Action::RemoveLibraryVideo(path.clone()),
                     );
                 }
+            } else if hovered {
+                let more_rc = if has_active_group {
+                    rect(
+                        cx + card_w - 30.0,
+                        cy + card_h - 28.0,
+                        cx + card_w - 6.0,
+                        cy + card_h - 4.0,
+                    )
+                } else {
+                    rect(
+                        cx + card_w - 30.0,
+                        cy + 6.0,
+                        cx + card_w - 6.0,
+                        cy + 30.0,
+                    )
+                };
+                self.renderer
+                    .fill_round_rect(more_rc, R_INNER, rgba(16, 18, 24, 0.76));
+                let more_hov = pt_in_rect(self.mouse_x, self.mouse_y, more_rc);
+                self.renderer.draw_text(
+                    "\u{E712}",
+                    more_rc,
+                    &self.renderer.font_icon_sm,
+                    if more_hov {
+                        rgba(255, 255, 255, 1.0)
+                    } else {
+                        rgba(248, 250, 252, 0.88)
+                    },
+                    true,
+                    false,
+                    true,
+                );
                 self.hits.push(HitRegion {
-                    rect: del_rc,
-                    action: Action::RemoveLibraryVideo(path.clone()),
+                    rect: more_rc,
+                    action: Action::OpenCardMenu(path.clone(), more_rc.right, more_rc.bottom + 2.0),
                 });
             }
 
             if is_drag_src {
                 self.renderer.fill_round_rect(
                     crc,
-                    8.5,
+                    R_CARD,
                     rgba(10, 14, 24, if p.dark { 0.58 } else { 0.36 }),
                 );
                 self.renderer
-                    .stroke_round_rect(crc, 8.5, p.accent, 1.5);
+                    .stroke_round_rect(crc, R_CARD, p.accent, 1.5);
             }
 
             if let Some((src_idx, dst_idx)) = drag_active {
@@ -4034,7 +3775,7 @@ impl SettingsApp {
         }
 
         let rows = (lib.len() + cols - 1) / cols;
-        y + rows as f32 * (card_h + gap) + 4.0
+        y + rows as f32 * (card_h + gap) + SP_1
     }
 
     fn resolve_active_video_dims(&mut self) -> (u32, u32) {
@@ -5487,8 +5228,10 @@ impl SettingsApp {
                 total_h += SEP_H;
             } else {
                 total_h += ROW_H;
-                let text = if item.cmd == Some(CardMenuCmd::DeleteFile) && menu.confirm_delete {
+                let text = if menu.confirm_delete && item.cmd == Some(CardMenuCmd::DeleteFile) {
                     s.ctx_confirm_delete_file
+                } else if menu.confirm_delete && item.cmd == Some(CardMenuCmd::DeleteGroup) {
+                    s.ctx_confirm_delete_group
                 } else {
                     item.label.as_str()
                 };
@@ -5559,7 +5302,11 @@ impl SettingsApp {
                 menu_rc.right - PAD_X,
                 cy + ROW_H - 1.0,
             );
-            let is_confirm_del = item.cmd == Some(CardMenuCmd::DeleteFile) && menu.confirm_delete;
+            let is_confirm_del = menu.confirm_delete
+                && matches!(
+                    item.cmd,
+                    Some(CardMenuCmd::DeleteFile | CardMenuCmd::DeleteGroup)
+                );
             let hov = !item.disabled && pt_in_rect(self.mouse_x, self.mouse_y, row_rc);
 
             let text_color = if item.disabled {
@@ -5598,8 +5345,10 @@ impl SettingsApp {
                 p.text_primary
             };
 
-            let display_label = if is_confirm_del {
+            let display_label = if menu.confirm_delete && item.cmd == Some(CardMenuCmd::DeleteFile) {
                 s.ctx_confirm_delete_file
+            } else if menu.confirm_delete && item.cmd == Some(CardMenuCmd::DeleteGroup) {
+                s.ctx_confirm_delete_group
             } else {
                 item.label.as_str()
             };

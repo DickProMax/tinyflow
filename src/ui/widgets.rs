@@ -44,6 +44,12 @@ pub(super) fn compute_segmented_widths(labels: &[&str]) -> Vec<f32> {
         .collect()
 }
 
+pub(super) fn measure_segmented_width(labels: &[&str]) -> f32 {
+    let widths = compute_segmented_widths(labels);
+    let n = widths.len().max(1);
+    4.0 + widths.iter().sum::<f32>() + (n.saturating_sub(1) as f32) * 2.0
+}
+
 pub(super) fn compute_segmented_row_layout(
     x: f32,
     y: f32,
@@ -247,6 +253,28 @@ impl SettingsApp {
         }
         self.draw_segmented_track(track_rect, &seg_rects, options, current, make_action);
         total_w
+    }
+
+    pub(super) fn draw_segmented_equal<T: Copy + PartialEq>(
+        &mut self,
+        track_rect: D2D_RECT_F,
+        options: &[(&str, T)],
+        current: T,
+        make_action: fn(T) -> Action,
+    ) {
+        let n = options.len().max(1);
+        let inner_pad = 2.0f32;
+        let seg_gap = 2.0f32;
+        let inner_w = (track_rect.right - track_rect.left - inner_pad * 2.0).max(20.0);
+        let seg_w = (inner_w - (n.saturating_sub(1) as f32) * seg_gap) / n as f32;
+        let seg_top = track_rect.top + inner_pad;
+        let seg_bot = track_rect.bottom - inner_pad;
+        let mut seg_rects = Vec::with_capacity(options.len());
+        for i in 0..options.len() {
+            let sx = track_rect.left + inner_pad + i as f32 * (seg_w + seg_gap);
+            seg_rects.push(rect(sx, seg_top, sx + seg_w, seg_bot));
+        }
+        self.draw_segmented_track(track_rect, &seg_rects, options, current, make_action);
     }
 
     #[allow(clippy::too_many_arguments)]
