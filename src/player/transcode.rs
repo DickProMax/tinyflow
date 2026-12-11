@@ -1527,10 +1527,11 @@ pub fn should_keep_transcode_frame(
     rel_src_ts_hns.saturating_add(half_src_step_hns) >= target_rel_hns
 }
 
-/// Computes a visually-lossless target bitrate for `ImportResolution::Original` Micro-DPB remastering:
-/// allocates `135%` of the source file's average bitrate (compensating cleanly for `0 B-frames` +
-/// `1 ref frame` H.264 re-encoding, including HEVC/AV1 sources, so fine detail never smears),
-/// clamped between a generous resolution-aware floor and 100 Mbps (4K) / 65 Mbps (<= 2K).
+/// Computes a near-lossless source-matched target bitrate for `ImportResolution::Original`:
+/// allocates `125%` of the source file's average bitrate (plenty of headroom for B-frame + multi-ref
+/// HQ H.264 re-encoding without bloating lightweight 3 Mbps sources 7× with a rigid 22 Mbps floor!).
+/// Uses a gentle resolution-aware minimum floor when source bitrate is known, falling back to
+/// `floor_bitrate` only when duration/size metadata is unavailable.
 pub fn compute_original_matched_bitrate(
     dst_w: u32,
     dst_h: u32,
@@ -1539,14 +1540,14 @@ pub fn compute_original_matched_bitrate(
     floor_bitrate: u32,
 ) -> u32 {
     let long = dst_w.max(dst_h);
-    let orig_floor: u32 = if long >= 3200 {
-        floor_bitrate.max(42_000_000)
+    let known_src_min: u32 = if long >= 3200 {
+        14_000_000
     } else if long > 2000 {
-        floor_bitrate.max(22_000_000)
+        6_000_000
     } else if long >= 1600 {
-        floor_bitrate.max(12_000_000)
+        4_000_000
     } else {
-        floor_bitrate.max(7_000_000)
+        2_500_000
     };
     let max_cap: u32 = if long >= 3200 {
         120_000_000
@@ -1557,11 +1558,11 @@ pub fn compute_original_matched_bitrate(
         if dur_hns >= 1_000_000 && src_file_bytes > 0 {
             let secs = dur_hns as f64 / 10_000_000.0;
             let src_bps = (src_file_bytes as f64 * 8.0) / secs;
-            let matched = (src_bps * 1.35).round() as u64;
-            return (matched.clamp(orig_floor as u64, max_cap as u64)) as u32;
+            let matched = (src_bps * 1.25).round() as u64;
+            return (matched.clamp(known_src_min as u64, max_cap as u64)) as u32;
         }
     }
-    orig_floor
+    floor_bitrate.clamp(known_src_min, max_cap)
 }
 
 #[cfg(test)]
@@ -1598,8 +1599,8 @@ mod tests {
         assert_eq!(choose_encoder_dpb_profile(1920, 1080), (3, 2));
         assert_eq!(choose_encoder_dpb_profile(3840, 2160), (2, 1));
 
-        // High-bitrate 4K 50 Mbps source (62.5 MB over 10s) must receive 1.35x (67.5 Mbps) headroom
-        // during HQ remastering so fine textures never smear!
+        // High-bitrate 4K 50 Mbps source (62.5 MB over 10s) receives 1.25x (62.5 Mbps) headroom
+        // during HQ B-frame + multi-ref remastering so fine textures never smear!
         let matched = compute_original_matched_bitrate(
             3840,
             2160,
@@ -1607,7 +1608,18 @@ mod tests {
             Some(100_000_000),
             36_000_000,
         );
-        assert_eq!(matched, 67_500_000);
+        assert_eq!(matched, 62_500_000);
+
+        // Lightweight 2K ~3.2 Mbps source (12 MB over 30s) stays compact at the gentle 6 Mbps
+        // floor instead of inflating 7x to 22 Mbps!
+        let light_2k = compute_original_matched_bitrate(
+            2560,
+            1440,
+            12_000_000,
+            Some(300_000_000),
+            20_000_000,
+        );
+        assert_eq!(light_2k, 6_000_000);
     }
 
     #[test]
