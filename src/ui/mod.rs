@@ -156,8 +156,10 @@ pub(super) enum Action {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CardMenuCmd {
     Compress(ImportResolution),
+    ApplyVariant(usize),
     Apply,
     Reveal,
+    CleanDerivedCopies,
     RemoveFromLibrary,
     DeleteFile,
     ClearGroup,
@@ -175,11 +177,15 @@ struct CardMenuItem {
 #[derive(Clone)]
 struct CardContextMenu {
     path: String,
+    variant_paths: Vec<String>,
+    family_members: Vec<String>,
+    cleanable_copies: Vec<String>,
+    surviving_fallback: Option<String>,
     anchor_x: f32,
     anchor_y: f32,
     rect: D2D_RECT_F,
     items: Vec<CardMenuItem>,
-    confirm_delete: bool,
+    confirm_cmd: Option<CardMenuCmd>,
 }
 
 pub(super) struct HitRegion {
@@ -749,82 +755,177 @@ impl SettingsApp {
     }
 
     fn open_card_context_menu(&mut self, path: String, anchor_x: f32, anchor_y: f32) {
+        use crate::player::transcode::{
+            classify_copy_variant, existing_copy_for_preset, fold_library_families,
+            lower_compression_presets, probe_video_dimensions, CopyVariantKind,
+        };
         let s = tr(self.lang);
         let mut items = Vec::new();
+        let mut variant_paths: Vec<String> = Vec::new();
 
-        let is_copy = crate::player::transcode::is_compressed_copy_path(Path::new(&path));
-        if !is_copy {
-            let mut added_opt = false;
-            // Same-bitrate Micro-DPB Low-VRAM remaster option (`0 B-frames` + `1 ref frame`):
-            // slashes 4K decode VRAM by 65-75% without reducing resolution or visual bitrate!
-            let stem_lower = Path::new(&path)
+        let active_video = self.active_video_for_selected().to_string();
+        let families = fold_library_families(&self.config.library, &active_video);
+        let family = families
+            .into_iter()
+            .find(|f| f.contains_path(&path));
+
+        let (source_opt, family_members, mut cleanable_copies, surviving_fallback) =
+            if let Some(ref fam) = family {
+                let fallback = fam
+                    .source_path
+                    .clone()
+                    .or_else(|| fam.members.first().map(|(_, p)| p.clone()));
+                (
+                    fam.source_path.clone(),
+                    fam.member_paths(),
+                    fam.cleanable_derived_copies(),
+                    fallback,
+                )
+            } else {
+                let kind = classify_copy_variant(Path::new(&path));
+                let src = if kind == CopyVariantKind::Source {
+                    Some(path.clone())
+                } else {
+                    None
+                };
+                (src, vec![path.clone()], Vec::new(), Some(path.clone()))
+            };
+
+        let push_variant_switch =
+            |items: &mut Vec<CardMenuItem>,
+             variant_paths: &mut Vec<String>,
+             label: String,
+             target_path: String| {
+                let is_cur =
+                    !active_video.is_empty() && active_video.eq_ignore_ascii_case(&target_path);
+                let idx = variant_paths.len();
+                variant_paths.push(target_path);
+                items.push(CardMenuItem {
+                    label: if is_cur {
+                        format!("✓ {}", label)
+                    } else {
+                        format!("{}{}", s.ctx_switch_prefix, label)
+                    },
+                    cmd: if is_cur {
+                        None
+                    } else {
+                        Some(CardMenuCmd::ApplyVariant(idx))
+                    },
+                    disabled: is_cur,
+                    danger: false,
+                });
+            };
+
+        let mut added_variant_section = false;
+        // 1. Original source option (if source exists in this family)
+        if let Some(ref src_path) = source_opt {
+            let meta = self.get_copy_hover_meta(src_path);
+            push_variant_switch(
+                &mut items,
+                &mut variant_paths,
+                format!("{} ({})", s.ctx_variant_source, meta),
+                src_path.clone(),
+            );
+            added_variant_section = true;
+
+            // 2. Derived performance presets: instant switch if copy already exists (in library or on disk),
+            // or one-click Media Foundation transcode if not yet generated.
+            let mut presets_to_check: Vec<(ImportResolution, &str, &str)> = Vec::new();
+            let stem_lower = Path::new(src_path)
                 .file_stem()
                 .and_then(|st| st.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            let already_orig = stem_lower.ends_with("_orig");
-            if !already_orig {
-                let exists_orig = crate::player::transcode::existing_copy_for_preset(
-                    Path::new(&path),
+            if !stem_lower.ends_with("_orig") {
+                presets_to_check.push((
                     ImportResolution::Original,
-                )
-                .is_some();
-                items.push(CardMenuItem {
-                    label: if exists_orig {
-                        format!("{}{}", s.ctx_remaster_orig, s.ctx_copy_exists_suffix)
-                    } else {
-                        s.ctx_remaster_orig.to_string()
-                    },
-                    cmd: if exists_orig {
-                        None
-                    } else {
-                        Some(CardMenuCmd::Compress(ImportResolution::Original))
-                    },
-                    disabled: exists_orig,
-                    danger: false,
-                });
-                added_opt = true;
+                    s.ctx_remaster_orig,
+                    s.ctx_variant_orig,
+                ));
             }
-
-            let (w, h) = crate::player::transcode::probe_video_dimensions(&path).unwrap_or((0, 0));
-            let lower_presets = crate::player::transcode::lower_compression_presets(w, h);
-            for preset in lower_presets {
-                let label = match preset {
-                    ImportResolution::P1440 => s.ctx_compress_2k,
-                    ImportResolution::P1080 => s.ctx_compress_1080,
-                    ImportResolution::P720 => s.ctx_compress_720,
-                    ImportResolution::Original => continue,
+            let (w, h) = probe_video_dimensions(src_path).unwrap_or((0, 0));
+            for preset in lower_compression_presets(w, h) {
+                match preset {
+                    ImportResolution::P1440 => presets_to_check.push((preset, s.ctx_compress_2k, "2K")),
+                    ImportResolution::P1080 => presets_to_check.push((preset, s.ctx_compress_1080, "1080p")),
+                    ImportResolution::P720 => presets_to_check.push((preset, s.ctx_compress_720, "720p")),
+                    ImportResolution::Original => {}
+                }
+            }
+            for (preset, gen_lbl, switch_tag) in presets_to_check {
+                let existing = family
+                    .as_ref()
+                    .and_then(|fam| {
+                        let want = match preset {
+                            ImportResolution::Original => CopyVariantKind::OrigLowVram,
+                            ImportResolution::P1440 => CopyVariantKind::P1440,
+                            ImportResolution::P1080 => CopyVariantKind::P1080,
+                            ImportResolution::P720 => CopyVariantKind::P720,
+                        };
+                        fam.members
+                            .iter()
+                            .find(|(k, _)| *k == want)
+                            .map(|(_, p)| p.clone())
+                    })
+                    .or_else(|| {
+                        existing_copy_for_preset(Path::new(src_path), preset)
+                            .map(|p| p.to_string_lossy().to_string())
+                    });
+                if let Some(copy_path) = existing {
+                    if !cleanable_copies
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case(&copy_path))
+                    {
+                        cleanable_copies.push(copy_path.clone());
+                    }
+                    let meta = self.get_copy_hover_meta(&copy_path);
+                    push_variant_switch(
+                        &mut items,
+                        &mut variant_paths,
+                        format!("{} ({})", switch_tag, meta),
+                        copy_path,
+                    );
+                } else {
+                    items.push(CardMenuItem {
+                        label: gen_lbl.to_string(),
+                        cmd: Some(CardMenuCmd::Compress(preset)),
+                        disabled: false,
+                        danger: false,
+                    });
+                }
+            }
+        } else if let Some(ref fam) = family {
+            // Only derived copies exist (source removed): still allow instant switching between them!
+            for (kind, mpath) in &fam.members {
+                let tag = match kind {
+                    CopyVariantKind::OrigLowVram => s.ctx_variant_orig,
+                    _ => kind.short_tag(),
                 };
-                let exists = crate::player::transcode::existing_copy_for_preset(
-                    Path::new(&path),
-                    preset,
-                )
-                .is_some();
-                items.push(CardMenuItem {
-                    label: if exists {
-                        format!("{}{}", label, s.ctx_copy_exists_suffix)
-                    } else {
-                        label.to_string()
-                    },
-                    cmd: if exists {
-                        None
-                    } else {
-                        Some(CardMenuCmd::Compress(preset))
-                    },
-                    disabled: exists,
-                    danger: false,
-                });
-                added_opt = true;
-            }
-            if added_opt {
-                items.push(CardMenuItem {
-                    label: String::new(),
-                    cmd: None,
-                    disabled: true,
-                    danger: false,
-                });
+                let meta = self.get_copy_hover_meta(mpath);
+                push_variant_switch(
+                    &mut items,
+                    &mut variant_paths,
+                    format!("{} ({})", tag, meta),
+                    mpath.clone(),
+                );
+                added_variant_section = true;
             }
         }
+
+        if added_variant_section {
+            items.push(CardMenuItem {
+                label: String::new(),
+                cmd: None,
+                disabled: true,
+                danger: false,
+            });
+        }
+
+        let target_apply_path = family
+            .as_ref()
+            .map(|f| f.active_path.clone())
+            .unwrap_or_else(|| path.clone());
+        let menu_primary_path = source_opt.unwrap_or_else(|| target_apply_path.clone());
 
         items.push(CardMenuItem {
             label: s.ctx_apply_wall.to_string(),
@@ -844,6 +945,14 @@ impl SettingsApp {
             disabled: true,
             danger: false,
         });
+        if !cleanable_copies.is_empty() {
+            items.push(CardMenuItem {
+                label: format!("{} ({})", s.ctx_clean_derived, cleanable_copies.len()),
+                cmd: Some(CardMenuCmd::CleanDerivedCopies),
+                disabled: false,
+                danger: true,
+            });
+        }
         items.push(CardMenuItem {
             label: s.ctx_remove_wall.to_string(),
             cmd: Some(CardMenuCmd::RemoveFromLibrary),
@@ -859,12 +968,16 @@ impl SettingsApp {
 
         self.active_info = None;
         self.card_menu = Some(CardContextMenu {
-            path,
+            path: menu_primary_path,
+            variant_paths,
+            family_members,
+            cleanable_copies,
+            surviving_fallback,
             anchor_x,
             anchor_y,
             rect: rect(0.0, 0.0, 0.0, 0.0),
             items,
-            confirm_delete: false,
+            confirm_cmd: None,
         });
         self.request_repaint();
     }
@@ -888,24 +1001,31 @@ impl SettingsApp {
         self.active_info = None;
         self.card_menu = Some(CardContextMenu {
             path: String::new(),
+            variant_paths: Vec::new(),
+            family_members: Vec::new(),
+            cleanable_copies: Vec::new(),
+            surviving_fallback: None,
             anchor_x,
             anchor_y,
             rect: rect(0.0, 0.0, 0.0, 0.0),
             items,
-            confirm_delete: false,
+            confirm_cmd: None,
         });
         self.request_repaint();
     }
 
     fn handle_card_menu_cmd(&mut self, cmd: CardMenuCmd) {
-        if matches!(cmd, CardMenuCmd::DeleteFile | CardMenuCmd::DeleteGroup) {
+        if matches!(
+            cmd,
+            CardMenuCmd::DeleteFile | CardMenuCmd::DeleteGroup | CardMenuCmd::CleanDerivedCopies
+        ) {
             let confirmed = self
                 .card_menu
                 .as_ref()
-                .is_some_and(|m| m.confirm_delete);
+                .is_some_and(|m| m.confirm_cmd == Some(cmd));
             if !confirmed {
                 if let Some(m) = self.card_menu.as_mut() {
-                    m.confirm_delete = true;
+                    m.confirm_cmd = Some(cmd);
                 }
                 self.request_repaint();
                 return;
@@ -922,6 +1042,13 @@ impl SettingsApp {
             CardMenuCmd::Compress(preset) => {
                 self.start_mp4_convert_batch(vec![path], preset, true, false);
             }
+            CardMenuCmd::ApplyVariant(idx) => {
+                if let Some(target) = menu.variant_paths.get(idx).cloned() {
+                    self.config.add_to_library(&target);
+                    self.thumbs.request(&target);
+                    self.apply_video_to_target(target);
+                }
+            }
             CardMenuCmd::Apply => {
                 self.apply_video_to_target(path);
             }
@@ -931,10 +1058,20 @@ impl SettingsApp {
                     .spawn();
                 self.request_repaint();
             }
+            CardMenuCmd::CleanDerivedCopies => {
+                self.clean_derived_copies_async(menu.cleanable_copies, menu.surviving_fallback);
+            }
             CardMenuCmd::RemoveFromLibrary => {
-                self.config.remove_from_library(&path);
-                self.copy_meta.remove(&path.to_ascii_lowercase());
-                self.missing_paths.retain(|m| !m.eq_ignore_ascii_case(&path));
+                let members = if menu.family_members.is_empty() {
+                    vec![path]
+                } else {
+                    menu.family_members
+                };
+                for m in &members {
+                    self.config.remove_from_library(m);
+                    self.copy_meta.remove(&m.to_ascii_lowercase());
+                    self.missing_paths.retain(|x| !x.eq_ignore_ascii_case(m));
+                }
                 self.renderer
                     .prune_thumbnails(&self.config.library, BRAND_ICON_KEY);
                 self.thumbs.prune(&self.config.library);
@@ -950,6 +1087,81 @@ impl SettingsApp {
                 let _ = self.execute_action(Action::DeleteActiveGroup);
             }
         }
+    }
+
+    /// Moves all cleanable derived copies of a wallpaper family to the Windows Recycle Bin while
+    /// preserving the surviving playable source/variant (automatically switching playback if needed).
+    fn clean_derived_copies_async(
+        &mut self,
+        copies: Vec<String>,
+        surviving_fallback: Option<String>,
+    ) {
+        if copies.is_empty() {
+            return;
+        }
+        let s = tr(self.lang);
+        let active_was_cleaned = copies
+            .iter()
+            .any(|c| self.config.video_path.eq_ignore_ascii_case(c));
+        for c in &copies {
+            self.config.remove_from_library(c);
+            self.copy_meta.remove(&c.to_ascii_lowercase());
+            self.missing_paths.retain(|x| !x.eq_ignore_ascii_case(c));
+        }
+        if active_was_cleaned {
+            self.config.video_path = surviving_fallback
+                .or_else(|| self.config.library.first().cloned())
+                .unwrap_or_default();
+        }
+        let _ = self.config.save();
+        self.renderer
+            .prune_thumbnails(&self.config.library, BRAND_ICON_KEY);
+        self.thumbs.prune(&self.config.library);
+        self.toast = Some(s.toast_cleaned_derived.to_string());
+        self.request_repaint();
+
+        let (tx, rx) = mpsc::channel();
+        self.delete_rx = Some(rx);
+        let hwnd_raw = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let _ = ipc::send_command("RELOAD");
+            let mut all_ok = true;
+            let mut last_err = String::new();
+            for copy_path in copies {
+                if !Path::new(&copy_path).exists() {
+                    continue;
+                }
+                let mut ok = false;
+                for attempt in 0..6 {
+                    if attempt > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(120));
+                    }
+                    match move_file_to_recycle_bin(&copy_path) {
+                        Ok(()) => {
+                            ok = true;
+                            break;
+                        }
+                        Err(e) => last_err = e,
+                    }
+                }
+                if !ok {
+                    all_ok = false;
+                }
+            }
+            let _ = tx.send(if all_ok {
+                Ok(String::new())
+            } else {
+                Err(last_err)
+            });
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut _),
+                    WM_DELETE_DONE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
     }
 
     fn delete_wallpaper_file_async(&mut self, path: String) {
@@ -2075,23 +2287,26 @@ impl SettingsApp {
     }
 
     fn commit_wallpaper_reorder(&mut self, from: usize, to: usize) {
-        if !reorder_library_item(&mut self.config.library, from, to) {
+        let active = self.active_video_for_selected().to_string();
+        let families = crate::player::transcode::fold_library_families(&self.config.library, &active);
+        if !crate::player::transcode::reorder_library_family(
+            &mut self.config.library,
+            &families,
+            from,
+            to,
+        ) {
             return;
         }
-        // If an active custom group is selected and contains the reordered wallpaper,
+        // If an active custom group is selected and contains any variant from the moved family,
         // keep the active group's playback order synced with the new visual library order.
-        if let Some(moved_path) = self.config.library.get(to).cloned() {
+        if let Some(moved_family) = families.get(from) {
             if let Some(group) = self
                 .config
                 .groups
                 .iter_mut()
                 .find(|g| g.name == self.config.active_group)
             {
-                if group
-                    .videos
-                    .iter()
-                    .any(|v| v.eq_ignore_ascii_case(&moved_path))
-                {
+                if group.videos.iter().any(|v| moved_family.contains_path(v)) {
                     let lib_order = &self.config.library;
                     group.videos.sort_by_key(|v| {
                         lib_order
@@ -2523,10 +2738,13 @@ impl SettingsApp {
         let s = tr(self.lang);
         let active_path = self.active_video_for_selected().to_string();
         let lib = self.config.library.clone();
+        let families = crate::player::transcode::fold_library_families(&lib, &active_path);
 
-        // Subtitle: library count + optional Clean Missing button
-        if !lib.is_empty() {
-            let count_lbl = s.lbl_library_count.replace("{n}", &lib.len().to_string());
+        // Subtitle: folded wallpaper count + optional Clean Missing button
+        if !families.is_empty() {
+            let count_lbl = s
+                .lbl_library_count
+                .replace("{n}", &families.len().to_string());
             let missing_n = self.missing_paths.len();
             if missing_n > 0 {
                 let clean_lbl = format!("{} ({})", s.btn_clean_missing, missing_n);
@@ -3038,12 +3256,38 @@ impl SettingsApp {
             );
             y += 232.0;
         } else if self.config.ui_layout == UiLayout::List {
-            y = self.draw_wallpapers_list(x, y, w, &lib, &active_path);
+            y = self.draw_wallpapers_list(x, y, w, &families);
         } else {
-            y = self.draw_wallpapers_grid(x, y, w, &lib, &active_path);
+            y = self.draw_wallpapers_grid(x, y, w, &families);
         }
 
         y
+    }
+
+    fn format_family_variant_badge(
+        &self,
+        fam: &crate::player::transcode::WallpaperFamily,
+    ) -> Option<String> {
+        use crate::player::transcode::CopyVariantKind;
+        let s = tr(self.lang);
+        let derived_n = fam.derived_count();
+        if fam.active_kind.is_derived() {
+            let tag = match fam.active_kind {
+                CopyVariantKind::OrigLowVram => s.ctx_variant_orig,
+                CopyVariantKind::LegacyCopy => s.badge_copy,
+                other => other.short_tag(),
+            };
+            let extra = fam.members.len().saturating_sub(1);
+            if extra > 0 {
+                Some(format!("{} · +{}", tag, extra))
+            } else {
+                Some(tag.to_string())
+            }
+        } else if derived_n > 0 {
+            Some(format!("+{} {}", derived_n, s.badge_copy))
+        } else {
+            None
+        }
     }
 
     fn draw_wallpapers_list(
@@ -3051,8 +3295,7 @@ impl SettingsApp {
         x: f32,
         y: f32,
         w: f32,
-        lib: &[String],
-        active_path: &str,
+        families: &[crate::player::transcode::WallpaperFamily],
     ) -> f32 {
         let p = self.palette;
         let s = tr(self.lang);
@@ -3060,7 +3303,7 @@ impl SettingsApp {
         const THUMB_W: f32 = 96.0;
         const THUMB_H: f32 = 54.0;
 
-        let list_h = (lib.len() as f32 * ROW_H).max(ROW_H);
+        let list_h = (families.len() as f32 * ROW_H).max(ROW_H);
         let list_rc = rect(x, y, x + w, y + list_h);
         self.draw_card(list_rc);
 
@@ -3074,7 +3317,7 @@ impl SettingsApp {
             .filter(|d| d.active)
             .map(|d| (d.source_idx, d.target_idx));
 
-        for (i, path) in lib.iter().enumerate() {
+        for (i, fam) in families.iter().enumerate() {
             let ry = y + i as f32 * ROW_H;
             if ry + ROW_H < vp_top - 4.0 || ry > vp_bottom + 4.0 {
                 continue;
@@ -3083,20 +3326,35 @@ impl SettingsApp {
                 self.draw_row_divider(x, ry, w);
             }
 
+            let path = &fam.active_path;
+            let disp_path = &fam.display_path;
             let row_rc = rect(x + 4.0, ry + 3.0, x + w - 4.0, ry + ROW_H - 3.0);
             self.library_items.push(LibraryItemGeom {
                 index: i,
-                path: path.clone(),
+                path: disp_path.clone(),
                 rect: row_rc,
             });
             let is_drag_src = drag_active.is_some_and(|(src, _)| src == i);
-            let is_active = !active_path.is_empty() && active_path.eq_ignore_ascii_case(path);
-            let group_order = if has_active_group {
-                self.config.active_group_video_order(path)
+            let is_active = fam.is_active;
+            let group_match = if has_active_group {
+                fam.members
+                    .iter()
+                    .find_map(|(_, mp)| {
+                        self.config
+                            .active_group_video_order(mp)
+                            .map(|ord| (ord, mp.clone()))
+                    })
             } else {
                 None
             };
-            let is_missing = self.missing_paths.contains(path);
+            let group_order = group_match.as_ref().map(|(ord, _)| *ord);
+            let group_toggle_path = group_match
+                .map(|(_, mp)| mp)
+                .unwrap_or_else(|| path.clone());
+            let is_missing = fam
+                .members
+                .iter()
+                .all(|(_, mp)| self.missing_paths.contains(mp));
             let in_vp = self.mouse_y >= vp_top && self.mouse_y <= vp_bottom;
             let hovered = drag_active.is_none()
                 && self.card_menu.is_none()
@@ -3157,7 +3415,10 @@ impl SettingsApp {
                 );
             } else if !self
                 .renderer
-                .draw_thumbnail_rounded(path, thumb_rc, R_CTRL, false, false)
+                .draw_thumbnail_rounded(disp_path, thumb_rc, R_CTRL, false, false)
+                && !self
+                    .renderer
+                    .draw_thumbnail_rounded(path, thumb_rc, R_CTRL, false, false)
             {
                 self.renderer.fill_round_rect(thumb_rc, R_CTRL, p.control_bg);
                 self.renderer.draw_text(
@@ -3192,7 +3453,7 @@ impl SettingsApp {
             self.hits.push(HitRegion {
                 rect: row_rc,
                 action: if self.editing_group && has_active_group {
-                    Action::ToggleVideoInActiveGroup(path.clone())
+                    Action::ToggleVideoInActiveGroup(group_toggle_path.clone())
                 } else {
                     Action::ApplyVideo(path.clone())
                 },
@@ -3205,7 +3466,7 @@ impl SettingsApp {
                     del_rc,
                     "\u{E711}",
                     true,
-                    Action::RemoveLibraryVideo(path.clone()),
+                    Action::RemoveLibraryVideo(disp_path.clone()),
                 );
                 right_cursor -= 34.0;
             } else {
@@ -3229,7 +3490,11 @@ impl SettingsApp {
                     );
                     self.hits.push(HitRegion {
                         rect: more_rc,
-                        action: Action::OpenCardMenu(path.clone(), more_rc.right, more_rc.bottom + 2.0),
+                        action: Action::OpenCardMenu(
+                            path.clone(),
+                            more_rc.right,
+                            more_rc.bottom + 2.0,
+                        ),
                     });
                 }
                 right_cursor -= 34.0;
@@ -3259,7 +3524,7 @@ impl SettingsApp {
                     );
                     self.hits.push(HitRegion {
                         rect: grp_rc,
-                        action: Action::ToggleVideoInActiveGroup(path.clone()),
+                        action: Action::ToggleVideoInActiveGroup(group_toggle_path.clone()),
                     });
                     right_cursor -= grp_w + SP_2;
                 } else if self.editing_group || hovered || grp_hov {
@@ -3281,7 +3546,7 @@ impl SettingsApp {
                     );
                     self.hits.push(HitRegion {
                         rect: grp_rc,
-                        action: Action::ToggleVideoInActiveGroup(path.clone()),
+                        action: Action::ToggleVideoInActiveGroup(group_toggle_path.clone()),
                     });
                     right_cursor -= grp_w + SP_2;
                 }
@@ -3303,33 +3568,33 @@ impl SettingsApp {
                 right_cursor -= act_w + SP_2;
             }
 
-            let is_copy =
-                !is_missing && crate::player::transcode::is_compressed_copy_path(Path::new(path));
-            if is_copy {
-                let copy_w = (estimate_text_width_dip(s.badge_copy) + 14.0).clamp(36.0, 56.0);
-                let copy_rc = rect(right_cursor - copy_w, ry + 20.0, right_cursor, ry + 44.0);
-                self.renderer.fill_round_rect(copy_rc, R_INNER, p.mint_soft);
-                self.renderer
-                    .stroke_round_rect(copy_rc, R_INNER, p.accent, 0.85);
-                self.renderer.draw_text(
-                    s.badge_copy,
-                    copy_rc,
-                    &self.renderer.font_caption,
-                    p.accent,
-                    true,
-                    false,
-                    true,
-                );
-                right_cursor -= copy_w + SP_2;
+            if !is_missing {
+                if let Some(variant_badge) = self.format_family_variant_badge(fam) {
+                    let copy_w = (estimate_text_width_dip(&variant_badge) + 14.0).clamp(42.0, 118.0);
+                    let copy_rc = rect(right_cursor - copy_w, ry + 20.0, right_cursor, ry + 44.0);
+                    self.renderer.fill_round_rect(copy_rc, R_INNER, p.mint_soft);
+                    self.renderer
+                        .stroke_round_rect(copy_rc, R_INNER, p.accent, 0.85);
+                    self.renderer.draw_text(
+                        &variant_badge,
+                        copy_rc,
+                        &self.renderer.font_caption,
+                        p.accent,
+                        true,
+                        false,
+                        true,
+                    );
+                    right_cursor -= copy_w + SP_2;
+                }
             }
 
             let text_l = thumb_rc.right + SP_3;
             let text_r = (right_cursor - SP_2).max(text_l + 60.0);
-            let title = Path::new(path)
+            let title = Path::new(disp_path)
                 .file_stem()
                 .and_then(|n| n.to_str())
                 .filter(|n| !n.is_empty())
-                .unwrap_or(path);
+                .unwrap_or(disp_path);
             self.renderer.draw_text(
                 title,
                 rect(text_l, ry + 11.0, text_r, ry + 32.0),
@@ -3341,10 +3606,10 @@ impl SettingsApp {
             );
 
             let subtitle = if is_missing {
-                format!("{}  ·  {}", s.badge_missing, path)
+                format!("{}  ·  {}", s.badge_missing, disp_path)
             } else {
                 let meta = self.get_copy_hover_meta(path);
-                let folder = Path::new(path)
+                let folder = Path::new(disp_path)
                     .parent()
                     .and_then(|d| d.file_name())
                     .and_then(|n| n.to_str())
@@ -3391,8 +3656,7 @@ impl SettingsApp {
         x: f32,
         y: f32,
         w: f32,
-        lib: &[String],
-        active_path: &str,
+        families: &[crate::player::transcode::WallpaperFamily],
     ) -> f32 {
         let p = self.palette;
         let s = tr(self.lang);
@@ -3411,7 +3675,7 @@ impl SettingsApp {
             .filter(|d| d.active)
             .map(|d| (d.source_idx, d.target_idx));
 
-        for (i, path) in lib.iter().enumerate() {
+        for (i, fam) in families.iter().enumerate() {
             let col = i % cols;
             let row = i / cols;
             let cx = x + col as f32 * (card_w + gap);
@@ -3419,20 +3683,35 @@ impl SettingsApp {
             if cy + card_h < vp_top - 4.0 || cy > vp_bottom + 4.0 {
                 continue;
             }
+            let path = &fam.active_path;
+            let disp_path = &fam.display_path;
             let crc = rect(cx, cy, cx + card_w, cy + card_h);
             self.library_items.push(LibraryItemGeom {
                 index: i,
-                path: path.clone(),
+                path: disp_path.clone(),
                 rect: crc,
             });
             let is_drag_src = drag_active.is_some_and(|(src, _)| src == i);
-            let is_active = !active_path.is_empty() && active_path.eq_ignore_ascii_case(path);
-            let group_order = if has_active_group {
-                self.config.active_group_video_order(path)
+            let is_active = fam.is_active;
+            let group_match = if has_active_group {
+                fam.members
+                    .iter()
+                    .find_map(|(_, mp)| {
+                        self.config
+                            .active_group_video_order(mp)
+                            .map(|ord| (ord, mp.clone()))
+                    })
             } else {
                 None
             };
-            let is_missing = self.missing_paths.contains(path);
+            let group_order = group_match.as_ref().map(|(ord, _)| *ord);
+            let group_toggle_path = group_match
+                .map(|(_, mp)| mp)
+                .unwrap_or_else(|| path.clone());
+            let is_missing = fam
+                .members
+                .iter()
+                .all(|(_, mp)| self.missing_paths.contains(mp));
             let in_vp = self.mouse_y >= vp_top && self.mouse_y <= vp_bottom;
             let hovered = drag_active.is_none()
                 && self.card_menu.is_none()
@@ -3463,7 +3742,10 @@ impl SettingsApp {
                 );
             } else if self
                 .renderer
-                .draw_thumbnail_rounded(path, inner, R_CARD, true, hovered)
+                .draw_thumbnail_rounded(disp_path, inner, R_CARD, true, hovered)
+                || self
+                    .renderer
+                    .draw_thumbnail_rounded(path, inner, R_CARD, true, hovered)
             {
                 drew_thumb = true;
             } else {
@@ -3493,10 +3775,10 @@ impl SettingsApp {
                 );
             }
 
-            let fname = Path::new(path)
+            let fname = Path::new(disp_path)
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or(path);
+                .unwrap_or(disp_path);
             let fname_right = if has_active_group && hovered {
                 cx + card_w - 32.0
             } else {
@@ -3517,7 +3799,7 @@ impl SettingsApp {
                 true,
             );
 
-            // Top-left badge strip (`Playing` + `Copy`)
+            // Top-left badge strip (`Playing` + folded variant pill)
             let mut left_badge_x = cx + 7.0;
             let top_badge_limit = if has_active_group {
                 cx + card_w - 64.0
@@ -3548,54 +3830,61 @@ impl SettingsApp {
                 left_badge_x = badge.right + 4.0;
             }
 
-            let is_copy =
-                !is_missing && crate::player::transcode::is_compressed_copy_path(Path::new(path));
-            if is_copy {
-                let copy_w = (estimate_text_width_dip(s.badge_copy) + 12.0).clamp(32.0, 48.0);
-                let (copy_l, copy_t, copy_r, copy_b) = if left_badge_x + copy_w <= top_badge_limit {
-                    (left_badge_x, cy + 7.0, left_badge_x + copy_w, cy + 25.0)
-                } else {
-                    (cx + 7.0, cy + 29.0, cx + 7.0 + copy_w, cy + 47.0)
-                };
-                let copy_rc = rect(copy_l, copy_t, copy_r, copy_b);
-                self.renderer
-                    .fill_round_rect(copy_rc, R_INNER, rgba(12, 22, 38, 0.84));
-                self.renderer
-                    .stroke_round_rect(copy_rc, R_INNER, p.accent, 0.95);
-                self.renderer.draw_text(
-                    s.badge_copy,
-                    copy_rc,
-                    &self.renderer.font_caption,
-                    rgba(248, 250, 252, 0.98),
-                    true,
-                    false,
-                    true,
-                );
-
-                if hovered {
-                    let meta_txt = self.get_copy_hover_meta(path);
-                    let tag_w =
-                        (estimate_text_width_dip(&meta_txt) + 14.0).clamp(88.0, card_w - 14.0);
-                    let tag_y = if copy_t > cy + 20.0 { cy + 51.0 } else { cy + 29.0 };
-                    let tag_rc = rect(
-                        cx + 7.0,
-                        tag_y,
-                        (cx + 7.0 + tag_w).min(cx + card_w - 7.0),
-                        tag_y + 18.0,
-                    );
+            if !is_missing {
+                if let Some(variant_badge) = self.format_family_variant_badge(fam) {
+                    let copy_w =
+                        (estimate_text_width_dip(&variant_badge) + 12.0).clamp(36.0, card_w - 16.0);
+                    let (copy_l, copy_t, copy_r, copy_b) =
+                        if left_badge_x + copy_w <= top_badge_limit {
+                            (left_badge_x, cy + 7.0, left_badge_x + copy_w, cy + 25.0)
+                        } else {
+                            (
+                                cx + 7.0,
+                                cy + 29.0,
+                                (cx + 7.0 + copy_w).min(cx + card_w - 7.0),
+                                cy + 47.0,
+                            )
+                        };
+                    let copy_rc = rect(copy_l, copy_t, copy_r, copy_b);
                     self.renderer
-                        .fill_round_rect(tag_rc, R_INNER, rgba(8, 16, 30, 0.90));
+                        .fill_round_rect(copy_rc, R_INNER, rgba(12, 22, 38, 0.84));
                     self.renderer
-                        .stroke_round_rect(tag_rc, R_INNER, p.accent, 0.9);
+                        .stroke_round_rect(copy_rc, R_INNER, p.accent, 0.95);
                     self.renderer.draw_text(
-                        &meta_txt,
-                        tag_rc,
+                        &variant_badge,
+                        copy_rc,
                         &self.renderer.font_caption,
                         rgba(248, 250, 252, 0.98),
                         true,
                         false,
                         true,
                     );
+
+                    if hovered {
+                        let meta_txt = self.get_copy_hover_meta(path);
+                        let tag_w =
+                            (estimate_text_width_dip(&meta_txt) + 14.0).clamp(88.0, card_w - 14.0);
+                        let tag_y = if copy_t > cy + 20.0 { cy + 51.0 } else { cy + 29.0 };
+                        let tag_rc = rect(
+                            cx + 7.0,
+                            tag_y,
+                            (cx + 7.0 + tag_w).min(cx + card_w - 7.0),
+                            tag_y + 18.0,
+                        );
+                        self.renderer
+                            .fill_round_rect(tag_rc, R_INNER, rgba(8, 16, 30, 0.90));
+                        self.renderer
+                            .stroke_round_rect(tag_rc, R_INNER, p.accent, 0.9);
+                        self.renderer.draw_text(
+                            &meta_txt,
+                            tag_rc,
+                            &self.renderer.font_caption,
+                            rgba(248, 250, 252, 0.98),
+                            true,
+                            false,
+                            true,
+                        );
+                    }
                 }
             }
 
@@ -3640,7 +3929,7 @@ impl SettingsApp {
             self.hits.push(HitRegion {
                 rect: crc,
                 action: if self.editing_group && has_active_group {
-                    Action::ToggleVideoInActiveGroup(path.clone())
+                    Action::ToggleVideoInActiveGroup(group_toggle_path.clone())
                 } else {
                     Action::ApplyVideo(path.clone())
                 },
@@ -3690,7 +3979,7 @@ impl SettingsApp {
                 }
                 self.hits.push(HitRegion {
                     rect: grp_rc,
-                    action: Action::ToggleVideoInActiveGroup(path.clone()),
+                    action: Action::ToggleVideoInActiveGroup(group_toggle_path),
                 });
             }
 
@@ -3708,7 +3997,7 @@ impl SettingsApp {
                         del_rc,
                         "\u{E711}",
                         true,
-                        Action::RemoveLibraryVideo(path.clone()),
+                        Action::RemoveLibraryVideo(disp_path.clone()),
                     );
                 }
             } else if hovered {
@@ -3777,7 +4066,7 @@ impl SettingsApp {
             }
         }
 
-        let rows = (lib.len() + cols - 1) / cols;
+        let rows = families.len().div_ceil(cols);
         y + rows as f32 * (card_h + gap) + SP_1
     }
 
@@ -5153,17 +5442,20 @@ impl SettingsApp {
                 total_h += SEP_H;
             } else {
                 total_h += ROW_H;
-                let text = if menu.confirm_delete && item.cmd == Some(CardMenuCmd::DeleteFile) {
+                let is_conf = menu.confirm_cmd.is_some() && menu.confirm_cmd == item.cmd;
+                let text = if is_conf && item.cmd == Some(CardMenuCmd::DeleteFile) {
                     s.ctx_confirm_delete_file
-                } else if menu.confirm_delete && item.cmd == Some(CardMenuCmd::DeleteGroup) {
+                } else if is_conf && item.cmd == Some(CardMenuCmd::DeleteGroup) {
                     s.ctx_confirm_delete_group
+                } else if is_conf && item.cmd == Some(CardMenuCmd::CleanDerivedCopies) {
+                    s.ctx_confirm_clean_derived
                 } else {
                     item.label.as_str()
                 };
                 max_label_w = max_label_w.max(estimate_text_width_dip(text));
             }
         }
-        let menu_w = (max_label_w + 30.0).clamp(168.0, (w - 20.0).min(278.0));
+        let menu_w = (max_label_w + 30.0).clamp(168.0, (w - 20.0).min(316.0));
         let menu_rc = compute_card_menu_rect(menu.anchor_x, menu.anchor_y, menu_w, total_h, w, h);
 
         if let Some(m) = self.card_menu.as_mut() {
@@ -5227,11 +5519,7 @@ impl SettingsApp {
                 menu_rc.right - PAD_X,
                 cy + ROW_H - 1.0,
             );
-            let is_confirm_del = menu.confirm_delete
-                && matches!(
-                    item.cmd,
-                    Some(CardMenuCmd::DeleteFile | CardMenuCmd::DeleteGroup)
-                );
+            let is_confirm_del = menu.confirm_cmd.is_some() && menu.confirm_cmd == item.cmd;
             let hov = !item.disabled && pt_in_rect(self.mouse_x, self.mouse_y, row_rc);
 
             let text_color = if item.disabled {
@@ -5264,10 +5552,12 @@ impl SettingsApp {
                 p.text_primary
             };
 
-            let display_label = if menu.confirm_delete && item.cmd == Some(CardMenuCmd::DeleteFile) {
+            let display_label = if is_confirm_del && item.cmd == Some(CardMenuCmd::DeleteFile) {
                 s.ctx_confirm_delete_file
-            } else if menu.confirm_delete && item.cmd == Some(CardMenuCmd::DeleteGroup) {
+            } else if is_confirm_del && item.cmd == Some(CardMenuCmd::DeleteGroup) {
                 s.ctx_confirm_delete_group
+            } else if is_confirm_del && item.cmd == Some(CardMenuCmd::CleanDerivedCopies) {
+                s.ctx_confirm_clean_derived
             } else {
                 item.label.as_str()
             };
@@ -6741,6 +7031,7 @@ fn compute_cover_offset_from_drag(
     }
 }
 
+#[cfg(test)]
 fn reorder_library_item(list: &mut Vec<String>, from: usize, to: usize) -> bool {
     if from >= list.len() || to >= list.len() || from == to {
         return false;
