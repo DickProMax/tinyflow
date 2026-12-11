@@ -63,7 +63,7 @@ use crate::tray::{pick_executable_name, pick_video_files};
 use metrics::{
     CONTENT_MAX_W, DEFAULT_H_DIP, DEFAULT_W_DIP, H_CTRL, H_ROW, H_ROW_COMPACT, H_STATUS,
     MIN_H_DIP, MIN_W_DIP, NAV_COLLAPSE_BELOW, NAV_ITEM_H, NAV_W, NAV_W_COMPACT, PAGE_PAD_TOP,
-    PAGE_PAD_X, R_CARD, R_CTRL, R_INNER, SECTION_GAP, SP_1, SP_2, SP_3, SP_4, SP_5,
+    PAGE_PAD_X, R_CARD, R_CTRL, R_INNER, R_OVERLAY, SECTION_GAP, SP_1, SP_2, SP_3, SP_4, SP_5,
 };
 use renderer::D2DRenderer;
 use theme::{apply_win11_mica, rgba, ThemePalette};
@@ -5258,14 +5258,8 @@ impl SettingsApp {
                 }
                 p.danger
             } else if hov {
-                self.renderer.fill_round_rect_gradient(
-                    row_rc,
-                    6.0,
-                    p.accent_start,
-                    p.accent_mid,
-                    p.accent_end,
-                );
-                p.accent_text
+                self.renderer.fill_round_rect(row_rc, R_CTRL, p.card_hover);
+                p.text_primary
             } else {
                 p.text_primary
             };
@@ -5329,13 +5323,13 @@ impl SettingsApp {
         // Elevated drop shadow + high-contrast themed surface
         self.renderer.fill_round_rect(
             rect(left, top + 4.0, mrc.right, mrc.bottom + 8.0),
-            12.0,
+            R_OVERLAY,
             rgba(0, 0, 0, if p.dark { 0.50 } else { 0.22 }),
         );
         self.renderer
-            .fill_round_rect(mrc, 12.0, popover_bg_color(&p));
+            .fill_round_rect(mrc, R_OVERLAY, popover_bg_color(&p));
         self.renderer
-            .stroke_round_rect(mrc, 12.0, p.accent, 1.25);
+            .stroke_round_rect(mrc, R_OVERLAY, p.accent, 1.25);
 
         // Top 3-stop gradient accent shimmer bar
         self.renderer.fill_round_rect_gradient(

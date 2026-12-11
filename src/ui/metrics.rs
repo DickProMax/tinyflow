@@ -1,12 +1,9 @@
-#![allow(dead_code)] // Tokens are progressively wired across UI v2 phases P1..P4.
-
 // Spacing (DIP)
 pub const SP_1: f32 = 4.0;
 pub const SP_2: f32 = 8.0;
 pub const SP_3: f32 = 12.0;
 pub const SP_4: f32 = 16.0;
 pub const SP_5: f32 = 24.0;
-pub const SP_6: f32 = 32.0;
 
 // Radius
 pub const R_INNER: f32 = 4.0;

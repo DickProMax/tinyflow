@@ -1,5 +1,3 @@
-#![allow(dead_code)] // Progressively wired across UI v2 phases P1..P4.
-
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 
 use crate::i18n::tr;
@@ -13,8 +11,6 @@ use super::{estimate_text_width_dip, pt_in_rect, rect, Action, HitRegion, Settin
 pub(super) enum ButtonKind {
     Primary,
     Secondary,
-    Subtle,
-    Danger,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -444,25 +440,6 @@ impl SettingsApp {
                 self.renderer
                     .stroke_round_rect(brc, R_CTRL, p.control_border, 1.0);
                 p.text_primary
-            }
-            ButtonKind::Subtle => {
-                if hov {
-                    self.renderer.fill_round_rect(brc, R_CTRL, p.nav_hover);
-                }
-                p.text_primary
-            }
-            ButtonKind::Danger => {
-                if hov {
-                    self.renderer.fill_round_rect(
-                        brc,
-                        R_CTRL,
-                        D2D1_COLOR_F {
-                            a: 0.14,
-                            ..p.danger
-                        },
-                    );
-                }
-                p.danger
             }
         };
 
