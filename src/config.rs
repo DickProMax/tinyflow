@@ -981,7 +981,8 @@ impl AppConfig {
     }
 
     /// Candidate pool for manual "Next Wallpaper" (tray / hotkey): uses the active group when
-    /// selected, otherwise falls back gracefully to the full library.
+    /// selected, otherwise folds the library by wallpaper family so switching never repeats
+    /// sibling variants (`source` + `_2k`) or falls back onto a heavy raw copy.
     pub fn manual_next_pool(&self) -> Vec<String> {
         let group_pool = self.active_playlist_pool();
         if !group_pool.is_empty() {
@@ -993,11 +994,15 @@ impl AppConfig {
             .filter(|p| Path::new(p).exists())
             .cloned()
             .collect();
-        if !existing.is_empty() {
+        let base = if !existing.is_empty() {
             existing
         } else {
             self.library.clone()
-        }
+        };
+        crate::player::transcode::fold_library_families(&base, &self.video_path)
+            .into_iter()
+            .map(|f| f.active_path)
+            .collect()
     }
 }
 

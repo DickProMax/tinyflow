@@ -5925,10 +5925,17 @@ impl SettingsApp {
             1.0,
         );
 
-        let right_text = if let Some(ref t) = self.telemetry {
-            format!("RAM {:.0}M · VRAM {:.0}M", t.working_set_mb, t.vram_mb)
+        let (right_text, over_budget) = if let Some(ref t) = self.telemetry {
+            let total = t.working_set_mb + t.vram_mb;
+            let over = total > crate::player::MEMORY_BUDGET_MB;
+            let txt = if over {
+                format!("RAM {:.0}M · VRAM {:.0}M (>256M)", t.working_set_mb, t.vram_mb)
+            } else {
+                format!("RAM {:.0}M · VRAM {:.0}M", t.working_set_mb, t.vram_mb)
+            };
+            (txt, over)
         } else {
-            String::new()
+            (String::new(), false)
         };
         let right_w = if right_text.is_empty() {
             0.0
@@ -5955,19 +5962,31 @@ impl SettingsApp {
             );
         } else {
             let (dot_color, left_text) = if let Some(ref t) = self.telemetry {
-                let (st, path, fps) = t
+                let (st, path, fps, sw_fallback) = t
                     .primary
                     .as_ref()
-                    .map(|m| (m.state.as_str(), m.render_path.as_str(), m.fps))
-                    .unwrap_or(("Idle", "Idle", 0.0));
+                    .map(|m| {
+                        let active_sw = m.video_w > 0
+                            && !m.hw_decode
+                            && (m.state == "Active" || m.state == "EcoThrottled");
+                        (m.state.as_str(), m.render_path.as_str(), m.fps, active_sw)
+                    })
+                    .unwrap_or(("Idle", "Idle", 0.0, false));
+                let dot = if sw_fallback {
+                    p.status_paused
+                } else {
+                    state_color(&p, st)
+                };
+                let sw_tag = if sw_fallback { " · SW" } else { "" };
                 (
-                    state_color(&p, st),
+                    dot,
                     format!(
-                        "{} · {} · {} · {:.0}fps",
+                        "{} · {} · {} · {:.0}fps{}",
                         localized_engine_state(self.lang, st),
                         short_gpu_name(&t.adapter_name),
                         path,
-                        fps
+                        fps,
+                        sw_tag
                     ),
                 )
             } else {
@@ -5997,7 +6016,11 @@ impl SettingsApp {
                 &right_text,
                 rect(left_max + 8.0, top, w - SP_4, h),
                 &self.renderer.font_small,
-                p.text_secondary,
+                if over_budget {
+                    p.status_paused
+                } else {
+                    p.text_secondary
+                },
                 false,
                 true,
                 true,

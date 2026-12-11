@@ -162,15 +162,16 @@ pub fn show_tray_context_menu(
             &HSTRING::from(s.tray_pick_video),
         );
 
-        // Quick-switch cascading submenu for up to 6 recent wallpapers
-        if !library.is_empty() {
+        // Quick-switch cascading submenu for up to 6 recent folded wallpaper families
+        let families = crate::player::transcode::fold_library_families(library, active_video);
+        if !families.is_empty() {
             if let Ok(sub) = CreatePopupMenu() {
-                for (i, path) in library.iter().take(CMD_RECENT_MAX).enumerate() {
-                    let name = Path::new(path)
+                for (i, fam) in families.iter().take(CMD_RECENT_MAX).enumerate() {
+                    let name = Path::new(&fam.display_path)
                         .file_name()
                         .and_then(|n| n.to_str())
-                        .unwrap_or(path);
-                    let flags = if active_video.eq_ignore_ascii_case(path) {
+                        .unwrap_or(&fam.display_path);
+                    let flags = if fam.is_active {
                         MF_STRING | MF_CHECKED
                     } else {
                         MF_STRING
@@ -185,7 +186,7 @@ pub fn show_tray_context_menu(
                 );
             }
         }
-        if library.len() > 1 {
+        if families.len() > 1 {
             let _ = AppendMenuW(
                 menu,
                 MF_STRING,

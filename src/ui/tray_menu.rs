@@ -120,7 +120,8 @@ fn build_menu_rows(
         chevron: None,
     });
 
-    if !library.is_empty() {
+    let families = crate::player::transcode::fold_library_families(library, active_video);
+    if !families.is_empty() {
         rows.push(MenuRow {
             label: s.tray_recent.to_string(),
             action: Some(TrayAction::ToggleRecent),
@@ -131,17 +132,17 @@ fn build_menu_rows(
             chevron: Some(if recent_expanded { "▾" } else { "▸" }),
         });
         if recent_expanded {
-            for (i, path) in library.iter().take(CMD_RECENT_MAX).enumerate() {
-                let name = Path::new(path)
+            for (i, fam) in families.iter().take(CMD_RECENT_MAX).enumerate() {
+                let name = Path::new(&fam.display_path)
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .unwrap_or(path);
+                    .unwrap_or(&fam.display_path);
                 rows.push(MenuRow {
                     label: name.to_string(),
                     action: Some(TrayAction::Cmd(CMD_RECENT_BASE + i)),
                     primary: false,
                     danger: false,
-                    checked: active_video.eq_ignore_ascii_case(path),
+                    checked: fam.is_active,
                     is_sub: true,
                     chevron: None,
                 });
@@ -149,7 +150,7 @@ fn build_menu_rows(
         }
     }
 
-    if library.len() > 1 {
+    if families.len() > 1 {
         rows.push(MenuRow {
             label: s.tray_next_wall.to_string(),
             action: Some(TrayAction::Cmd(CMD_NEXT_WALL)),

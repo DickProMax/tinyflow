@@ -1993,8 +1993,12 @@ unsafe extern "system" fn ctrl_wnd_proc(
                 let id = wparam.0 & 0xFFFF;
                 if (CMD_RECENT_BASE..CMD_RECENT_BASE + CMD_RECENT_MAX).contains(&id) {
                     let idx = id - CMD_RECENT_BASE;
-                    if let Some(path) = state.config.library.get(idx).cloned() {
-                        state.switch_global_video(path);
+                    let families = crate::player::transcode::fold_library_families(
+                        &state.config.library,
+                        &state.config.video_path,
+                    );
+                    if let Some(fam) = families.get(idx) {
+                        state.switch_global_video(fam.active_path.clone());
                     }
                     return (true, None);
                 }
