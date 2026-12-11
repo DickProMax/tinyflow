@@ -863,21 +863,19 @@ unsafe fn transcode_inner(
     let src_fps = (decoder.native_fps as f64).clamp(1.0, 240.0);
 
     let (dst_w, dst_h, base_bitrate) = compute_target_size_for_preset(src_w, src_h, preset);
+    let dst_fps: u32 = choose_transcode_fps(src_fps, preset);
     // For `Original` (4K / native-resolution Low-VRAM Micro-DPB remaster), preserve the source
-    // video's full native bitrate (+8% headroom for 0-B-frame single-ref prediction, up to 85 Mbps)
+    // video's full native bitrate (+35% headroom for 0-B-frame single-ref prediction, up to 100 Mbps)
     // so visual quality & bitrate never degrade while 4K VRAM drops by 65-75%!
+    // For 2K/1080p copies that preserve 60fps from high-FPS sources, boost bitrate by 1.45x so
+    // per-frame crispness matches 30fps without compression smear.
     let bitrate = if preset == ImportResolution::Original {
         let src_bytes = std::fs::metadata(in_p).map(|m| m.len()).unwrap_or(0);
         compute_original_matched_bitrate(dst_w, dst_h, src_bytes, total_dur_hns, base_bitrate)
+    } else if dst_fps > 35 {
+        ((base_bitrate as f64) * 1.45).round() as u32
     } else {
         base_bitrate
-    };
-    let dst_fps: u32 = if preset == ImportResolution::Original {
-        (src_fps.round() as u32).clamp(15, 60)
-    } else if src_fps <= 25.5 {
-        24
-    } else {
-        30
     };
 
     let mut scaler = GpuScaler::new(&gpu, src_w, src_h, dst_w, dst_h)?;
@@ -905,8 +903,7 @@ unsafe fn transcode_inner(
         Some(create_nv12_staging_texture(&gpu, dst_w, dst_h)?)
     };
 
-    let frame_dur_hns: i64 = 10_000_000 / dst_fps as i64;
-    let mut next_keep_ts: i64 = 0;
+    let mut first_src_ts: Option<i64> = None;
     let mut written_frames: i64 = 0;
 
     let encode_res: Result<(), String> = (|| {
@@ -914,11 +911,18 @@ unsafe fn transcode_inner(
             .read_next_frame_no_loop(&gpu)
             .map_err(|e| format!("decode frame failed: {e}"))?
         {
-            if src_fps > (dst_fps as f64 + 1.0) && frame.timestamp_hns < next_keep_ts {
+            let base_ts = *first_src_ts.get_or_insert(frame.timestamp_hns);
+            if !should_keep_transcode_frame(
+                frame.timestamp_hns - base_ts,
+                src_fps,
+                dst_fps,
+                written_frames,
+            ) {
                 continue;
             }
-            next_keep_ts = frame.timestamp_hns + frame_dur_hns - (frame_dur_hns / 4);
-            let out_ts = written_frames * frame_dur_hns;
+            let out_ts = (written_frames * 10_000_000) / dst_fps as i64;
+            let next_out_ts = ((written_frames + 1) * 10_000_000) / dst_fps as i64;
+            let frame_dur_hns = (next_out_ts - out_ts).max(1);
 
             let sample = if use_gpu_direct {
                 let out_tex = create_nv12_rt_texture(&gpu, dst_w, dst_h)?;
@@ -1353,6 +1357,50 @@ pub fn compute_target_size_for_preset(
     (dst_w, dst_h, bitrate)
 }
 
+/// Chooses the output frame rate for offline MP4 transcoding:
+/// - `Original`: preserves source FPS up to 60fps.
+/// - `P1440` (2K) / `P1080`: preserves 60fps for high-FPS sources (>= 45fps) so 60/120fps wallpapers
+///   stay silky smooth and phase-lock cleanly on 60/120Hz displays; keeps 24fps/30fps otherwise.
+/// - `P720`: ultra-compact 24/30fps eco tier.
+pub fn choose_transcode_fps(src_fps: f64, preset: ImportResolution) -> u32 {
+    let clamped = src_fps.clamp(1.0, 240.0);
+    match preset {
+        ImportResolution::Original => (clamped.round() as u32).clamp(15, 60),
+        ImportResolution::P1440 | ImportResolution::P1080 => {
+            if clamped >= 45.0 {
+                60
+            } else if clamped <= 25.5 {
+                24
+            } else {
+                30
+            }
+        }
+        ImportResolution::P720 => {
+            if clamped <= 25.5 {
+                24
+            } else {
+                30
+            }
+        }
+    }
+}
+
+/// Drift-free nearest-timestamp frame selector for downsampling high-FPS sources (e.g. 120->60,
+/// 120->30, 144->60, 60->30) without duration stretching or slow-motion drift.
+pub fn should_keep_transcode_frame(
+    rel_src_ts_hns: i64,
+    src_fps: f64,
+    dst_fps: u32,
+    written_frames: i64,
+) -> bool {
+    if dst_fps == 0 || src_fps <= dst_fps as f64 + 0.5 {
+        return true;
+    }
+    let target_rel_hns = (written_frames * 10_000_000) / dst_fps as i64;
+    let half_src_step_hns = (5_000_000.0 / src_fps.max(1.0)).round() as i64;
+    rel_src_ts_hns.saturating_add(half_src_step_hns) >= target_rel_hns
+}
+
 /// Computes a visually-lossless target bitrate for `ImportResolution::Original` Micro-DPB remastering:
 /// allocates `135%` of the source file's average bitrate (compensating cleanly for `0 B-frames` +
 /// `1 ref frame` H.264 re-encoding, including HEVC/AV1 sources, so fine detail never smears),
@@ -1632,5 +1680,38 @@ mod tests {
         assert_eq!(pair_fam[0].display_path, r"D:\app\robin.mp4");
         assert_eq!(pair_fam[0].active_path, r"D:\app\robin_2k.mp4");
         assert_eq!(pair_fam[0].active_kind, CopyVariantKind::P1440);
+    }
+
+    #[test]
+    fn transcode_fps_and_sampling_preserve_exact_duration_without_slowmo_drift() {
+        assert_eq!(choose_transcode_fps(120.0, ImportResolution::P1440), 60);
+        assert_eq!(choose_transcode_fps(60.0, ImportResolution::P1080), 60);
+        assert_eq!(choose_transcode_fps(30.0, ImportResolution::P1440), 30);
+        assert_eq!(choose_transcode_fps(24.0, ImportResolution::P1440), 24);
+        assert_eq!(choose_transcode_fps(120.0, ImportResolution::P720), 30);
+
+        // Simulate 20.000s @ 120fps (2400 frames):
+        // - Downsampling to 60fps MUST keep exactly 1200 frames (20.000s)
+        // - Downsampling to 30fps MUST keep exactly 600 frames (20.000s, never 800!)
+        for (dst_fps, expected) in [(60u32, 1200i64), (30u32, 600i64)] {
+            let mut written = 0i64;
+            for i in 0..2400i64 {
+                let ts = (i * 10_000_000) / 120;
+                if should_keep_transcode_frame(ts, 120.0, dst_fps, written) {
+                    written += 1;
+                }
+            }
+            assert_eq!(written, expected, "120fps -> {dst_fps}fps frame count mismatch");
+        }
+
+        // Simulate 20.000s @ 144fps (2880 frames) -> 60fps: MUST keep exactly 1200 frames!
+        let mut written_144 = 0i64;
+        for i in 0..2880i64 {
+            let ts = (i * 10_000_000) / 144;
+            if should_keep_transcode_frame(ts, 144.0, 60, written_144) {
+                written_144 += 1;
+            }
+        }
+        assert_eq!(written_144, 1200);
     }
 }
