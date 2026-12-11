@@ -8,6 +8,7 @@ mod install;
 mod ipc;
 mod monitor;
 mod player;
+mod renderer_proc;
 mod tray;
 mod ui;
 
@@ -38,7 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use config::{AppConfig, BatteryPolicy, PlaylistScheduler, PLAYLIST_ON_BOOT, PLAYLIST_ON_VIDEO_END};
-use desktop::host::{probe_desktop_anchor, DesktopTopology, HostHealth, WallpaperHostWindow};
+use desktop::host::probe_desktop_anchor;
 use desktop::static_wall::{
     capture_original_wallpaper, restore_original_wallpaper, sync_first_frame_async,
 };
@@ -50,8 +51,8 @@ use monitor::{
     acknowledge_occlusion_dirty, evaluate_eco_state, WinEventWatcher, WM_OCCLUSION_DIRTY,
 };
 use player::gpu::GpuContext;
-use player::worker::MonitorPlayer;
 use player::{current_working_set_mb, set_eco_qos, set_low_memory_priority, PlaybackState};
+use renderer_proc::{RendererApplyParams, RendererCmd, RendererEvent, RendererSupervisor};
 use tray::{
     pick_video_file, TrayIcon, CMD_NEXT_WALL, CMD_OPEN_SETTINGS, CMD_PICK_VIDEO, CMD_QUIT,
     CMD_REATTACH, CMD_RECENT_BASE, CMD_RECENT_MAX, CMD_TOGGLE_PAUSE, CMD_TRIM_VRAM, WM_TRAY_ICON,
@@ -59,8 +60,7 @@ use tray::{
 
 const CTRL_CLASS: PCWSTR = w!("TinyFlowControllerWindow");
 const WM_IPC_WAKE: u32 = WM_APP + 20;
-const WM_GPU_LOST: u32 = WM_APP + 21;
-const WM_VIDEO_EOF: u32 = WM_APP + 22;
+const WM_RENDERER_EVENT: u32 = WM_APP + 23;
 
 const TIMER_TELEMETRY: usize = 1;
 const TIMER_OCCLUSION_DEBOUNCE: usize = 2;
@@ -79,23 +79,15 @@ const TIMER_BOOT_SETTLE: usize = 13;
 const HOTKEY_PAUSE_ID: i32 = 1;
 const HOTKEY_NEXT_ID: i32 = 2;
 
-struct PrimarySlot {
-    desc: MonitorDescriptor,
-    host: WallpaperHostWindow,
-    player: MonitorPlayer,
-}
-
 struct DaemonState {
     ctrl_hwnd: HWND,
     config: AppConfig,
-    gpu: Option<Arc<GpuContext>>,
-    mf_started: bool,
+    renderer: RendererSupervisor,
     last_adapter_name: String,
     last_is_low_power_gpu: bool,
+    last_topology_label: String,
     last_primary_desc: Option<MonitorDescriptor>,
     occluded_since: Option<Instant>,
-    topology: DesktopTopology,
-    slot: Option<PrimarySlot>,
     tray: TrayIcon,
     power_watcher: PowerWatcher,
     _event_watcher: WinEventWatcher,
@@ -187,6 +179,25 @@ fn main() {
                 Ok(out) => println!("OPTIMIZED: {}", out.display()),
                 Err(e) => eprintln!("OPTIMIZE_ERR: {e}"),
             }
+        }
+        return;
+    }
+
+    if args.iter().any(|a| a == "--renderer") {
+        let pipe = args
+            .iter()
+            .position(|a| a == "--pipe")
+            .and_then(|i| args.get(i + 1))
+            .map(|s| s.as_str())
+            .unwrap_or("");
+        let parent_pid = args
+            .iter()
+            .position(|a| a == "--parent-pid")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        if !pipe.is_empty() {
+            renderer_proc::run_renderer_process(pipe, parent_pid);
         }
         return;
     }
@@ -429,12 +440,6 @@ fn run_daemon(silent: bool) {
         }
 
         let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        if MFStartup(MF_VERSION, MFSTARTUP_LITE).is_err() {
-            if com_ok {
-                CoUninitialize();
-            }
-            return;
-        }
 
         let mut config = AppConfig::load();
         let is_first_run = config.video_path.is_empty() && config.library.is_empty();
@@ -468,18 +473,6 @@ fn run_daemon(silent: bool) {
             set_eco_qos(true);
         }
 
-        let primary_rc = primary_monitor().map(|m| m.rect);
-        let Ok(gpu) = GpuContext::new_for_display(config.prefer_igpu, primary_rc) else {
-            let _ = MFShutdown();
-            if com_ok {
-                CoUninitialize();
-            }
-            return;
-        };
-        let last_adapter_name = gpu.adapter_name.clone();
-        let last_is_low_power_gpu = gpu.is_low_power_gpu;
-        let gpu = Arc::new(gpu);
-
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -504,7 +497,6 @@ fn run_daemon(silent: bool) {
             hinst,
             None,
         ) else {
-            let _ = MFShutdown();
             if com_ok {
                 CoUninitialize();
             }
@@ -530,25 +522,19 @@ fn run_daemon(silent: bool) {
             WM_IPC_WAKE,
         );
 
-        let init_state = if config.manual_paused {
-            PlaybackState::Paused
-        } else {
-            PlaybackState::Active
-        };
-        let (topology, slot) = build_primary_slot(&gpu, &config, ctrl_hwnd, init_state, config.fps_cap);
-        let last_primary_desc = slot.as_ref().map(|s| s.desc.clone()).or_else(primary_monitor);
+        let anchor = probe_desktop_anchor();
+        let last_primary_desc = primary_monitor();
+        let renderer = RendererSupervisor::new(ctrl_hwnd, WM_RENDERER_EVENT);
 
         let mut state = DaemonState {
             ctrl_hwnd,
             config,
-            gpu: Some(gpu),
-            mf_started: true,
-            last_adapter_name,
-            last_is_low_power_gpu,
+            renderer,
+            last_adapter_name: String::new(),
+            last_is_low_power_gpu: true,
+            last_topology_label: anchor.topology.label().to_string(),
             last_primary_desc,
             occluded_since: None,
-            topology,
-            slot,
             tray,
             power_watcher,
             _event_watcher: event_watcher,
@@ -620,20 +606,14 @@ fn run_daemon(silent: bool) {
         let _ = KillTimer(ctrl_hwnd, TIMER_DEEP_SLEEP);
         let _ = KillTimer(ctrl_hwnd, TIMER_ACTIVE_FS_GUARD);
         let _ = KillTimer(ctrl_hwnd, TIMER_BOOT_SETTLE);
-        let mut need_mf_shutdown = false;
         DAEMON.with(|cell| {
             if let Some(mut st) = cell.borrow_mut().take() {
                 st.flush_usage_time();
                 st.unregister_hotkeys();
-                st.slot = None;
-                st.gpu = None;
-                need_mf_shutdown = st.mf_started;
+                st.renderer.shutdown_graceful();
             }
         });
 
-        if need_mf_shutdown {
-            let _ = MFShutdown();
-        }
         if com_ok {
             CoUninitialize();
         }
@@ -643,48 +623,22 @@ fn run_daemon(silent: bool) {
     }
 }
 
-fn build_primary_slot(
-    gpu: &Arc<GpuContext>,
-    config: &AppConfig,
-    ctrl_hwnd: HWND,
-    initial_state: PlaybackState,
-    initial_fps_cap: u32,
-) -> (DesktopTopology, Option<PrimarySlot>) {
-    let anchor = probe_desktop_anchor();
-    let Some(desc) = primary_monitor() else {
-        return (anchor.topology, None);
-    };
-
-    let eof_enabled = config.playlist_interval_mins == PLAYLIST_ON_VIDEO_END
-        && config.active_playlist_pool().len() > 1;
-
-    let slot = WallpaperHostWindow::create(&anchor, &desc)
-        .ok()
-        .map(|host| {
-            let player = MonitorPlayer::spawn(
-                Arc::clone(gpu),
-                host.hwnd,
-                ctrl_hwnd,
-                WM_GPU_LOST,
-                WM_VIDEO_EOF,
-                desc.width() as u32,
-                desc.height() as u32,
-                config.video_path.clone(),
-                config.scale_mode,
-                config.active_cover_offset_x(),
-                config.dim_percent,
-                initial_state,
-                initial_fps_cap,
-                config.speed_percent,
-                eof_enabled,
-            );
-            PrimarySlot { desc, host, player }
-        });
-
-    (anchor.topology, slot)
-}
-
 impl DaemonState {
+    fn build_apply_params(&self) -> RendererApplyParams {
+        let eof_enabled = self.config.playlist_interval_mins == PLAYLIST_ON_VIDEO_END
+            && self.config.active_playlist_pool().len() > 1;
+        RendererApplyParams {
+            video_path: self.config.video_path.clone(),
+            scale_mode: self.config.scale_mode,
+            cover_offset_x: self.config.active_cover_offset_x(),
+            dim_percent: self.config.dim_percent,
+            fps_cap: self.config.fps_cap,
+            speed_percent: self.config.speed_percent,
+            notify_eof: eof_enabled,
+            prefer_igpu: self.config.prefer_igpu,
+            eco_qos: self.config.eco_qos,
+        }
+    }
     fn sync_hotkeys(&mut self) {
         if self.config.hotkeys_enabled && !self.hotkeys_registered {
             let mods = HOT_KEY_MODIFIERS(
@@ -731,10 +685,9 @@ impl DaemonState {
             self.playlist_timer_mins = desired;
         }
 
-        let eof_enabled =
-            self.config.playlist_interval_mins == PLAYLIST_ON_VIDEO_END && pool_len > 1;
-        if let Some(ref slot) = self.slot {
-            slot.player.set_notify_eof(eof_enabled);
+        if self.renderer.is_running() {
+            let params = self.build_apply_params();
+            self.renderer.send(RendererCmd::Apply(params));
         }
     }
 
@@ -775,17 +728,6 @@ impl DaemonState {
         }
     }
 
-    fn ensure_mf_started(&mut self) -> bool {
-        if self.mf_started {
-            return true;
-        }
-        let ok = unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE).is_ok() };
-        if ok {
-            self.mf_started = true;
-        }
-        ok
-    }
-
     fn disarm_deep_sleep_timer(&mut self) {
         if self.deep_sleep_timer_armed {
             self.deep_sleep_timer_armed = false;
@@ -796,7 +738,7 @@ impl DaemonState {
     }
 
     fn arm_deep_sleep_timer(&mut self, delay_ms: u32) {
-        if !self.deep_sleep_timer_armed && (self.gpu.is_some() || self.slot.is_some()) {
+        if !self.deep_sleep_timer_armed && self.renderer.is_running() {
             self.deep_sleep_timer_armed = true;
             unsafe {
                 let _ = SetTimer(self.ctrl_hwnd, TIMER_DEEP_SLEEP, delay_ms, None);
@@ -832,19 +774,12 @@ impl DaemonState {
         let now = Instant::now();
         let power = self.power_watcher.state;
         let has_video = !self.config.video_path.is_empty();
-        let desc = self
-            .slot
-            .as_ref()
-            .map(|s| s.desc.clone())
-            .or_else(|| self.last_primary_desc.clone())
-            .or_else(primary_monitor);
+        let desc = primary_monitor().or_else(|| self.last_primary_desc.clone());
 
         if let Some(primary_desc) = desc {
-            let ignore: [HWND; 2] = [
-                self.slot
-                    .as_ref()
-                    .map(|s| s.host.hwnd)
-                    .unwrap_or_default(),
+            let ignore: [HWND; 3] = [
+                self.renderer.host_hwnd(),
+                self.renderer.screensaver_hwnd(),
                 self.ctrl_hwnd,
             ];
             let rules = AppRules {
@@ -886,69 +821,37 @@ impl DaemonState {
             && !(power.on_battery && self.config.battery_policy == BatteryPolicy::Pause)
     }
 
-    /// True Zero-VRAM Deep Sleep: tears down `MonitorPlayer`, `WallpaperHostWindow`, `IDCompositionDevice`,
-    /// `ID3D11Device`, and `MFShutdown()` so 3A games / AI / lock-screen see literally `0.0 MB` VRAM
-    /// (reclaiming even the 14-65 MB D3D11 driver context overhead on iGPU/RTX dGPUs!).
+    /// True OS-Level Zero-VRAM Deep Sleep: gracefully shuts down the isolated `--renderer`
+    /// child process so Windows reclaims 100% of Media Foundation, DirectComposition, and D3D11
+    /// driver heap/VRAM (`0.0 MB` VRAM, ~4 MB Agent-only footprint).
     fn enter_deep_sleep(&mut self) {
         self.disarm_deep_sleep_timer();
         let keep_guard = self.occlusion_guard_needed();
         self.sync_active_fs_guard(keep_guard);
-        if self.slot.is_none() && self.gpu.is_none() {
+        if !self.renderer.is_running() {
             return;
         }
-        if let Some(ref s) = self.slot {
-            self.last_primary_desc = Some(s.desc.clone());
-        }
-        self.slot = None;
-        self.gpu = None;
-        if self.mf_started {
-            unsafe {
-                let _ = MFShutdown();
-            }
-            self.mf_started = false;
-        }
+        self.renderer.shutdown_graceful();
         player::trim_working_set();
         self.refresh_telemetry();
     }
 
-    /// Seamlessly rebuilds `MFStartup` + display-affinity `GpuContext` + primary host window when
-    /// waking from Zero-VRAM Deep Sleep back to a visible desktop (~50 ms + 250 ms DWM hardware fade-in).
+    /// Lazily spawns the isolated `--renderer` child process when waking from Deep Sleep back to
+    /// a visible desktop (non-blocking for Agent tray/hotkey/UI responsiveness).
     fn wake_from_deep_sleep(&mut self, desired: PlaybackState, fps_cap: u32) -> bool {
         self.disarm_deep_sleep_timer();
-        if !self.ensure_mf_started() {
+        if self.renderer.is_crash_throttled() {
             return false;
         }
-        let primary_rc = primary_monitor()
-            .or_else(|| self.last_primary_desc.clone())
-            .map(|m| m.rect);
-        let gpu = if let Some(ref existing) = self.gpu {
-            Arc::clone(existing)
+        let params = self.build_apply_params();
+        if self.renderer.ensure_spawned(params, desired, fps_cap) {
+            true
         } else {
-            match GpuContext::new_for_display(self.config.prefer_igpu, primary_rc) {
-                Ok(new_gpu) => {
-                    self.last_adapter_name = new_gpu.adapter_name.clone();
-                    self.last_is_low_power_gpu = new_gpu.is_low_power_gpu;
-                    let arc = Arc::new(new_gpu);
-                    self.gpu = Some(Arc::clone(&arc));
-                    arc
-                }
-                Err(_) => {
-                    unsafe {
-                        let _ = SetTimer(self.ctrl_hwnd, TIMER_GPU_RETRY, 1500, None);
-                    }
-                    return false;
-                }
+            unsafe {
+                let _ = SetTimer(self.ctrl_hwnd, TIMER_GPU_RETRY, 1500, None);
             }
-        };
-
-        let (topology, slot) =
-            build_primary_slot(&gpu, &self.config, self.ctrl_hwnd, desired, fps_cap);
-        self.topology = topology;
-        if let Some(ref s) = slot {
-            self.last_primary_desc = Some(s.desc.clone());
+            false
         }
-        self.slot = slot;
-        true
     }
 
     fn evaluate_primary_monitor(&mut self) {
@@ -956,12 +859,7 @@ impl DaemonState {
         let power = self.power_watcher.state;
         let mut waiting_hibernate = false;
 
-        let desc = self
-            .slot
-            .as_ref()
-            .map(|s| s.desc.clone())
-            .or_else(|| self.last_primary_desc.clone())
-            .or_else(primary_monitor);
+        let desc = primary_monitor().or_else(|| self.last_primary_desc.clone());
 
         let Some(primary_desc) = desc else {
             self.sync_active_fs_guard(false);
@@ -969,11 +867,9 @@ impl DaemonState {
         };
         self.last_primary_desc = Some(primary_desc.clone());
 
-        let ignore: [HWND; 2] = [
-            self.slot
-                .as_ref()
-                .map(|s| s.host.hwnd)
-                .unwrap_or_default(),
+        let ignore: [HWND; 3] = [
+            self.renderer.host_hwnd(),
+            self.renderer.screensaver_hwnd(),
             self.ctrl_hwnd,
         ];
         let rules = AppRules {
@@ -1015,10 +911,8 @@ impl DaemonState {
 
         let is_dormant = matches!(desired, PlaybackState::Hibernated | PlaybackState::NoVideo);
         if is_dormant {
-            if let Some(ref slot) = self.slot {
-                slot.player.set_state(desired, fps_cap);
-            }
-            if self.gpu.is_some() || self.slot.is_some() {
+            if self.renderer.is_running() {
+                self.renderer.send(RendererCmd::State { desired, fps_cap });
                 // Fast 1.2s teardown for fullscreen games / blacklisted apps / lock / display-off,
                 // or 2.5s debounce for regular occlusion hibernate to avoid flicker on rapid Alt+Tab.
                 let urgent = occ.any_fullscreen
@@ -1030,10 +924,10 @@ impl DaemonState {
             }
         } else {
             self.disarm_deep_sleep_timer();
-            if self.gpu.is_none() || self.slot.is_none() {
+            if !self.renderer.is_running() {
                 let _ = self.wake_from_deep_sleep(desired, fps_cap);
-            } else if let Some(ref slot) = self.slot {
-                slot.player.set_state(desired, fps_cap);
+            } else {
+                self.renderer.send(RendererCmd::State { desired, fps_cap });
             }
         }
 
@@ -1057,7 +951,6 @@ impl DaemonState {
     }
 
     fn apply_config(&mut self, mut new_cfg: AppConfig) {
-        let gpu_pref_changed = self.config.prefer_igpu != new_cfg.prefer_igpu;
         let eco_changed = self.config.eco_qos != new_cfg.eco_qos;
         let group_changed = self.config.groups != new_cfg.groups
             || self.config.active_group != new_cfg.active_group
@@ -1070,6 +963,7 @@ impl DaemonState {
             new_cfg.original_static_position = self.config.original_static_position;
         }
         self.config = new_cfg;
+        self.renderer.reset_crash_history();
         if group_changed {
             self.playlist_scheduler.reset();
         }
@@ -1088,22 +982,9 @@ impl DaemonState {
         self.sync_hotkeys();
         self.sync_playlist_timer();
 
-        if gpu_pref_changed && self.gpu.is_some() {
-            self.recover_gpu_and_hosts();
-            return;
-        }
-
-        if let Some(ref slot) = self.slot {
-            slot.player.update_config(
-                self.config.video_path.clone(),
-                self.config.scale_mode,
-                self.config.active_cover_offset_x(),
-                self.config.dim_percent,
-                self.config.fps_cap,
-                self.config.speed_percent,
-                slot.desc.width() as u32,
-                slot.desc.height() as u32,
-            );
+        if self.renderer.is_running() {
+            let params = self.build_apply_params();
+            self.renderer.send(RendererCmd::Apply(params));
         }
         self.maybe_sync_static_wallpaper();
         self.evaluate_primary_monitor();
@@ -1111,20 +992,8 @@ impl DaemonState {
     }
 
     fn rebuild_hosts(&mut self) {
-        self.slot = None;
-        if let Some(ref gpu) = self.gpu {
-            let init_state = if self.config.manual_paused {
-                PlaybackState::Paused
-            } else {
-                PlaybackState::Active
-            };
-            let (topology, slot) =
-                build_primary_slot(gpu, &self.config, self.ctrl_hwnd, init_state, self.config.fps_cap);
-            self.topology = topology;
-            if let Some(ref s) = slot {
-                self.last_primary_desc = Some(s.desc.clone());
-            }
-            self.slot = slot;
+        if self.renderer.is_running() {
+            self.renderer.send(RendererCmd::RebuildHost);
         }
         self.maybe_sync_static_wallpaper();
         self.evaluate_primary_monitor();
@@ -1140,68 +1009,26 @@ impl DaemonState {
         }
     }
 
-    /// Adapts primary wallpaper host & GPU swapchain IN-PLACE when resolution, DPI, or rotation
-    /// changes on the same primary display (zero decoder restart!). If the primary display switched
-    /// to a different physical monitor (e.g. external 4K monitor wired to dGPU), re-binds display-affinity GPU!
+    /// Adapts primary wallpaper host & GPU swapchain IN-PLACE inside the isolated `--renderer`
+    /// child process when resolution, DPI, or rotation changes.
     fn sync_display_geometry(&mut self) {
         let anchor = probe_desktop_anchor();
+        self.last_topology_label = anchor.topology.label().to_string();
         let Some(new_desc) = primary_monitor() else {
             return;
         };
-        let Some(ref gpu) = self.gpu else {
-            // Currently in Zero-VRAM Deep Sleep: update cached descriptor without waking GPU!
-            self.last_primary_desc = Some(new_desc);
-            self.topology = anchor.topology;
-            self.evaluate_primary_monitor();
-            self.refresh_telemetry();
-            return;
-        };
-        gpu.refresh_hdr_status(Some(new_desc.rect));
+        let geom_changed = self.last_primary_desc.as_ref().is_none_or(|old| {
+            old.rect.left != new_desc.rect.left
+                || old.rect.top != new_desc.rect.top
+                || old.rect.right != new_desc.rect.right
+                || old.rect.bottom != new_desc.rect.bottom
+                || old.dpi != new_desc.dpi
+        });
+        self.last_primary_desc = Some(new_desc);
 
-        let same_topology = anchor.topology == self.topology;
-        let same_primary_device = self
-            .slot
-            .as_ref()
-            .is_some_and(|s| s.desc.device_name.eq_ignore_ascii_case(&new_desc.device_name));
-
-        if !same_primary_device {
-            self.last_gpu_recovery = None;
-            self.recover_gpu_and_hosts();
-            return;
+        if self.renderer.is_running() {
+            self.renderer.send(RendererCmd::SyncGeometry);
         }
-
-        if !same_topology {
-            self.rebuild_hosts();
-            return;
-        }
-
-        let mut geom_changed = false;
-        if let Some(ref mut slot) = self.slot {
-            geom_changed = slot.desc.rect.left != new_desc.rect.left
-                || slot.desc.rect.top != new_desc.rect.top
-                || slot.desc.rect.right != new_desc.rect.right
-                || slot.desc.rect.bottom != new_desc.rect.bottom
-                || slot.desc.work_rect.left != new_desc.work_rect.left
-                || slot.desc.work_rect.top != new_desc.work_rect.top
-                || slot.desc.work_rect.right != new_desc.work_rect.right
-                || slot.desc.work_rect.bottom != new_desc.work_rect.bottom
-                || slot.desc.dpi != new_desc.dpi;
-
-            slot.host.reposition(&anchor, &new_desc);
-            slot.desc = new_desc.clone();
-            self.last_primary_desc = Some(new_desc);
-            slot.player.update_config(
-                self.config.video_path.clone(),
-                self.config.scale_mode,
-                self.config.active_cover_offset_x(),
-                self.config.dim_percent,
-                self.config.fps_cap,
-                self.config.speed_percent,
-                slot.desc.width() as u32,
-                slot.desc.height() as u32,
-            );
-        }
-
         if geom_changed {
             self.maybe_sync_static_wallpaper();
         }
@@ -1217,89 +1044,15 @@ impl DaemonState {
     }
 
     fn verify_and_heal_hosts(&mut self) {
-        if let Some(ref gpu) = self.gpu {
-            if gpu.is_device_lost() {
-                self.recover_gpu_and_hosts();
-                return;
-            }
-        } else {
+        if !self.renderer.is_running() {
             // In Zero-VRAM Deep Sleep: evaluate whether desktop is visible now (wakes automatically if so).
             self.evaluate_primary_monitor();
             self.refresh_telemetry();
             return;
         }
-
-        let anchor = probe_desktop_anchor();
-        let Some(new_desc) = primary_monitor() else {
-            return;
-        };
-        if let Some(ref gpu) = self.gpu {
-            gpu.refresh_hdr_status(Some(new_desc.rect));
-        }
-
-        let same_topology = anchor.topology == self.topology;
-        let same_primary_device = self
-            .slot
-            .as_ref()
-            .is_some_and(|s| s.desc.device_name.eq_ignore_ascii_case(&new_desc.device_name));
-
-        if !same_primary_device {
-            self.last_gpu_recovery = None;
-            self.recover_gpu_and_hosts();
-            return;
-        }
-
-        if !same_topology {
-            self.rebuild_hosts();
-            return;
-        }
-
-        let mut repaired = false;
-        let mut geom_changed = false;
-        if let Some(ref mut slot) = self.slot {
-            match slot.host.verify_and_repair(&anchor, &new_desc) {
-                HostHealth::NeedsRebuild => {
-                    self.rebuild_hosts();
-                    return;
-                }
-                HostHealth::RepairedInPlace => {
-                    repaired = true;
-                }
-                HostHealth::Healthy => {}
-            }
-
-            geom_changed = slot.desc.rect.left != new_desc.rect.left
-                || slot.desc.rect.top != new_desc.rect.top
-                || slot.desc.rect.right != new_desc.rect.right
-                || slot.desc.rect.bottom != new_desc.rect.bottom
-                || slot.desc.work_rect.left != new_desc.work_rect.left
-                || slot.desc.work_rect.top != new_desc.work_rect.top
-                || slot.desc.work_rect.right != new_desc.work_rect.right
-                || slot.desc.work_rect.bottom != new_desc.work_rect.bottom
-                || slot.desc.dpi != new_desc.dpi;
-            if geom_changed {
-                slot.desc = new_desc.clone();
-                self.last_primary_desc = Some(new_desc);
-                slot.player.update_config(
-                    self.config.video_path.clone(),
-                    self.config.scale_mode,
-                    self.config.active_cover_offset_x(),
-                    self.config.dim_percent,
-                    self.config.fps_cap,
-                    self.config.speed_percent,
-                    slot.desc.width() as u32,
-                    slot.desc.height() as u32,
-                );
-            }
-        }
-
-        if geom_changed {
-            self.maybe_sync_static_wallpaper();
-        }
+        self.renderer.send(RendererCmd::VerifyHeal);
         self.evaluate_primary_monitor();
-        if repaired || geom_changed {
-            self.refresh_telemetry();
-        }
+        self.refresh_telemetry();
     }
 
     fn recover_gpu_and_hosts(&mut self) {
@@ -1311,49 +1064,56 @@ impl DaemonState {
         }
         self.last_gpu_recovery = Some(now);
         self.disarm_deep_sleep_timer();
-        self.slot = None;
-        self.gpu = None;
+        self.renderer.shutdown_graceful();
+        self.evaluate_primary_monitor();
+        self.refresh_telemetry();
+    }
 
-        if !self.ensure_mf_started() {
-            unsafe {
-                let _ = SetTimer(self.ctrl_hwnd, TIMER_GPU_RETRY, 1500, None);
+    fn handle_renderer_events(&mut self) {
+        let events = self.renderer.drain_events();
+        let mut need_refresh = false;
+        for ev in events {
+            match ev {
+                RendererEvent::Ready {
+                    adapter_name,
+                    is_low_power_gpu,
+                    topology_label,
+                    ..
+                } => {
+                    self.last_adapter_name = adapter_name;
+                    self.last_is_low_power_gpu = is_low_power_gpu;
+                    self.last_topology_label = topology_label;
+                    self.renderer.reset_crash_history();
+                    need_refresh = true;
+                }
+                RendererEvent::VideoEof => {
+                    self.handle_video_eof();
+                }
+                RendererEvent::GpuLost => {
+                    self.recover_gpu_and_hosts();
+                }
+                RendererEvent::ScreensaverExited => {
+                    self.evaluate_primary_monitor();
+                    need_refresh = true;
+                }
+                RendererEvent::ProcessExited { expected } => {
+                    need_refresh = true;
+                    if !expected {
+                        // Crash isolation: tray & Agent stayed alive! Back off and auto-recover
+                        // unless the child is crash-looping.
+                        self.renderer.record_unexpected_crash();
+                        if !self.renderer.is_crash_throttled() {
+                            unsafe {
+                                let _ = SetTimer(self.ctrl_hwnd, TIMER_GPU_RETRY, 1500, None);
+                            }
+                        }
+                    }
+                }
+                RendererEvent::HostInfo { .. } | RendererEvent::Telemetry { .. } => {}
             }
-            return;
         }
-
-        let primary_rc = primary_monitor().map(|m| m.rect);
-        match GpuContext::new_for_display(self.config.prefer_igpu, primary_rc) {
-            Ok(new_gpu) => {
-                self.last_adapter_name = new_gpu.adapter_name.clone();
-                self.last_is_low_power_gpu = new_gpu.is_low_power_gpu;
-                let gpu_arc = Arc::new(new_gpu);
-                let init_state = if self.config.manual_paused {
-                    PlaybackState::Paused
-                } else {
-                    PlaybackState::Active
-                };
-                let (topology, slot) = build_primary_slot(
-                    &gpu_arc,
-                    &self.config,
-                    self.ctrl_hwnd,
-                    init_state,
-                    self.config.fps_cap,
-                );
-                self.gpu = Some(gpu_arc);
-                self.topology = topology;
-                if let Some(ref s) = slot {
-                    self.last_primary_desc = Some(s.desc.clone());
-                }
-                self.slot = slot;
-                self.maybe_sync_static_wallpaper();
-                self.evaluate_primary_monitor();
-                self.refresh_telemetry();
-            }
-            Err(_) => {
-                unsafe {
-                    let _ = SetTimer(self.ctrl_hwnd, TIMER_GPU_RETRY, 1500, None);
-                }
-            }
+        if need_refresh {
+            self.refresh_telemetry();
         }
     }
 
@@ -1454,30 +1214,18 @@ impl DaemonState {
         {
             return false;
         }
-        self.slot.as_ref().is_some_and(|slot| {
-            matches!(
-                slot.player.snapshot().state,
-                PlaybackState::Active | PlaybackState::EcoThrottled
-            )
-        })
+        let snap = self.renderer.snapshot();
+        self.renderer.is_running()
+            && snap
+                .primary
+                .is_some_and(|m| m.state == "Active" || m.state == "EcoThrottled")
     }
 
     fn trim_gpu_safe(&self) {
-        let Some(ref gpu) = self.gpu else {
-            player::trim_working_set();
-            return;
-        };
-        let active = self.slot.as_ref().is_some_and(|slot| {
-            matches!(
-                slot.player.snapshot().state,
-                PlaybackState::Active | PlaybackState::EcoThrottled
-            )
-        });
-        if active {
-            gpu.trim_caches();
-        } else {
-            gpu.trim_vram();
+        if self.renderer.is_running() {
+            self.renderer.send(RendererCmd::TrimVram);
         }
+        player::trim_working_set();
     }
 
     fn ensure_telemetry_timer(&mut self) {
@@ -1541,19 +1289,25 @@ impl DaemonState {
     }
 
     fn refresh_telemetry(&mut self) {
-        let primary_snap = if let Some(ref slot) = self.slot {
-            let snap = slot.player.snapshot();
-            Some(MonitorStatusSnapshot {
-                device_name: slot.desc.device_name.clone(),
-                width: slot.desc.width(),
-                height: slot.desc.height(),
-                state: snap.state.label().to_string(),
-                render_path: snap.render_path.label().to_string(),
-                hw_decode: snap.hw_decode,
-                fps: snap.fps,
-                video_w: snap.video_w,
-                video_h: snap.video_h,
-                video_path: snap.video_path,
+        let rend_snap = self.renderer.snapshot();
+        let primary_snap = if self.renderer.is_running() {
+            rend_snap.primary.clone().or_else(|| {
+                self.last_primary_desc.as_ref().map(|desc| MonitorStatusSnapshot {
+                    device_name: desc.device_name.clone(),
+                    width: desc.width(),
+                    height: desc.height(),
+                    state: if self.config.manual_paused {
+                        "Paused".to_string()
+                    } else {
+                        "Active".to_string()
+                    },
+                    render_path: "Starting...".to_string(),
+                    hw_decode: false,
+                    fps: 0.0,
+                    video_w: 0,
+                    video_h: 0,
+                    video_path: self.config.video_path.clone(),
+                })
             })
         } else {
             self.last_primary_desc.as_ref().map(|desc| MonitorStatusSnapshot {
@@ -1574,12 +1328,12 @@ impl DaemonState {
             })
         };
 
-        let mem_mb = current_working_set_mb();
-        let vram_mb = self
-            .gpu
-            .as_ref()
-            .map(|g| g.current_vram_mb())
-            .unwrap_or(0.0);
+        let mem_mb = current_working_set_mb() + if self.renderer.is_running() { rend_snap.ram_mb } else { 0.0 };
+        let vram_mb = if self.renderer.is_running() {
+            rend_snap.vram_mb
+        } else {
+            0.0
+        };
         let lang = self.config.language.resolve();
         let trs = i18n::tr(lang);
         let tip = if self.config.manual_paused {
@@ -1597,17 +1351,21 @@ impl DaemonState {
         self.tray.set_tooltip(&tip);
 
         if let Ok(mut t) = self.telemetry.write() {
-            t.topology = self.topology.label().to_string();
-            t.adapter_name = self
-                .gpu
-                .as_ref()
-                .map(|g| g.adapter_name.clone())
-                .unwrap_or_else(|| self.last_adapter_name.clone());
-            t.is_low_power_gpu = self
-                .gpu
-                .as_ref()
-                .map(|g| g.is_low_power_gpu)
-                .unwrap_or(self.last_is_low_power_gpu);
+            t.topology = if !rend_snap.topology_label.is_empty() {
+                rend_snap.topology_label
+            } else {
+                self.last_topology_label.clone()
+            };
+            t.adapter_name = if !rend_snap.adapter_name.is_empty() {
+                rend_snap.adapter_name
+            } else {
+                self.last_adapter_name.clone()
+            };
+            t.is_low_power_gpu = if !t.adapter_name.is_empty() {
+                rend_snap.is_low_power_gpu
+            } else {
+                self.last_is_low_power_gpu
+            };
             t.on_battery = self.power_watcher.state.on_battery;
             t.battery_saver = self.power_watcher.state.battery_saver;
             t.eco_qos_active = self.config.eco_qos;
@@ -1780,12 +1538,8 @@ unsafe extern "system" fn ctrl_wnd_proc(
                 state.drain_ipc();
                 true
             }
-            WM_GPU_LOST => {
-                state.recover_gpu_and_hosts();
-                true
-            }
-            WM_VIDEO_EOF => {
-                state.handle_video_eof();
+            WM_RENDERER_EVENT => {
+                state.handle_renderer_events();
                 true
             }
             WM_OCCLUSION_DIRTY => {
