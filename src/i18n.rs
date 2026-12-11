@@ -256,6 +256,10 @@ pub struct Strings {
     pub star_btn_later: &'static str,
     pub star_btn_never: &'static str,
     pub toast_star_thanks: &'static str,
+    #[allow(dead_code)]
+    pub state_on: &'static str,
+    #[allow(dead_code)]
+    pub state_off: &'static str,
 
     // Tray & dialogs
     pub tray_tip_default: &'static str,
@@ -470,6 +474,8 @@ static STR_ZH: Strings = Strings {
     star_btn_later: "稍后再说",
     star_btn_never: "不再提示",
     toast_star_thanks: "感谢支持！已打开 GitHub 项目主页",
+    state_on: "开",
+    state_off: "关",
 
     tray_tip_default: "TinyFlow — 轻量化动态壁纸引擎",
     tray_open_settings: "打开主界面...",
@@ -672,6 +678,8 @@ static STR_JA: Strings = Strings {
     star_btn_later: "あとで",
     star_btn_never: "今後表示しない",
     toast_star_thanks: "応援ありがとうございます！GitHub を開きました",
+    state_on: "オン",
+    state_off: "オフ",
 
     tray_tip_default: "TinyFlow — 超省電力ライブ壁紙",
     tray_open_settings: "TinyFlow 設定を開く...",
@@ -874,6 +882,8 @@ static STR_EN: Strings = Strings {
     star_btn_later: "Maybe Later",
     star_btn_never: "Don't Ask Again",
     toast_star_thanks: "Thank you! Opened TinyFlow on GitHub",
+    state_on: "On",
+    state_off: "Off",
 
     tray_tip_default: "TinyFlow — Ultra-Low-Power Live Wallpaper",
     tray_open_settings: "Open TinyFlow Settings...",
@@ -1076,6 +1086,8 @@ static STR_ES: Strings = Strings {
     star_btn_later: "Más tarde",
     star_btn_never: "No volver a mostrar",
     toast_star_thanks: "¡Gracias! Se abrió TinyFlow en GitHub",
+    state_on: "Activado",
+    state_off: "Desactivado",
 
     tray_tip_default: "TinyFlow — Fondo animado de bajo consumo",
     tray_open_settings: "Abrir ajustes de TinyFlow...",
@@ -1278,6 +1290,8 @@ static STR_FR: Strings = Strings {
     star_btn_later: "Plus tard",
     star_btn_never: "Ne plus afficher",
     toast_star_thanks: "Merci ! Page GitHub de TinyFlow ouverte",
+    state_on: "Activé",
+    state_off: "Désactivé",
 
     tray_tip_default: "TinyFlow — Fond animé ultra-économe",
     tray_open_settings: "Ouvrir les paramètres TinyFlow...",

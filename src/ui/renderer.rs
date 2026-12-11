@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use windows::core::{HSTRING, Interface, Result};
 use crate::i18n::Lang;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{BOOL, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW,
     D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
@@ -31,8 +31,8 @@ use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
+    DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
@@ -62,6 +62,8 @@ pub struct D2DRenderer {
     target_bmp: Option<ID2D1Bitmap1>,
     brush: ID2D1SolidColorBrush,
     dwrite: IDWriteFactory,
+    #[allow(dead_code)]
+    pub font_display: IDWriteTextFormat,
     pub font_title: IDWriteTextFormat,
     pub font_heading: IDWriteTextFormat,
     pub font_body: IDWriteTextFormat,
@@ -69,6 +71,10 @@ pub struct D2DRenderer {
     pub font_small: IDWriteTextFormat,
     pub font_tooltip: IDWriteTextFormat,
     pub font_caption: IDWriteTextFormat,
+    #[allow(dead_code)]
+    pub font_icon: IDWriteTextFormat,
+    #[allow(dead_code)]
+    pub font_icon_sm: IDWriteTextFormat,
     bitmaps: HashMap<String, ID2D1Bitmap1>,
     pub width_px: u32,
     pub height_px: u32,
@@ -184,15 +190,19 @@ impl D2DRenderer {
             )?;
 
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let font_title = make_font(&dwrite, 16.0, DWRITE_FONT_WEIGHT_BOLD, false, lang)?;
-            let font_heading = make_font(&dwrite, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang)?;
-            let font_body = make_font(&dwrite, 12.5, DWRITE_FONT_WEIGHT_NORMAL, false, lang)?;
+            let font_display = make_font(&dwrite, 20.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang)?;
+            let font_title = make_font(&dwrite, 15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang)?;
+            let font_heading = make_font(&dwrite, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang)?;
+            let font_body = make_font(&dwrite, 13.0, DWRITE_FONT_WEIGHT_NORMAL, false, lang)?;
             let font_body_semi =
-                make_font(&dwrite, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang)?;
-            let font_small = make_font(&dwrite, 11.0, DWRITE_FONT_WEIGHT_NORMAL, false, lang)?;
+                make_font(&dwrite, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang)?;
+            let font_small = make_font(&dwrite, 12.0, DWRITE_FONT_WEIGHT_NORMAL, false, lang)?;
             let font_tooltip = make_font(&dwrite, 11.5, DWRITE_FONT_WEIGHT_NORMAL, true, lang)?;
             let font_caption =
-                make_font(&dwrite, 10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang)?;
+                make_font(&dwrite, 11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang)?;
+            let icon_family = resolve_icon_font_family(&dwrite);
+            let font_icon = make_icon_font(&dwrite, icon_family, 16.0)?;
+            let font_icon_sm = make_icon_font(&dwrite, icon_family, 14.0)?;
 
             let mut renderer = Self {
                 _d3d: d3d,
@@ -206,6 +216,7 @@ impl D2DRenderer {
                 target_bmp: None,
                 brush,
                 dwrite,
+                font_display,
                 font_title,
                 font_heading,
                 font_body,
@@ -213,6 +224,8 @@ impl D2DRenderer {
                 font_small,
                 font_tooltip,
                 font_caption,
+                font_icon,
+                font_icon_sm,
                 bitmaps: HashMap::new(),
                 width_px: w,
                 height_px: h,
@@ -226,25 +239,28 @@ impl D2DRenderer {
     /// Live-switches DirectWrite font family & locale when the user switches UI language.
     pub fn set_language(&mut self, lang: Lang) {
         unsafe {
-            if let Ok(f) = make_font(&self.dwrite, 16.0, DWRITE_FONT_WEIGHT_BOLD, false, lang) {
+            if let Ok(f) = make_font(&self.dwrite, 20.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang) {
+                self.font_display = f;
+            }
+            if let Ok(f) = make_font(&self.dwrite, 15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang) {
                 self.font_title = f;
             }
-            if let Ok(f) = make_font(&self.dwrite, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang) {
+            if let Ok(f) = make_font(&self.dwrite, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang) {
                 self.font_heading = f;
             }
-            if let Ok(f) = make_font(&self.dwrite, 12.5, DWRITE_FONT_WEIGHT_NORMAL, false, lang) {
+            if let Ok(f) = make_font(&self.dwrite, 13.0, DWRITE_FONT_WEIGHT_NORMAL, false, lang) {
                 self.font_body = f;
             }
-            if let Ok(f) = make_font(&self.dwrite, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang) {
+            if let Ok(f) = make_font(&self.dwrite, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang) {
                 self.font_body_semi = f;
             }
-            if let Ok(f) = make_font(&self.dwrite, 11.0, DWRITE_FONT_WEIGHT_NORMAL, false, lang) {
+            if let Ok(f) = make_font(&self.dwrite, 12.0, DWRITE_FONT_WEIGHT_NORMAL, false, lang) {
                 self.font_small = f;
             }
             if let Ok(f) = make_font(&self.dwrite, 11.5, DWRITE_FONT_WEIGHT_NORMAL, true, lang) {
                 self.font_tooltip = f;
             }
-            if let Ok(f) = make_font(&self.dwrite, 10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang) {
+            if let Ok(f) = make_font(&self.dwrite, 11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang) {
                 self.font_caption = f;
             }
         }
@@ -1040,5 +1056,43 @@ unsafe fn make_font(
         delimiterCount: 0,
     };
     let _ = fmt.SetTrimming(&trimming, None);
+    Ok(fmt)
+}
+
+unsafe fn resolve_icon_font_family(dwrite: &IDWriteFactory) -> &'static str {
+    let mut coll: Option<IDWriteFontCollection> = None;
+    if dwrite.GetSystemFontCollection(&mut coll, false).is_ok() {
+        if let Some(coll) = coll {
+            let mut idx = 0u32;
+            let mut exists = BOOL::default();
+            if coll
+                .FindFamilyName(&HSTRING::from("Segoe Fluent Icons"), &mut idx, &mut exists)
+                .is_ok()
+                && exists.as_bool()
+            {
+                return "Segoe Fluent Icons";
+            }
+        }
+    }
+    "Segoe MDL2 Assets"
+}
+
+unsafe fn make_icon_font(
+    dwrite: &IDWriteFactory,
+    family_name: &str,
+    size: f32,
+) -> Result<IDWriteTextFormat> {
+    let family = HSTRING::from(family_name);
+    let locale = HSTRING::from("en-US");
+    let fmt = dwrite.CreateTextFormat(
+        &family,
+        None,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL,
+        size,
+        &locale,
+    )?;
+    let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     Ok(fmt)
 }

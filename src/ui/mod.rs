@@ -1,8 +1,10 @@
 pub mod flow_progress;
+pub mod metrics;
 pub mod renderer;
 pub mod theme;
 pub mod thumbnails;
 pub mod tray_menu;
+pub mod widgets;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -79,14 +81,14 @@ const HEADER_H: f32 = 44.0;
 const STATUS_BAR_H: f32 = 26.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Tab {
+pub(super) enum Tab {
     Wallpapers,
     EcoPlayback,
     SystemDiag,
 }
 
 #[derive(Debug, Clone)]
-enum Action {
+pub(super) enum Action {
     SelectTab(Tab),
     CycleLanguage,
     SetLanguage(LanguageSetting),
@@ -148,7 +150,7 @@ enum Action {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CardMenuCmd {
+pub(super) enum CardMenuCmd {
     Compress(ImportResolution),
     Apply,
     Reveal,
@@ -174,9 +176,9 @@ struct CardContextMenu {
     confirm_delete: bool,
 }
 
-struct HitRegion {
-    rect: D2D_RECT_F,
-    action: Action,
+pub(super) struct HitRegion {
+    pub rect: D2D_RECT_F,
+    pub action: Action,
 }
 
 #[derive(Clone)]
@@ -227,21 +229,21 @@ struct LibraryDragState {
     target_idx: usize,
 }
 
-struct SettingsApp {
+pub(super) struct SettingsApp {
     hwnd: HWND,
-    renderer: D2DRenderer,
-    palette: ThemePalette,
+    pub(super) renderer: D2DRenderer,
+    pub(super) palette: ThemePalette,
     config: AppConfig,
-    lang: Lang,
+    pub(super) lang: Lang,
     telemetry: Option<DaemonTelemetry>,
     install_status: InstallStatus,
     thumbs: ThumbnailLoader,
     tab: Tab,
-    mouse_x: f32,
-    mouse_y: f32,
+    pub(super) mouse_x: f32,
+    pub(super) mouse_y: f32,
     scroll_y: f32,
     max_scroll: f32,
-    hits: Vec<HitRegion>,
+    pub(super) hits: Vec<HitRegion>,
     icon_big: Option<HICON>,
     icon_small: Option<HICON>,
     toast: Option<String>,
@@ -5189,7 +5191,7 @@ impl SettingsApp {
     }
 
     /// Circular `i` info badge right next to a setting title; clicking toggles the floating info popover.
-    fn draw_info_button(&mut self, cx: f32, cy: f32, info_text: &str) {
+    pub(super) fn draw_info_button(&mut self, cx: f32, cy: f32, info_text: &str) {
         if info_text.is_empty() {
             return;
         }
@@ -5930,7 +5932,7 @@ pub(super) fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
     }
 }
 
-fn pt_in_rect(x: f32, y: f32, r: D2D_RECT_F) -> bool {
+pub(super) fn pt_in_rect(x: f32, y: f32, r: D2D_RECT_F) -> bool {
     x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
 }
 

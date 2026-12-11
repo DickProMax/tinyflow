@@ -533,6 +533,7 @@ mod tests {
         ];
         for (name, p) in cases {
             for (stop_lbl, col) in [
+                ("accent", p.accent),
                 ("accent_start", p.accent_start),
                 ("accent_mid", p.accent_mid),
                 ("accent_end", p.accent_end),
@@ -554,6 +555,25 @@ mod tests {
                     "{name} {stop_lbl} contrast too low: {c:.2}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn all_theme_palettes_meet_wcag_aa_contrast_for_solid_accent() {
+        let cases = [
+            ("warm_dark", ThemePalette::warm_dark_palette()),
+            ("warm_light", ThemePalette::warm_light_palette()),
+            ("ocean_dark", ThemePalette::ocean_dark_palette()),
+            ("ocean_light", ThemePalette::ocean_light_palette()),
+            ("win11_dark", ThemePalette::win11_dark_palette()),
+            ("win11_light", ThemePalette::win11_light_palette()),
+        ];
+        for (name, p) in cases {
+            let c = contrast_ratio(p.accent_text, p.accent);
+            assert!(
+                c >= 4.5,
+                "{name} solid accent contrast too low: {c:.2}"
+            );
         }
     }
 }
