@@ -1,6 +1,7 @@
 use windows::core::{GUID, HSTRING, Interface, Result, PROPVARIANT};
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Texture2D, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    ID3D11Texture2D, D3D11_BIND_DECODER, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_TYPE, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601,
@@ -288,7 +289,16 @@ impl VideoDecoder {
                 if !raw_tex.is_null() {
                     let texture = unsafe { ID3D11Texture2D::from_raw(raw_tex) };
                     let subresource_index = unsafe { dxgi_buf.GetSubresourceIndex()? };
-                    self.last_hw_decode = true;
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    unsafe {
+                        texture.GetDesc(&mut desc);
+                    }
+                    // True D3D11VA hardware decoding writes into a `D3D11_BIND_DECODER` surface.
+                    // When an over-spec bitstream (e.g. >4096px wide H.264) silently falls back
+                    // inside MFT to CPU software decode and uploads into a plain DXGI surface,
+                    // `D3D11_BIND_DECODER` is absent — report `is_hw_decode = false` accurately.
+                    let true_hw = (desc.BindFlags & D3D11_BIND_DECODER.0 as u32) != 0;
+                    self.last_hw_decode = true_hw;
 
                     return Ok(Some(DecodedFrame {
                         _sample: sample,
@@ -302,7 +312,7 @@ impl VideoDecoder {
                         par_den: self.par_den,
                         color_space: self.color_space,
                         timestamp_hns: timestamp,
-                        is_hw_decode: true,
+                        is_hw_decode: true_hw,
                         _format_changed: format_changed,
                     }));
                 }

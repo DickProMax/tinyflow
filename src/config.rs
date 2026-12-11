@@ -823,14 +823,25 @@ impl AppConfig {
         }
     }
 
-    /// Returns the independent horizontal Cover framing offset (`0..=100`, default `50`) for `path`.
+    /// Returns the horizontal Cover framing offset (`0..=100`, default `50`) for `path`,
+    /// inheriting from same-family sibling variants (e.g. raw source <-> `_2k` copy) automatically.
     pub fn cover_offset_for(&self, path: &str) -> u8 {
         if path.is_empty() {
             return 50;
         }
-        self.video_cover_offsets
+        if let Some((_, off)) = self
+            .video_cover_offsets
             .iter()
             .find(|(p, _)| p.eq_ignore_ascii_case(path))
+        {
+            return (*off).min(100);
+        }
+        let target_key = crate::player::transcode::wallpaper_family_key(Path::new(path));
+        self.video_cover_offsets
+            .iter()
+            .find(|(p, _)| {
+                crate::player::transcode::wallpaper_family_key(Path::new(p)) == target_key
+            })
             .map(|(_, off)| (*off).min(100))
             .unwrap_or(50)
     }
@@ -840,25 +851,19 @@ impl AppConfig {
         self.cover_offset_for(&self.video_path)
     }
 
-    /// Saves an independent horizontal Cover framing offset (`0..=100`) for `path`.
-    /// Setting back to `50` (center default) removes the entry to keep `config.ini` clean.
+    /// Saves a horizontal Cover framing offset (`0..=100`) for `path` (synchronized cleanly across
+    /// folded sibling variants in the same wallpaper family). Setting back to `50` removes the entry.
     pub fn set_cover_offset_for(&mut self, path: &str, offset: u8) {
         if path.is_empty() {
             return;
         }
         let clamped = offset.min(100);
-        if clamped == 50 {
-            self.video_cover_offsets
-                .retain(|(p, _)| !p.eq_ignore_ascii_case(path));
-            return;
-        }
-        if let Some((_, existing)) = self
-            .video_cover_offsets
-            .iter_mut()
-            .find(|(p, _)| p.eq_ignore_ascii_case(path))
-        {
-            *existing = clamped;
-        } else {
+        let target_key = crate::player::transcode::wallpaper_family_key(Path::new(path));
+        self.video_cover_offsets.retain(|(p, _)| {
+            !p.eq_ignore_ascii_case(path)
+                && crate::player::transcode::wallpaper_family_key(Path::new(p)) != target_key
+        });
+        if clamped != 50 {
             self.video_cover_offsets.push((path.to_string(), clamped));
         }
     }
@@ -1904,6 +1909,18 @@ mod tests {
         assert_eq!(cfg.cover_offset_for(a), 50);
         assert_eq!(cfg.video_cover_offsets.len(), 1);
         cfg.remove_from_library(b);
+        assert!(cfg.video_cover_offsets.is_empty());
+
+        // Same-family variants inherit Cover offset seamlessly without stale duplicates
+        let raw = r"D:\wall\robin.mp4";
+        let copy2k = r"D:\wall\robin_2k.mp4";
+        cfg.set_cover_offset_for(copy2k, 100);
+        assert_eq!(cfg.cover_offset_for(raw), 100);
+        assert_eq!(cfg.cover_offset_for(copy2k), 100);
+        cfg.set_cover_offset_for(raw, 72);
+        assert_eq!(cfg.cover_offset_for(copy2k), 72);
+        assert_eq!(cfg.video_cover_offsets.len(), 1);
+        cfg.set_cover_offset_for(copy2k, 50);
         assert!(cfg.video_cover_offsets.is_empty());
     }
 

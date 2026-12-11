@@ -794,6 +794,7 @@ struct ChildRendererState {
     params: RendererApplyParams,
     desired_state: PlaybackState,
     desired_fps_cap: u32,
+    effective_eco_qos: bool,
     screensaver: Option<ScreensaverWindow>,
     screensaver_active: bool,
 }
@@ -994,6 +995,7 @@ pub fn run_renderer_process(pipe_base: &str, parent_pid: u32) {
             },
             desired_state: PlaybackState::Paused,
             desired_fps_cap: 30,
+            effective_eco_qos: false,
             screensaver: None,
             screensaver_active: false,
         };
@@ -1097,13 +1099,32 @@ impl ChildRendererState {
         }
     }
 
+    fn sync_effective_eco_qos(&mut self) {
+        // When an over-spec video falls back to CPU software decode (e.g. >4096px wide H.264),
+        // Media Foundation spawns internal decoder worker threads that inherit process-wide EcoQoS.
+        // Temporarily lift EcoQoS on `--renderer` during active software decode so those threads
+        // run at full speed instead of stalling on E-cores, then re-arm immediately when paused
+        // or back on hardware decode.
+        let state_active = matches!(
+            self.desired_state,
+            PlaybackState::Active | PlaybackState::EcoThrottled
+        ) || self.screensaver_active;
+        let sw_active = state_active
+            && self.slot.as_ref().is_some_and(|s| {
+                let snap = s.player.snapshot();
+                snap.video_w > 0 && !snap.hw_decode
+            });
+        let want_eco = self.params.eco_qos && !sw_active;
+        if self.effective_eco_qos != want_eco {
+            self.effective_eco_qos = want_eco;
+            set_eco_qos(want_eco);
+        }
+    }
+
     fn handle_apply(&mut self, next: RendererApplyParams) {
         let gpu_pref_changed = self.gpu.is_some() && self.params.prefer_igpu != next.prefer_igpu;
-        let eco_changed = self.gpu.is_none() || self.params.eco_qos != next.eco_qos;
         self.params = next;
-        if eco_changed {
-            set_eco_qos(self.params.eco_qos);
-        }
+        self.sync_effective_eco_qos();
         if gpu_pref_changed {
             self.slot = None;
             self.gpu = None;
@@ -1134,6 +1155,7 @@ impl ChildRendererState {
         if let Some(ref slot) = self.slot {
             slot.player.set_state(desired, fps_cap);
         }
+        self.sync_effective_eco_qos();
         self.emit_telemetry();
     }
 
@@ -1217,7 +1239,8 @@ impl ChildRendererState {
         }
     }
 
-    fn emit_telemetry(&self) {
+    fn emit_telemetry(&mut self) {
+        self.sync_effective_eco_qos();
         let Some(ref slot) = self.slot else {
             return;
         };

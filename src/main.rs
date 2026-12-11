@@ -349,6 +349,7 @@ fn run_self_test(video_path: &str) {
                             let mut hw_frames = 0u32;
                             let mut sw_frames = 0u32;
                             let mut dpb_slices = 0u32;
+                            let mut dpb_bind = 0u32;
                             let mut last_sample = None;
                             for i in 0..75 {
                                 if let Ok(Some(frame)) = dec.read_next_frame(&gpu) {
@@ -356,6 +357,7 @@ fn run_self_test(video_path: &str) {
                                         let mut td = windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC::default();
                                         frame.texture.GetDesc(&mut td);
                                         dpb_slices = td.ArraySize;
+                                        dpb_bind = td.BindFlags;
                                     }
                                     if frame.is_hw_decode {
                                         hw_frames += 1;
@@ -365,10 +367,11 @@ fn run_self_test(video_path: &str) {
                                     let _ = pres.present(&gpu, &frame);
                                     if i == 14 {
                                         println!(
-                                            "Cold-Open Peak : RAM {:.1} MB | VRAM {:.1} MB (DPB ArraySize={})",
+                                            "Cold-Open Peak : RAM {:.1} MB | VRAM {:.1} MB (DPB ArraySize={}, bind=0x{:X})",
                                             current_working_set_mb(),
                                             gpu.current_vram_mb(),
-                                            dpb_slices
+                                            dpb_slices,
+                                            dpb_bind
                                         );
                                         player::trim_working_set();
                                     }

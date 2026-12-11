@@ -6,7 +6,7 @@ use std::thread;
 use windows::core::w;
 use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ,
+    CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ,
     FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
@@ -234,7 +234,11 @@ pub fn spawn_ipc_server(
                         };
 
                         let mut written = 0u32;
-                        let _ = WriteFile(pipe, Some(response.as_bytes()), Some(&mut written), None);
+                        if WriteFile(pipe, Some(response.as_bytes()), Some(&mut written), None)
+                            .is_ok()
+                        {
+                            let _ = FlushFileBuffers(pipe);
+                        }
                     }
                     if DisconnectNamedPipe(pipe).is_err() {
                         let _ = CloseHandle(pipe);

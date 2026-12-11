@@ -1195,6 +1195,10 @@ pub fn fold_library_families(library: &[String], active_video: &str) -> Vec<Wall
         };
         let (is_active, active_kind, active_path) = if let Some((k, p)) = active_match {
             (true, k, p)
+        } else if let Some((k, p)) = members.iter().find(|(k, _)| k.is_derived()) {
+            // Prefer the highest-tier optimized derived copy (`_orig` > `_2k` > `_1080p` > `_720p`)
+            // over a heavy raw source when clicking an inactive folded wallpaper card.
+            (false, *k, p.clone())
         } else {
             (false, members[0].0, members[0].1.clone())
         };
@@ -1612,6 +1616,21 @@ mod tests {
         let after = fold_library_families(&reordered, "");
         assert_eq!(after[0].display_path, r"D:\wall\solo_1080p.mp4");
         assert_eq!(after[1].display_path, r"D:\wall\cyber.mp4");
+        // Inactive family prefers its highest-tier derived copy (`_orig`) over heavy raw source
+        assert_eq!(after[1].active_path, r"D:\wall\cyber_orig.mp4");
+        assert_eq!(after[1].active_kind, CopyVariantKind::OrigLowVram);
         assert_eq!(after[2].display_path, r"D:\wall\ocean.mp4");
+        assert_eq!(after[2].active_path, r"D:\wall\ocean.mp4");
+
+        // Family with raw 5K source + `_2k` copy defaults inactive clicks to `_2k`
+        let pair = vec![
+            r"D:\app\robin.mp4".to_string(),
+            r"D:\app\robin_2k.mp4".to_string(),
+        ];
+        let pair_fam = fold_library_families(&pair, "");
+        assert_eq!(pair_fam.len(), 1);
+        assert_eq!(pair_fam[0].display_path, r"D:\app\robin.mp4");
+        assert_eq!(pair_fam[0].active_path, r"D:\app\robin_2k.mp4");
+        assert_eq!(pair_fam[0].active_kind, CopyVariantKind::P1440);
     }
 }

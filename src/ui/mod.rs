@@ -179,6 +179,7 @@ struct CardMenuItem {
 #[derive(Clone)]
 struct CardContextMenu {
     path: String,
+    apply_path: String,
     variant_paths: Vec<String>,
     family_members: Vec<String>,
     cleanable_copies: Vec<String>,
@@ -971,6 +972,7 @@ impl SettingsApp {
         self.active_info = None;
         self.card_menu = Some(CardContextMenu {
             path: menu_primary_path,
+            apply_path: target_apply_path,
             variant_paths,
             family_members,
             cleanable_copies,
@@ -1003,6 +1005,7 @@ impl SettingsApp {
         self.active_info = None;
         self.card_menu = Some(CardContextMenu {
             path: String::new(),
+            apply_path: String::new(),
             variant_paths: Vec::new(),
             family_members: Vec::new(),
             cleanable_copies: Vec::new(),
@@ -1052,7 +1055,12 @@ impl SettingsApp {
                 }
             }
             CardMenuCmd::Apply => {
-                self.apply_video_to_target(path);
+                let target = if menu.apply_path.is_empty() {
+                    path
+                } else {
+                    menu.apply_path
+                };
+                self.apply_video_to_target(target);
             }
             CardMenuCmd::Reveal => {
                 let _ = std::process::Command::new("explorer.exe")
@@ -1102,6 +1110,10 @@ impl SettingsApp {
             return;
         }
         let s = tr(self.lang);
+        let preserved_offset = surviving_fallback
+            .as_deref()
+            .map(|surv| self.config.cover_offset_for(surv))
+            .unwrap_or(50);
         let active_was_cleaned = copies
             .iter()
             .any(|c| self.config.video_path.eq_ignore_ascii_case(c));
@@ -1109,6 +1121,11 @@ impl SettingsApp {
             self.config.remove_from_library(c);
             self.copy_meta.remove(&c.to_ascii_lowercase());
             self.missing_paths.retain(|x| !x.eq_ignore_ascii_case(c));
+        }
+        if let Some(ref surv) = surviving_fallback {
+            if preserved_offset != 50 {
+                self.config.set_cover_offset_for(surv, preserved_offset);
+            }
         }
         if active_was_cleaned {
             self.config.video_path = surviving_fallback
