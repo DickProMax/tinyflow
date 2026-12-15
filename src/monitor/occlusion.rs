@@ -258,7 +258,7 @@ fn matches_rule(proc_lower: &str, rules: &[String]) -> bool {
 }
 
 unsafe fn is_valid_occluder(hwnd: HWND, ignore_hwnds: &[HWND]) -> bool {
-    if hwnd.0.is_null() || ignore_hwnds.iter().any(|&h| h == hwnd) {
+    if hwnd.0.is_null() || ignore_hwnds.contains(&hwnd) {
         return false;
     }
     if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
@@ -285,10 +285,11 @@ unsafe fn is_valid_occluder(hwnd: HWND, ignore_hwnds: &[HWND]) -> bool {
     if (ex & WS_EX_LAYERED.0) != 0 {
         let mut alpha = 255u8;
         let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
-        if GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_ok() {
-            if (flags.0 & LWA_ALPHA.0) != 0 && alpha < 245 {
-                return false;
-            }
+        if GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_ok()
+            && (flags.0 & LWA_ALPHA.0) != 0
+            && alpha < 245
+        {
+            return false;
         }
     }
 

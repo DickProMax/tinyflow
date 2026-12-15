@@ -1,3 +1,12 @@
+mod actions;
+mod overlays;
+mod pages_playback;
+mod pages_power;
+mod pages_system;
+mod pages_wallpapers;
+mod state;
+mod wnd_proc;
+
 pub mod flow_progress;
 pub mod metrics;
 pub mod renderer;
@@ -8,9 +17,9 @@ pub mod widgets;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc;
 use std::sync::Arc;
 
 use windows::core::{w, PCWSTR};
@@ -18,12 +27,13 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
+    ScreenToClient, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
-    AdjustWindowRectExForDpi, GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI,
+    AdjustWindowRectExForDpi, GetDpiForMonitor, GetDpiForWindow, GetSystemMetricsForDpi,
+    MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
@@ -35,53 +45,82 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, FindWindowW,
-    GetClientRect, GetMessageW, IsIconic, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowPos, ShowWindow, TranslateMessage, HICON, HTCLIENT, ICON_BIG, ICON_SMALL, IDC_ARROW,
-    IDC_HAND, IDC_IBEAM, MINMAXINFO, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW,
-    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW,
-    WS_EX_ACCEPTFILES, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
+    GetClientRect, GetMessageW, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HICON,
+    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IDC_IBEAM, MINMAXINFO, MSG,
+    NCCALCSIZE_PARAMS, SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WA_INACTIVE,
+    WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WINDOW_STYLE,
+    WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_ACCEPTFILES, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_THICKFRAME,
 };
 
+/// Borderless resizable Win11 shell style WITHOUT `WS_CAPTION` / `WS_SYSMENU` so DWM never paints
+/// ghost native minimize/maximize/close buttons behind our transparent Mica custom titlebar, while
+/// preserving Win11 Mica (`DWMSBT_MAINWINDOW`), rounded corners, drop shadow, edge resize & Snap.
+const SETTINGS_WIN_STYLE: WINDOW_STYLE = WINDOW_STYLE(
+    WS_OVERLAPPED.0 | WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0 | WS_CLIPCHILDREN.0,
+);
+
 use crate::config::{
-    is_mp4_file, is_supported_video_file, set_autostart_enabled, AppConfig, BatteryPolicy,
-    ImportResolution, OcclusionMode, PlaylistOrder, PlaylistScheduler, ScaleMode, UiLayout,
-    UiThemeStyle, PLAYLIST_ON_BOOT, PLAYLIST_ON_VIDEO_END,
+    format_hex_rgb, is_mp4_file, is_supported_video_file, parse_hex_rgb, set_autostart_enabled,
+    AppConfig, BatteryPolicy, CustomThemeMode, CustomThemeSpec, ImportResolution, OcclusionMode,
+    PlaylistOrder, PlaylistScheduler, ScaleMode, UiLayout, UiThemeStyle, PLAYLIST_ON_BOOT,
+    PLAYLIST_ON_VIDEO_END,
 };
 use crate::i18n::{localized_engine_state, tr, Lang, LanguageSetting};
 use crate::icon::{create_window_icons, render_app_icon_bgra};
 use crate::install::{
     copy_text_to_clipboard, detect_install_status, install_self, open_github_star_page,
-    open_install_folder, open_releases_page, InstallStatus, APP_VERSION, GITHUB_REPO_URL,
+    open_install_folder, open_releases_page, read_text_from_clipboard, InstallStatus, APP_VERSION,
+    GITHUB_REPO_URL,
 };
 use crate::ipc::{self, DaemonTelemetry};
 use crate::monitor::occlusion::enumerate_running_window_apps;
 use crate::tray::{pick_executable_name, pick_video_files};
 use metrics::{
-    CONTENT_MAX_W, DEFAULT_H_DIP, DEFAULT_W_DIP, H_CTRL, H_ROW, H_ROW_COMPACT, H_STATUS,
-    MIN_H_DIP, MIN_W_DIP, NAV_COLLAPSE_BELOW, NAV_ITEM_H, NAV_W, NAV_W_COMPACT, PAGE_PAD_TOP,
-    PAGE_PAD_X, R_CARD, R_CTRL, R_INNER, R_OVERLAY, SECTION_GAP, SP_1, SP_2, SP_3, SP_4, SP_5,
+    CAPTION_BTN_W, CONTENT_MAX_W, DEFAULT_H_DIP, DEFAULT_W_DIP, H_CTRL, H_ROW, H_ROW_COMPACT,
+    H_STATUS, H_TITLEBAR, MIN_H_DIP, MIN_W_DIP, NAV_COLLAPSE_BELOW, NAV_ITEM_H, NAV_W,
+    NAV_W_COMPACT, PAGE_PAD_TOP, PAGE_PAD_X, R_CARD, R_CTRL, R_INNER, R_OVERLAY, SECTION_GAP, SP_1,
+    SP_2, SP_3, SP_4, SP_5,
 };
 use renderer::D2DRenderer;
-use theme::{apply_win11_mica, rgba, ThemePalette};
+use theme::{apply_win11_mica, rgb_u32, rgba, ThemePalette};
 use thumbnails::{ThumbnailLoader, WM_THUMBNAIL_READY};
 use widgets::{
-    measure_segmented_row_height, measure_segmented_width, strip_legacy_icon_prefix, ButtonKind,
-    InfoBarKind,
+    measure_segmented_width, measure_settings_segmented_row_height,
+    measure_settings_slider_row_height, strip_legacy_icon_prefix, ButtonKind, InfoBarKind,
 };
 
 const SETTINGS_CLASS: PCWSTR = w!("TinyFlowSettingsWindow");
 const BRAND_ICON_KEY: &str = "__tinyflow_brand_icon__";
 const TIMER_TELEMETRY_POLL: usize = 101;
 const TIMER_WAVE_ANIM: usize = 102;
+const TIMER_UI_ANIM: usize = 103;
+const NAV_ANIM_MS: f32 = 167.0;
+const TOGGLE_ANIM_MS: f32 = 150.0;
+const TOGGLE_ID_TRANSCODE_CROP: u8 = 1;
+const TOGGLE_ID_BATTERY_SAVER: u8 = 2;
+const TOGGLE_ID_PREFER_IGPU: u8 = 3;
+const TOGGLE_ID_ECO_QOS: u8 = 4;
+const TOGGLE_ID_FS_HIBERNATE: u8 = 5;
+const TOGGLE_ID_AUTOSTART: u8 = 6;
+const TOGGLE_ID_STATIC_SYNC: u8 = 7;
+const TOGGLE_ID_HOTKEYS: u8 = 8;
+const TOGGLE_ID_SCREENSAVER_CLOCK: u8 = 9;
 const WM_OPTIMIZE_DONE: u32 = WM_APP + 41;
 const WM_TELEMETRY_READY: u32 = WM_APP + 43;
 const WM_INSTALL_DONE: u32 = WM_APP + 44;
 const WM_DELETE_DONE: u32 = WM_APP + 45;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+const SCREENSAVER_IDLE_STEP_SECS: u32 = 30;
+const SCREENSAVER_IDLE_MAX_STEPS: u32 = 60; // 60 * 30s = 30m
+const BITRATE_SLIDER_MIN: u32 = 10;
+const BITRATE_SLIDER_AUTO: u32 = 96; // 10..=95 => 10%..=95%, 96 => Auto (0 in config)
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Tab {
@@ -96,6 +135,10 @@ pub(super) enum Action {
     SelectTab(Tab),
     SetLanguage(LanguageSetting),
     SetUiTheme(UiThemeStyle),
+    SetCustomThemePreset(u32, u32),
+    SetCustomThemeMode(CustomThemeMode),
+    SelectCustomColorTarget(CustomColorField),
+    ResetCustomTheme,
     SetUiLayout(UiLayout),
     ImportVideo,
     ApplyVideo(String),
@@ -113,11 +156,13 @@ pub(super) enum Action {
     DismissCompressPrompt,
     SetScaleMode(ScaleMode),
     SetCoverOffsetX(u8),
+    SetCoverOffsetY(u8),
     SetFpsCap(u32),
     SetSpeedPercent(u32),
     SetDimPercent(u8),
-    SetScreensaverIdleMins(u32),
     PreviewScreensaver,
+    ToggleScreensaverClock,
+    ToggleTranscodeCrop,
     SetOcclusionMode(OcclusionMode),
     SetHibernateDelay(u32),
     ToggleHibernateFullscreen,
@@ -143,6 +188,10 @@ pub(super) enum Action {
     OpenReleases,
     OpenGithubStar,
     ShareProject,
+    CopyDiagnostics,
+    WindowMinimize,
+    WindowToggleMaximize,
+    WindowClose,
     StarPromptAccept,
     StarPromptLater,
     StarPromptDismiss,
@@ -155,93 +204,9 @@ pub(super) enum Action {
     CardMenuExec(CardMenuCmd),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum CardMenuCmd {
-    Compress(ImportResolution),
-    ApplyVariant(usize),
-    Apply,
-    Reveal,
-    CleanDerivedCopies,
-    RemoveFromLibrary,
-    DeleteFile,
-    ClearGroup,
-    DeleteGroup,
-}
-
-#[derive(Clone)]
-struct CardMenuItem {
-    label: String,
-    cmd: Option<CardMenuCmd>,
-    disabled: bool,
-    danger: bool,
-}
-
-#[derive(Clone)]
-struct CardContextMenu {
-    path: String,
-    apply_path: String,
-    variant_paths: Vec<String>,
-    family_members: Vec<String>,
-    cleanable_copies: Vec<String>,
-    surviving_fallback: Option<String>,
-    anchor_x: f32,
-    anchor_y: f32,
-    rect: D2D_RECT_F,
-    items: Vec<CardMenuItem>,
-    confirm_cmd: Option<CardMenuCmd>,
-}
-
 pub(super) struct HitRegion {
     pub rect: D2D_RECT_F,
     pub action: Action,
-}
-
-#[derive(Clone)]
-struct OversizePrompt {
-    path: String,
-    info: crate::player::transcode::OversizeInfo,
-}
-
-struct TranscodeJobResult {
-    converted: Vec<PathBuf>,
-    errors: Vec<String>,
-    apply_first: bool,
-    was_import: bool,
-}
-
-#[derive(Clone, Copy)]
-struct ScrollbarGeom {
-    track_rect: D2D_RECT_F,
-    thumb_top: f32,
-    thumb_h: f32,
-}
-
-#[derive(Clone, Copy)]
-struct CoverPreviewGeom {
-    vid_rect: D2D_RECT_F,
-    crop_rect: D2D_RECT_F,
-    has_horiz_crop: bool,
-}
-
-#[derive(Clone)]
-struct LibraryItemGeom {
-    index: usize,
-    path: String,
-    rect: D2D_RECT_F,
-}
-
-#[derive(Clone)]
-struct LibraryDragState {
-    source_idx: usize,
-    path: String,
-    start_x: f32,
-    start_y: f32,
-    grab_dx: f32,
-    grab_dy: f32,
-    item_w: f32,
-    item_h: f32,
-    active: bool,
-    target_idx: usize,
 }
 
 pub(super) struct SettingsApp {
@@ -249,6 +214,7 @@ pub(super) struct SettingsApp {
     pub(super) renderer: D2DRenderer,
     pub(super) palette: ThemePalette,
     config: AppConfig,
+    last_saved_config: AppConfig,
     pub(super) lang: Lang,
     telemetry: Option<DaemonTelemetry>,
     install_status: InstallStatus,
@@ -256,55 +222,29 @@ pub(super) struct SettingsApp {
     tab: Tab,
     pub(super) mouse_x: f32,
     pub(super) mouse_y: f32,
-    scroll_y: f32,
-    max_scroll: f32,
+    pub(super) mouse_down: bool,
     pub(super) hits: Vec<HitRegion>,
     icon_big: Option<HICON>,
     icon_small: Option<HICON>,
-    toast: Option<String>,
-    optimizing: bool,
-    optimize_rx: Option<Receiver<TranscodeJobResult>>,
-    optimize_progress: Option<Arc<crate::player::transcode::TranscodeProgress>>,
-    optimize_label: String,
-    wave_phase: f32,
-    telemetry_rx: Option<Receiver<Option<DaemonTelemetry>>>,
-    telemetry_in_flight: bool,
-    installing: bool,
-    install_rx: Option<Receiver<Result<PathBuf, String>>>,
-    oversize_prompt: Option<OversizePrompt>,
     copy_meta: HashMap<String, String>,
     missing_paths: HashSet<String>,
     running_apps: Vec<String>,
     editing_group: bool,
-    active_info: Option<(String, f32, f32)>,
-    card_menu: Option<CardContextMenu>,
-    delete_rx: Option<Receiver<Result<String, String>>>,
     tracking_mouse_leave: bool,
     last_hover_idx: Option<usize>,
-    body_bounds: (f32, f32),
-    scrollbar: Option<ScrollbarGeom>,
-    dragging_scrollbar: bool,
-    drag_grab_offset: f32,
-    scrollbar_hovered: bool,
-    star_prompt_open: bool,
-    star_prompt_checked_live: bool,
-    star_modal_rect: Option<D2D_RECT_F>,
-    library_items: Vec<LibraryItemGeom>,
-    drag_wallpaper: Option<LibraryDragState>,
-    cover_preview: Option<CoverPreviewGeom>,
-    cover_input_rect: Option<D2D_RECT_F>,
-    cover_input_focused: bool,
-    cover_input_buf: String,
-    cover_input_replace_on_type: bool,
-    dragging_cover_pos: bool,
-    cover_drag_grab_x: f32,
-    cover_last_push: Option<std::time::Instant>,
-    active_video_dims: Option<(String, u32, u32)>,
+    viewport: ScrollDragState,
+    cover: CoverFramingState,
+    custom_theme: CustomThemeEditorState,
+    sliders: SliderInteractionState,
+    overlays: OverlayState,
+    jobs: AsyncJobsState,
+    anims: UiAnimState,
 }
 
 /// Modal dialogs and OS-blocking tasks MUST execute outside `SETTINGS_APP`'s `RefCell` borrow,
 /// because Win32 modal loops (`IFileOpenDialog::Show`, `MessageBoxW`) synchronously send
 /// `WM_ENABLE`, `WM_ACTIVATE`, `WM_PAINT`, `WM_TIMER`, etc. back into `settings_wnd_proc`.
+#[allow(clippy::enum_variant_names)]
 enum DeferredUiTask {
     PickVideo { hwnd: HWND, lang: Lang },
     PickBlacklistExe { hwnd: HWND, lang: Lang },
@@ -346,7 +286,7 @@ pub fn run_settings_window(auto_start_daemon: bool) {
             ex_style,
             SETTINGS_CLASS,
             w!("TinyFlow"),
-            WS_OVERLAPPEDWINDOW,
+            SETTINGS_WIN_STYLE,
             0,
             0,
             DEFAULT_W_DIP,
@@ -373,7 +313,7 @@ pub fn run_settings_window(auto_start_daemon: bool) {
             win_y,
             win_w,
             win_h,
-            SWP_NOZORDER | SWP_NOACTIVATE,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
 
         let (icon_big, icon_small) = create_window_icons(dpi_u32);
@@ -397,12 +337,13 @@ pub fn run_settings_window(auto_start_daemon: bool) {
         DragAcceptFiles(hwnd, true);
 
         let mut config = AppConfig::load();
+        let mut last_saved_config = config.clone();
         if config.seed_builtin_default_wallpaper() {
-            let _ = config.save();
+            let _ = config.save_diff_from(&mut last_saved_config);
         }
         let lang = config.language.resolve();
 
-        let palette = ThemePalette::from_system_with_style(config.ui_theme);
+        let palette = ThemePalette::from_config(config.ui_theme, config.custom_theme);
         apply_win11_mica(hwnd, palette.dark);
 
         let mut cr = RECT::default();
@@ -452,6 +393,7 @@ pub fn run_settings_window(auto_start_daemon: bool) {
             renderer,
             palette,
             config,
+            last_saved_config,
             lang,
             telemetry,
             install_status,
@@ -459,50 +401,27 @@ pub fn run_settings_window(auto_start_daemon: bool) {
             tab: Tab::Wallpapers,
             mouse_x: -1.0,
             mouse_y: -1.0,
-            scroll_y: 0.0,
-            max_scroll: 0.0,
+            mouse_down: false,
             hits: Vec::new(),
             icon_big,
             icon_small,
-            toast: None,
-            optimizing: false,
-            optimize_rx: None,
-            optimize_progress: None,
-            optimize_label: String::new(),
-            wave_phase: 0.0,
-            telemetry_rx: None,
-            telemetry_in_flight: false,
-            installing: false,
-            install_rx: None,
-            oversize_prompt: None,
             copy_meta: HashMap::new(),
             missing_paths,
             running_apps,
             editing_group: false,
-            active_info: None,
-            card_menu: None,
-            delete_rx: None,
             tracking_mouse_leave: false,
             last_hover_idx: None,
-            body_bounds: (0.0, DEFAULT_H_DIP as f32 - H_STATUS),
-            scrollbar: None,
-            dragging_scrollbar: false,
-            drag_grab_offset: 0.0,
-            scrollbar_hovered: false,
-            star_prompt_open,
-            star_prompt_checked_live: star_prompt_open,
-            star_modal_rect: None,
-            library_items: Vec::new(),
-            drag_wallpaper: None,
-            cover_preview: None,
-            cover_input_rect: None,
-            cover_input_focused: false,
-            cover_input_buf: String::new(),
-            cover_input_replace_on_type: false,
-            dragging_cover_pos: false,
-            cover_drag_grab_x: 0.0,
-            cover_last_push: None,
-            active_video_dims: None,
+            viewport: ScrollDragState::default(),
+            cover: CoverFramingState::default(),
+            custom_theme: CustomThemeEditorState::default(),
+            sliders: SliderInteractionState::default(),
+            overlays: OverlayState {
+                star_prompt_open,
+                star_prompt_checked_live: star_prompt_open,
+                ..Default::default()
+            },
+            jobs: AsyncJobsState::default(),
+            anims: UiAnimState::default(),
         };
         app.render();
         // Non-blocking startup sync: show window instantly and ensure daemon/telemetry asynchronously.
@@ -561,7 +480,7 @@ unsafe fn compute_centered_window_rect(
         right: (client_w_dip * dpi as i32) / 96,
         bottom: (client_h_dip * dpi as i32) / 96,
     };
-    let _ = AdjustWindowRectExForDpi(&mut rc, WS_OVERLAPPEDWINDOW, false, ex_style, dpi);
+    let _ = AdjustWindowRectExForDpi(&mut rc, SETTINGS_WIN_STYLE, false, ex_style, dpi);
     let desired_w = rc.right - rc.left;
     let desired_h = rc.bottom - rc.top;
 
@@ -608,7 +527,7 @@ unsafe fn clamp_window_to_monitor(hwnd: HWND) {
         right: (DEFAULT_W_DIP * dpi as i32) / 96,
         bottom: (DEFAULT_H_DIP * dpi as i32) / 96,
     };
-    let _ = AdjustWindowRectExForDpi(&mut rc, WS_OVERLAPPEDWINDOW, false, ex_style, dpi);
+    let _ = AdjustWindowRectExForDpi(&mut rc, SETTINGS_WIN_STYLE, false, ex_style, dpi);
     let w = (rc.right - rc.left).min((work_w - 24).max(480));
     let h = (rc.bottom - rc.top).min((work_h - 24).max(360));
     let x = mi.rcWork.left + (work_w - w) / 2;
@@ -624,12 +543,12 @@ impl SettingsApp {
     }
 
     fn request_async_telemetry(&mut self) {
-        if self.telemetry_in_flight {
+        if self.jobs.telemetry_in_flight {
             return;
         }
         let (tx, rx) = mpsc::channel();
-        self.telemetry_rx = Some(rx);
-        self.telemetry_in_flight = true;
+        self.jobs.telemetry_rx = Some(rx);
+        self.jobs.telemetry_in_flight = true;
         let hwnd_raw = self.hwnd.0 as isize;
         std::thread::spawn(move || {
             let fresh = ipc::query_telemetry();
@@ -647,8 +566,8 @@ impl SettingsApp {
 
     fn send_ipc_async_and_refresh(&mut self, cmd: &'static str, auto_start_if_offline: bool) {
         let (tx, rx) = mpsc::channel();
-        self.telemetry_rx = Some(rx);
-        self.telemetry_in_flight = true;
+        self.jobs.telemetry_rx = Some(rx);
+        self.jobs.telemetry_in_flight = true;
         let hwnd_raw = self.hwnd.0 as isize;
         std::thread::spawn(move || {
             let sent = ipc::send_command(cmd).is_some();
@@ -687,8 +606,8 @@ impl SettingsApp {
     }
 
     fn handle_telemetry_ready(&mut self) {
-        self.telemetry_in_flight = false;
-        let Some(rx) = self.telemetry_rx.take() else {
+        self.jobs.telemetry_in_flight = false;
+        let Some(rx) = self.jobs.telemetry_rx.take() else {
             return;
         };
         if let Ok(fresh) = rx.try_recv() {
@@ -697,11 +616,11 @@ impl SettingsApp {
                 if tele.usage_seconds > self.config.usage_seconds {
                     self.config.usage_seconds = tele.usage_seconds;
                 }
-                if !self.star_prompt_checked_live {
-                    self.star_prompt_checked_live = true;
-                    if !self.star_prompt_open && self.config.should_show_star_prompt(tele.usage_seconds)
+                if !self.overlays.star_prompt_checked_live {
+                    self.overlays.star_prompt_checked_live = true;
+                    if !self.overlays.star_prompt_open && self.config.should_show_star_prompt(tele.usage_seconds)
                     {
-                        self.star_prompt_open = true;
+                        self.overlays.star_prompt_open = true;
                         need_repaint = true;
                     }
                 }
@@ -717,8 +636,8 @@ impl SettingsApp {
     }
 
     fn handle_install_done(&mut self) {
-        self.installing = false;
-        let Some(rx) = self.install_rx.take() else {
+        self.jobs.installing = false;
+        let Some(rx) = self.jobs.install_rx.take() else {
             return;
         };
         if let Ok(result) = rx.try_recv() {
@@ -726,12 +645,12 @@ impl SettingsApp {
                 Ok(_) => {
                     self.install_status = detect_install_status();
                     self.config.dismiss_install_banner = true;
-                    let _ = self.config.save();
-                    self.toast = Some(tr(self.lang).toast_installed.to_string());
+                    self.save_ui_config();
+                    self.overlays.toast = Some(tr(self.lang).toast_installed.to_string());
                     self.request_async_telemetry();
                 }
                 Err(e) => {
-                    self.toast = Some(e);
+                    self.overlays.toast = Some(e);
                 }
             }
             self.request_repaint();
@@ -739,1376 +658,21 @@ impl SettingsApp {
     }
 
     fn handle_delete_done(&mut self) {
-        let Some(rx) = self.delete_rx.take() else {
+        let Some(rx) = self.jobs.delete_rx.take() else {
             return;
         };
         if let Ok(result) = rx.try_recv() {
             let s = tr(self.lang);
             match result {
                 Ok(_) => {
-                    self.toast = Some(s.toast_file_deleted.to_string());
+                    self.overlays.toast = Some(s.toast_file_deleted.to_string());
                     self.request_async_telemetry();
                 }
                 Err(_) => {
-                    self.toast = Some(s.toast_file_delete_failed.to_string());
+                    self.overlays.toast = Some(s.toast_file_delete_failed.to_string());
                 }
             }
             self.request_repaint();
-        }
-    }
-
-    fn open_card_context_menu(&mut self, path: String, anchor_x: f32, anchor_y: f32) {
-        use crate::player::transcode::{
-            classify_copy_variant, existing_copy_for_preset, fold_library_families,
-            lower_compression_presets, probe_video_dimensions, CopyVariantKind,
-        };
-        let s = tr(self.lang);
-        let mut items = Vec::new();
-        let mut variant_paths: Vec<String> = Vec::new();
-
-        let active_video = self.active_video_for_selected().to_string();
-        let families = fold_library_families(&self.config.library, &active_video);
-        let family = families
-            .into_iter()
-            .find(|f| f.contains_path(&path));
-
-        let (source_opt, family_members, mut cleanable_copies, surviving_fallback) =
-            if let Some(ref fam) = family {
-                let fallback = fam
-                    .source_path
-                    .clone()
-                    .or_else(|| fam.members.first().map(|(_, p)| p.clone()));
-                (
-                    fam.source_path.clone(),
-                    fam.member_paths(),
-                    fam.cleanable_derived_copies(),
-                    fallback,
-                )
-            } else {
-                let kind = classify_copy_variant(Path::new(&path));
-                let src = if kind == CopyVariantKind::Source {
-                    Some(path.clone())
-                } else {
-                    None
-                };
-                (src, vec![path.clone()], Vec::new(), Some(path.clone()))
-            };
-
-        let push_variant_switch =
-            |items: &mut Vec<CardMenuItem>,
-             variant_paths: &mut Vec<String>,
-             label: String,
-             target_path: String| {
-                let is_cur =
-                    !active_video.is_empty() && active_video.eq_ignore_ascii_case(&target_path);
-                let idx = variant_paths.len();
-                variant_paths.push(target_path);
-                items.push(CardMenuItem {
-                    label: if is_cur {
-                        format!("✓ {}", label)
-                    } else {
-                        format!("{}{}", s.ctx_switch_prefix, label)
-                    },
-                    cmd: if is_cur {
-                        None
-                    } else {
-                        Some(CardMenuCmd::ApplyVariant(idx))
-                    },
-                    disabled: is_cur,
-                    danger: false,
-                });
-            };
-
-        let mut added_variant_section = false;
-        // 1. Original source option (if source exists in this family)
-        if let Some(ref src_path) = source_opt {
-            let meta = self.get_copy_hover_meta(src_path);
-            push_variant_switch(
-                &mut items,
-                &mut variant_paths,
-                format!("{} ({})", s.ctx_variant_source, meta),
-                src_path.clone(),
-            );
-            added_variant_section = true;
-
-            // 2. Derived performance presets: instant switch if copy already exists (in library or on disk),
-            // or one-click Media Foundation transcode if not yet generated.
-            let mut presets_to_check: Vec<(ImportResolution, &str, &str)> = Vec::new();
-            let stem_lower = Path::new(src_path)
-                .file_stem()
-                .and_then(|st| st.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if !stem_lower.ends_with("_orig") {
-                presets_to_check.push((
-                    ImportResolution::Original,
-                    s.ctx_remaster_orig,
-                    s.ctx_variant_orig,
-                ));
-            }
-            let (w, h) = probe_video_dimensions(src_path).unwrap_or((0, 0));
-            for preset in lower_compression_presets(w, h) {
-                match preset {
-                    ImportResolution::P1440 => presets_to_check.push((preset, s.ctx_compress_2k, "2K")),
-                    ImportResolution::P1080 => presets_to_check.push((preset, s.ctx_compress_1080, "1080p")),
-                    ImportResolution::P720 => presets_to_check.push((preset, s.ctx_compress_720, "720p")),
-                    ImportResolution::Original => {}
-                }
-            }
-            for (preset, gen_lbl, switch_tag) in presets_to_check {
-                let existing = family
-                    .as_ref()
-                    .and_then(|fam| {
-                        let want = match preset {
-                            ImportResolution::Original => CopyVariantKind::OrigLowVram,
-                            ImportResolution::P1440 => CopyVariantKind::P1440,
-                            ImportResolution::P1080 => CopyVariantKind::P1080,
-                            ImportResolution::P720 => CopyVariantKind::P720,
-                        };
-                        fam.members
-                            .iter()
-                            .find(|(k, _)| *k == want)
-                            .map(|(_, p)| p.clone())
-                    })
-                    .or_else(|| {
-                        existing_copy_for_preset(Path::new(src_path), preset)
-                            .map(|p| p.to_string_lossy().to_string())
-                    });
-                if let Some(copy_path) = existing {
-                    if !cleanable_copies
-                        .iter()
-                        .any(|c| c.eq_ignore_ascii_case(&copy_path))
-                    {
-                        cleanable_copies.push(copy_path.clone());
-                    }
-                    let meta = self.get_copy_hover_meta(&copy_path);
-                    push_variant_switch(
-                        &mut items,
-                        &mut variant_paths,
-                        format!("{} ({})", switch_tag, meta),
-                        copy_path,
-                    );
-                } else {
-                    items.push(CardMenuItem {
-                        label: gen_lbl.to_string(),
-                        cmd: Some(CardMenuCmd::Compress(preset)),
-                        disabled: false,
-                        danger: false,
-                    });
-                }
-            }
-        } else if let Some(ref fam) = family {
-            // Only derived copies exist (source removed): still allow instant switching between them!
-            for (kind, mpath) in &fam.members {
-                let tag = match kind {
-                    CopyVariantKind::OrigLowVram => s.ctx_variant_orig,
-                    _ => kind.short_tag(),
-                };
-                let meta = self.get_copy_hover_meta(mpath);
-                push_variant_switch(
-                    &mut items,
-                    &mut variant_paths,
-                    format!("{} ({})", tag, meta),
-                    mpath.clone(),
-                );
-                added_variant_section = true;
-            }
-        }
-
-        if added_variant_section {
-            items.push(CardMenuItem {
-                label: String::new(),
-                cmd: None,
-                disabled: true,
-                danger: false,
-            });
-        }
-
-        let target_apply_path = family
-            .as_ref()
-            .map(|f| f.active_path.clone())
-            .unwrap_or_else(|| path.clone());
-        let menu_primary_path = source_opt.unwrap_or_else(|| target_apply_path.clone());
-
-        items.push(CardMenuItem {
-            label: s.ctx_apply_wall.to_string(),
-            cmd: Some(CardMenuCmd::Apply),
-            disabled: false,
-            danger: false,
-        });
-        items.push(CardMenuItem {
-            label: s.ctx_reveal_file.to_string(),
-            cmd: Some(CardMenuCmd::Reveal),
-            disabled: false,
-            danger: false,
-        });
-        items.push(CardMenuItem {
-            label: String::new(),
-            cmd: None,
-            disabled: true,
-            danger: false,
-        });
-        if !cleanable_copies.is_empty() {
-            items.push(CardMenuItem {
-                label: format!("{} ({})", s.ctx_clean_derived, cleanable_copies.len()),
-                cmd: Some(CardMenuCmd::CleanDerivedCopies),
-                disabled: false,
-                danger: true,
-            });
-        }
-        items.push(CardMenuItem {
-            label: s.ctx_remove_wall.to_string(),
-            cmd: Some(CardMenuCmd::RemoveFromLibrary),
-            disabled: false,
-            danger: false,
-        });
-        items.push(CardMenuItem {
-            label: s.ctx_delete_file.to_string(),
-            cmd: Some(CardMenuCmd::DeleteFile),
-            disabled: false,
-            danger: true,
-        });
-
-        self.active_info = None;
-        self.card_menu = Some(CardContextMenu {
-            path: menu_primary_path,
-            apply_path: target_apply_path,
-            variant_paths,
-            family_members,
-            cleanable_copies,
-            surviving_fallback,
-            anchor_x,
-            anchor_y,
-            rect: rect(0.0, 0.0, 0.0, 0.0),
-            items,
-            confirm_cmd: None,
-        });
-        self.request_repaint();
-    }
-
-    fn open_group_context_menu(&mut self, anchor_x: f32, anchor_y: f32) {
-        let s = tr(self.lang);
-        let items = vec![
-            CardMenuItem {
-                label: s.menu_clear_group.to_string(),
-                cmd: Some(CardMenuCmd::ClearGroup),
-                disabled: false,
-                danger: false,
-            },
-            CardMenuItem {
-                label: s.menu_delete_group.to_string(),
-                cmd: Some(CardMenuCmd::DeleteGroup),
-                disabled: false,
-                danger: true,
-            },
-        ];
-        self.active_info = None;
-        self.card_menu = Some(CardContextMenu {
-            path: String::new(),
-            apply_path: String::new(),
-            variant_paths: Vec::new(),
-            family_members: Vec::new(),
-            cleanable_copies: Vec::new(),
-            surviving_fallback: None,
-            anchor_x,
-            anchor_y,
-            rect: rect(0.0, 0.0, 0.0, 0.0),
-            items,
-            confirm_cmd: None,
-        });
-        self.request_repaint();
-    }
-
-    fn handle_card_menu_cmd(&mut self, cmd: CardMenuCmd) {
-        if matches!(
-            cmd,
-            CardMenuCmd::DeleteFile | CardMenuCmd::DeleteGroup | CardMenuCmd::CleanDerivedCopies
-        ) {
-            let confirmed = self
-                .card_menu
-                .as_ref()
-                .is_some_and(|m| m.confirm_cmd == Some(cmd));
-            if !confirmed {
-                if let Some(m) = self.card_menu.as_mut() {
-                    m.confirm_cmd = Some(cmd);
-                }
-                self.request_repaint();
-                return;
-            }
-        }
-
-        let Some(menu) = self.card_menu.take() else {
-            return;
-        };
-        let path = menu.path;
-        let s = tr(self.lang);
-
-        match cmd {
-            CardMenuCmd::Compress(preset) => {
-                self.start_mp4_convert_batch(vec![path], preset, true, false);
-            }
-            CardMenuCmd::ApplyVariant(idx) => {
-                if let Some(target) = menu.variant_paths.get(idx).cloned() {
-                    self.config.add_to_library(&target);
-                    self.thumbs.request(&target);
-                    self.apply_video_to_target(target);
-                }
-            }
-            CardMenuCmd::Apply => {
-                let target = if menu.apply_path.is_empty() {
-                    path
-                } else {
-                    menu.apply_path
-                };
-                self.apply_video_to_target(target);
-            }
-            CardMenuCmd::Reveal => {
-                let _ = std::process::Command::new("explorer.exe")
-                    .arg(format!("/select,{}", path))
-                    .spawn();
-                self.request_repaint();
-            }
-            CardMenuCmd::CleanDerivedCopies => {
-                self.clean_derived_copies_async(menu.cleanable_copies, menu.surviving_fallback);
-            }
-            CardMenuCmd::RemoveFromLibrary => {
-                let members = if menu.family_members.is_empty() {
-                    vec![path]
-                } else {
-                    menu.family_members
-                };
-                for m in &members {
-                    self.config.remove_from_library(m);
-                    self.copy_meta.remove(&m.to_ascii_lowercase());
-                    self.missing_paths.retain(|x| !x.eq_ignore_ascii_case(m));
-                }
-                self.renderer
-                    .prune_thumbnails(&self.config.library, BRAND_ICON_KEY);
-                self.thumbs.prune(&self.config.library);
-                self.save_and_reload(s.toast_saved);
-            }
-            CardMenuCmd::DeleteFile => {
-                self.delete_wallpaper_file_async(path);
-            }
-            CardMenuCmd::ClearGroup => {
-                let _ = self.execute_action(Action::ClearActiveGroup);
-            }
-            CardMenuCmd::DeleteGroup => {
-                let _ = self.execute_action(Action::DeleteActiveGroup);
-            }
-        }
-    }
-
-    /// Moves all cleanable derived copies of a wallpaper family to the Windows Recycle Bin while
-    /// preserving the surviving playable source/variant (automatically switching playback if needed).
-    fn clean_derived_copies_async(
-        &mut self,
-        copies: Vec<String>,
-        surviving_fallback: Option<String>,
-    ) {
-        if copies.is_empty() {
-            return;
-        }
-        let s = tr(self.lang);
-        let preserved_offset = surviving_fallback
-            .as_deref()
-            .map(|surv| self.config.cover_offset_for(surv))
-            .unwrap_or(50);
-        let active_was_cleaned = copies
-            .iter()
-            .any(|c| self.config.video_path.eq_ignore_ascii_case(c));
-        for c in &copies {
-            self.config.remove_from_library(c);
-            self.copy_meta.remove(&c.to_ascii_lowercase());
-            self.missing_paths.retain(|x| !x.eq_ignore_ascii_case(c));
-        }
-        if let Some(ref surv) = surviving_fallback {
-            if preserved_offset != 50 {
-                self.config.set_cover_offset_for(surv, preserved_offset);
-            }
-        }
-        if active_was_cleaned {
-            self.config.video_path = surviving_fallback
-                .or_else(|| self.config.library.first().cloned())
-                .unwrap_or_default();
-        }
-        let _ = self.config.save();
-        self.renderer
-            .prune_thumbnails(&self.config.library, BRAND_ICON_KEY);
-        self.thumbs.prune(&self.config.library);
-        self.toast = Some(s.toast_cleaned_derived.to_string());
-        self.request_repaint();
-
-        let (tx, rx) = mpsc::channel();
-        self.delete_rx = Some(rx);
-        let hwnd_raw = self.hwnd.0 as isize;
-        std::thread::spawn(move || {
-            let _ = ipc::send_command("RELOAD");
-            let mut all_ok = true;
-            let mut last_err = String::new();
-            for copy_path in copies {
-                if !Path::new(&copy_path).exists() {
-                    continue;
-                }
-                let mut ok = false;
-                for attempt in 0..6 {
-                    if attempt > 0 {
-                        std::thread::sleep(std::time::Duration::from_millis(120));
-                    }
-                    match move_file_to_recycle_bin(&copy_path) {
-                        Ok(()) => {
-                            ok = true;
-                            break;
-                        }
-                        Err(e) => last_err = e,
-                    }
-                }
-                if !ok {
-                    all_ok = false;
-                }
-            }
-            let _ = tx.send(if all_ok {
-                Ok(String::new())
-            } else {
-                Err(last_err)
-            });
-            unsafe {
-                let _ = PostMessageW(
-                    HWND(hwnd_raw as *mut _),
-                    WM_DELETE_DONE,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
-            }
-        });
-    }
-
-    fn delete_wallpaper_file_async(&mut self, path: String) {
-        // Detach from library, groups, and active playback immediately so the daemon releases
-        // its Media Foundation file lock before we move the file to the Windows Recycle Bin.
-        self.config.remove_from_library(&path);
-        self.copy_meta.remove(&path.to_ascii_lowercase());
-        self.missing_paths.retain(|m| !m.eq_ignore_ascii_case(&path));
-        if self
-            .oversize_prompt
-            .as_ref()
-            .is_some_and(|pr| pr.path.eq_ignore_ascii_case(&path))
-        {
-            self.oversize_prompt = None;
-        }
-        let fallback = self.config.library.first().cloned().unwrap_or_default();
-        if self.config.video_path.eq_ignore_ascii_case(&path) {
-            self.config.video_path = fallback;
-        }
-        let _ = self.config.save();
-        self.renderer
-            .prune_thumbnails(&self.config.library, BRAND_ICON_KEY);
-        self.thumbs.prune(&self.config.library);
-        self.request_repaint();
-
-        let (tx, rx) = mpsc::channel();
-        self.delete_rx = Some(rx);
-        let hwnd_raw = self.hwnd.0 as isize;
-        std::thread::spawn(move || {
-            // Ask daemon to reload first so it drops any open handle on `path`.
-            let _ = ipc::send_command("RELOAD");
-            let mut last_err = String::new();
-            let mut ok = false;
-            for attempt in 0..6 {
-                if attempt > 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(120));
-                }
-                match move_file_to_recycle_bin(&path) {
-                    Ok(()) => {
-                        ok = true;
-                        break;
-                    }
-                    Err(e) => {
-                        last_err = e;
-                    }
-                }
-            }
-            let _ = tx.send(if ok { Ok(path) } else { Err(last_err) });
-            unsafe {
-                let _ = PostMessageW(
-                    HWND(hwnd_raw as *mut _),
-                    WM_DELETE_DONE,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
-            }
-        });
-    }
-
-    fn save_and_reload(&mut self, toast_msg: &str) {
-        let _ = self.config.save();
-        self.toast = Some(if self.telemetry.is_some() {
-            toast_msg.to_string()
-        } else {
-            tr(self.lang).toast_saved_offline.to_string()
-        });
-        self.send_ipc_async_and_refresh("RELOAD", false);
-        self.request_repaint();
-    }
-
-    /// Launches the background `tinyflow.exe` wallpaper daemon asynchronously so the UI thread
-    /// never blocks or sleeps waiting for startup.
-    fn ensure_daemon_running(&mut self) -> bool {
-        self.send_ipc_async_and_refresh("RELOAD", true);
-        true
-    }
-
-    fn apply_language(&mut self, setting: LanguageSetting) {
-        self.config.language = setting;
-        let resolved = setting.resolve();
-        if resolved != self.lang {
-            self.lang = resolved;
-            self.renderer.set_language(resolved);
-        }
-        let msg = tr(self.lang).toast_saved;
-        self.save_and_reload(msg);
-    }
-
-    fn import_paths(&mut self, paths: Vec<String>) {
-        let mut ready_mp4s = Vec::new();
-        let mut to_convert = Vec::new();
-        for p in paths {
-            if !is_supported_video_file(Path::new(&p)) {
-                continue;
-            }
-            if crate::player::transcode::needs_mp4_conversion(&p) {
-                to_convert.push(p);
-            } else {
-                self.missing_paths.retain(|m| !m.eq_ignore_ascii_case(&p));
-                self.config.add_to_library(&p);
-                self.thumbs.request(&p);
-                ready_mp4s.push(p);
-            }
-        }
-        self.renderer
-            .prune_thumbnails(&self.config.library, BRAND_ICON_KEY);
-        self.thumbs.prune(&self.config.library);
-        if ready_mp4s.is_empty() && to_convert.is_empty() {
-            self.toast = Some(tr(self.lang).toast_unsupported.to_string());
-            self.request_repaint();
-            return;
-        }
-
-        let in_group_edit = self.editing_group && !self.config.active_group.is_empty();
-        if !ready_mp4s.is_empty() {
-            // Only prompt to create a compressed copy when the loaded MP4 is oversized enough to
-            // risk high GPU/RAM usage and compressing at the target cap (default 2K) gives a real benefit.
-            let check_preset = if self.config.import_resolution == ImportResolution::Original {
-                ImportResolution::P1440
-            } else {
-                self.config.import_resolution
-            };
-            let prompt_candidate = ready_mp4s.iter().find_map(|p| {
-                if crate::player::transcode::existing_copy_for_preset(Path::new(p), check_preset)
-                    .is_some()
-                {
-                    return None;
-                }
-                crate::player::transcode::inspect_mp4_oversize(p, check_preset)
-                    .map(|info| OversizePrompt {
-                        path: p.clone(),
-                        info,
-                    })
-            });
-            if in_group_edit {
-                let msg = tr(self.lang).toast_saved;
-                self.save_and_reload(msg);
-            } else if let Some(first) = ready_mp4s.first().cloned() {
-                self.apply_video_to_target(first);
-            }
-            self.oversize_prompt = prompt_candidate;
-            self.request_repaint();
-        }
-
-        if !to_convert.is_empty() {
-            // Any imported non-MP4 format always converts at Original resolution by default
-            // (and does NOT count as a compressed copy).
-            let apply_first = ready_mp4s.is_empty() && !in_group_edit;
-            self.start_mp4_convert_batch(
-                to_convert,
-                ImportResolution::Original,
-                apply_first,
-                true,
-            );
-        }
-    }
-
-    fn refresh_missing_paths(&mut self) {
-        self.missing_paths.clear();
-        for p in &self.config.library {
-            if !Path::new(p).exists() {
-                self.missing_paths.insert(p.clone());
-            }
-        }
-    }
-
-    fn apply_video_to_target(&mut self, path: String) {
-        if !Path::new(&path).exists() {
-            self.missing_paths.insert(path);
-            self.toast = Some(tr(self.lang).toast_missing_file.to_string());
-            self.request_repaint();
-            return;
-        }
-        // Keep the live playback engine strictly MP4-focused: convert any legacy non-MP4 entry
-        // at Original resolution first.
-        if !is_mp4_file(Path::new(&path)) {
-            self.start_mp4_convert_batch(vec![path], ImportResolution::Original, true, true);
-            return;
-        }
-        if self
-            .oversize_prompt
-            .as_ref()
-            .is_some_and(|pr| !pr.path.eq_ignore_ascii_case(&path))
-        {
-            self.oversize_prompt = None;
-        }
-        self.missing_paths.remove(&path);
-        self.config.add_to_library(&path);
-        self.thumbs.request(&path);
-        self.config.manual_paused = false;
-        self.config.video_path = path;
-        let _ = self.config.save();
-        if self.telemetry.is_some() {
-            self.toast = Some(tr(self.lang).toast_saved.to_string());
-            self.send_ipc_async_and_refresh("RELOAD", false);
-        } else {
-            self.toast = Some(tr(self.lang).toast_engine_started.to_string());
-            self.send_ipc_async_and_refresh("RELOAD", true);
-        }
-        self.request_repaint();
-    }
-
-    fn start_mp4_convert_batch(
-        &mut self,
-        paths: Vec<String>,
-        preset: ImportResolution,
-        apply_first: bool,
-        was_import: bool,
-    ) {
-        if paths.is_empty() {
-            return;
-        }
-        if self.optimizing {
-            self.toast = Some(tr(self.lang).toast_converting_mp4.to_string());
-            self.request_repaint();
-            return;
-        }
-
-        // Strict 1-copy-per-resolution check: reuse existing copies immediately without duplicating!
-        let mut reused = Vec::new();
-        let mut pending = Vec::new();
-        for p in paths {
-            if let Some(existing) =
-                crate::player::transcode::existing_copy_for_preset(Path::new(&p), preset)
-            {
-                reused.push(existing);
-            } else {
-                pending.push(p);
-            }
-        }
-        if !reused.is_empty() {
-            let mut first_reused: Option<String> = None;
-            for ex in reused {
-                let ex_str = ex.to_string_lossy().to_string();
-                self.missing_paths
-                    .retain(|m| !m.eq_ignore_ascii_case(&ex_str));
-                self.config.add_to_library(&ex_str);
-                self.thumbs.request(&ex_str);
-                if first_reused.is_none() {
-                    first_reused = Some(ex_str);
-                }
-            }
-            if pending.is_empty() {
-                let msg = tr(self.lang).toast_copy_exists;
-                if apply_first {
-                    if let Some(first) = first_reused {
-                        self.apply_video_to_target(first);
-                        self.toast = Some(msg.to_string());
-                        self.request_repaint();
-                    }
-                } else {
-                    self.save_and_reload(msg);
-                }
-                return;
-            }
-        }
-        let paths = pending;
-        let (tx, rx) = mpsc::channel();
-        let progress = crate::player::transcode::TranscodeProgress::new(paths.len() as u32);
-        let first_name = paths
-            .first()
-            .and_then(|p| Path::new(p).file_name())
-            .and_then(|n| n.to_str())
-            .unwrap_or("video")
-            .to_string();
-        let tag = preset.file_tag().to_ascii_uppercase();
-        self.optimize_rx = Some(rx);
-        self.optimize_progress = Some(Arc::clone(&progress));
-        self.optimize_label = format!("{} → {} MP4", first_name, tag);
-        self.wave_phase = 0.0;
-        self.optimizing = true;
-        unsafe {
-            let _ = SetTimer(self.hwnd, TIMER_WAVE_ANIM, 50, None);
-        }
-        let s = tr(self.lang);
-        self.toast = Some(if was_import {
-            format!("{} ({})", s.toast_converting_mp4, tag)
-        } else {
-            format!("{} ({})", s.toast_optimizing, tag)
-        });
-        self.request_repaint();
-
-        let hwnd_raw = self.hwnd.0 as isize;
-        std::thread::spawn(move || {
-            let mut converted = Vec::new();
-            let mut errors = Vec::new();
-            for (idx, p) in paths.iter().enumerate() {
-                match crate::player::transcode::transcode_to_mp4_with_progress(
-                    p,
-                    preset,
-                    Some(&progress),
-                    idx as u32,
-                ) {
-                    Ok(out) => converted.push(out),
-                    Err(e) => errors.push(e),
-                }
-            }
-            let _ = tx.send(TranscodeJobResult {
-                converted,
-                errors,
-                apply_first,
-                was_import,
-            });
-            unsafe {
-                let _ = PostMessageW(
-                    HWND(hwnd_raw as *mut _),
-                    WM_OPTIMIZE_DONE,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
-            }
-        });
-    }
-
-    fn handle_optimize_done(&mut self) {
-        self.optimizing = false;
-        self.optimize_progress = None;
-        self.optimize_label.clear();
-        unsafe {
-            let _ = KillTimer(self.hwnd, TIMER_WAVE_ANIM);
-        }
-        let Some(rx) = self.optimize_rx.take() else {
-            return;
-        };
-        if let Ok(job) = rx.try_recv() {
-            let mut first_out: Option<String> = None;
-            for out_path in job.converted {
-                let out_str = out_path.to_string_lossy().to_string();
-                self.copy_meta.remove(&out_str.to_ascii_lowercase());
-                self.missing_paths
-                    .retain(|m| !m.eq_ignore_ascii_case(&out_str));
-                self.config.add_to_library(&out_str);
-                self.thumbs.request(&out_str);
-                if first_out.is_none() {
-                    first_out = Some(out_str);
-                }
-            }
-            if let Some(first) = first_out {
-                let s = tr(self.lang);
-                let ok_msg = if job.was_import {
-                    s.toast_converted_ok
-                } else {
-                    s.toast_optimized_ok
-                };
-                // If an imported non-MP4 was just converted at Original resolution and is oversized
-                // (e.g., 4K > 2K or >= 120 MB), gently prompt whether to also create a 2K copy.
-                let prompt_after = if job.was_import {
-                    let cap_preset = if self.config.import_resolution == ImportResolution::Original {
-                        ImportResolution::P1440
-                    } else {
-                        self.config.import_resolution
-                    };
-                    if crate::player::transcode::existing_copy_for_preset(
-                        Path::new(&first),
-                        cap_preset,
-                    )
-                    .is_some()
-                    {
-                        None
-                    } else {
-                        crate::player::transcode::inspect_mp4_oversize(&first, cap_preset)
-                            .map(|info| OversizePrompt {
-                                path: first.clone(),
-                                info,
-                            })
-                    }
-                } else {
-                    None
-                };
-                if job.apply_first {
-                    self.apply_video_to_target(first);
-                    self.oversize_prompt = prompt_after;
-                    self.toast = Some(ok_msg.to_string());
-                    self.request_repaint();
-                } else {
-                    self.oversize_prompt = prompt_after;
-                    self.save_and_reload(ok_msg);
-                }
-            } else if let Some(err) = job.errors.into_iter().next() {
-                self.toast = Some(err);
-                self.request_repaint();
-            }
-        }
-    }
-
-    fn get_copy_hover_meta(&mut self, path: &str) -> String {
-        let key = path.to_ascii_lowercase();
-        if let Some(cached) = self.copy_meta.get(&key) {
-            return cached.clone();
-        }
-        let size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        let (w, h) = crate::player::transcode::probe_video_dimensions(path).unwrap_or((0, 0));
-        let formatted = crate::player::transcode::format_copy_meta(w, h, size_bytes);
-        self.copy_meta.insert(key, formatted.clone());
-        formatted
-    }
-
-    fn active_video_for_selected(&self) -> &str {
-        &self.config.video_path
-    }
-
-    fn handle_click(&mut self) -> Option<DeferredUiTask> {
-        let mx = self.mouse_x;
-        let my = self.mouse_y;
-
-        // When the open-source GitHub Star modal is open, clicks are strictly scoped to the modal.
-        if self.star_prompt_open {
-            let modal_action = self.hits.iter().rev().find_map(|h| {
-                if !pt_in_rect(mx, my, h.rect) {
-                    return None;
-                }
-                match h.action {
-                    Action::StarPromptAccept
-                    | Action::StarPromptLater
-                    | Action::StarPromptDismiss => Some(h.action.clone()),
-                    _ => None,
-                }
-            });
-            if let Some(act) = modal_action {
-                self.handle_star_modal_action(act);
-            } else if self
-                .star_modal_rect
-                .is_some_and(|rc| !pt_in_rect(mx, my, rc))
-            {
-                self.handle_star_modal_action(Action::StarPromptLater);
-            }
-            return None;
-        }
-
-        // When the floating themed card context menu is open, clicks are strictly scoped to it:
-        // clicking an enabled item runs it, clicking inside the menu (separator/disabled) keeps it
-        // open, and clicking anywhere outside dismisses the menu without activating cards underneath.
-        if let Some(menu_rc) = self.card_menu.as_ref().map(|m| m.rect) {
-            let menu_cmd = self.hits.iter().rev().find_map(|h| {
-                if !pt_in_rect(mx, my, h.rect) {
-                    return None;
-                }
-                match h.action {
-                    Action::CardMenuExec(cmd) => Some(cmd),
-                    _ => None,
-                }
-            });
-            if let Some(cmd) = menu_cmd {
-                self.handle_card_menu_cmd(cmd);
-            } else if !pt_in_rect(mx, my, menu_rc) {
-                self.card_menu = None;
-                self.last_hover_idx = None;
-                self.request_repaint();
-            }
-            return None;
-        }
-
-        let hit = self
-            .hits
-            .iter()
-            .rev()
-            .find(|h| pt_in_rect(mx, my, h.rect))
-            .map(|h| h.action.clone());
-
-        let Some(action) = hit else {
-            if self.active_info.is_some() {
-                self.active_info = None;
-                self.request_repaint();
-            }
-            return None;
-        };
-
-        if !matches!(action, Action::ToggleInfo(_, _, _)) {
-            self.active_info = None;
-        }
-
-        self.execute_action(action)
-    }
-
-    fn execute_action(&mut self, action: Action) -> Option<DeferredUiTask> {
-        let s = tr(self.lang);
-        match action {
-            Action::SelectTab(tab) => {
-                if self.tab != tab {
-                    self.tab = tab;
-                    self.scroll_y = 0.0;
-                    self.toast = None;
-                    if tab == Tab::Power {
-                        self.running_apps = enumerate_running_window_apps();
-                    }
-                    self.request_repaint();
-                }
-            }
-            Action::SetLanguage(setting) => self.apply_language(setting),
-            Action::SetUiTheme(style) => {
-                self.config.ui_theme = style;
-                self.palette = ThemePalette::from_system_with_style(style);
-                self.save_and_reload(s.toast_saved);
-            }
-            Action::SetUiLayout(layout) => {
-                if self.config.ui_layout != layout {
-                    self.config.ui_layout = layout;
-                    self.scroll_y = 0.0;
-                    self.card_menu = None;
-                    self.save_and_reload(s.toast_saved);
-                }
-            }
-            Action::ImportVideo => {
-                return Some(DeferredUiTask::PickVideo {
-                    hwnd: self.hwnd,
-                    lang: self.lang,
-                });
-            }
-            Action::ApplyVideo(path) => self.apply_video_to_target(path),
-            Action::CreateGroup => {
-                self.config.create_group(s.lbl_group_prefix);
-                self.editing_group = true;
-                self.save_and_reload(s.toast_group_created);
-            }
-            Action::SelectGroup(name) => {
-                self.config.active_group = name.clone();
-                if name.is_empty() {
-                    self.editing_group = false;
-                    self.save_and_reload(s.toast_saved);
-                } else {
-                    let pool = self.config.active_playlist_pool();
-                    if pool.is_empty() {
-                        self.editing_group = true;
-                        self.save_and_reload(s.toast_group_created);
-                    } else {
-                        self.editing_group = false;
-                        if pool.len() > 1 && self.config.playlist_interval_mins == 0 {
-                            self.config.playlist_interval_mins = PLAYLIST_ON_VIDEO_END;
-                        }
-                        let cur = self.active_video_for_selected().to_string();
-                        if !pool.iter().any(|p| p.eq_ignore_ascii_case(&cur)) {
-                            let target = match self.config.playlist_order {
-                                PlaylistOrder::Sequential => pool[0].clone(),
-                                PlaylistOrder::Random => PlaylistScheduler::new()
-                                    .pick_next(&pool, "", PlaylistOrder::Random)
-                                    .unwrap_or_else(|| pool[0].clone()),
-                            };
-                            self.apply_video_to_target(target);
-                        } else {
-                            self.save_and_reload(s.toast_saved);
-                        }
-                    }
-                }
-            }
-            Action::DeleteActiveGroup => {
-                let name = self.config.active_group.clone();
-                if !name.is_empty() {
-                    self.config.delete_group(&name);
-                    self.editing_group = false;
-                    self.save_and_reload(s.toast_group_deleted);
-                }
-            }
-            Action::ToggleGroupEditMode => {
-                if self.config.active_group.is_empty() {
-                    return None;
-                }
-                self.editing_group = !self.editing_group;
-                if !self.editing_group {
-                    let pool = self.config.active_playlist_pool();
-                    if pool.len() > 1 && self.config.playlist_interval_mins == 0 {
-                        self.config.playlist_interval_mins = PLAYLIST_ON_VIDEO_END;
-                    }
-                    let cur = self.active_video_for_selected().to_string();
-                    if !pool.is_empty() && !pool.iter().any(|p| p.eq_ignore_ascii_case(&cur)) {
-                        let target = match self.config.playlist_order {
-                            PlaylistOrder::Sequential => pool[0].clone(),
-                            PlaylistOrder::Random => PlaylistScheduler::new()
-                                .pick_next(&pool, "", PlaylistOrder::Random)
-                                .unwrap_or_else(|| pool[0].clone()),
-                        };
-                        self.apply_video_to_target(target);
-                        return None;
-                    }
-                    self.save_and_reload(s.toast_saved);
-                } else {
-                    self.request_repaint();
-                }
-            }
-            Action::PlayActiveGroup => {
-                let pool = self.config.active_playlist_pool();
-                if pool.is_empty() {
-                    self.editing_group = true;
-                    self.toast = Some(s.toast_group_empty.to_string());
-                    self.request_repaint();
-                } else {
-                    self.editing_group = false;
-                    if pool.len() > 1 && self.config.playlist_interval_mins == 0 {
-                        self.config.playlist_interval_mins = PLAYLIST_ON_VIDEO_END;
-                    }
-                    let target = match self.config.playlist_order {
-                        PlaylistOrder::Sequential => pool[0].clone(),
-                        PlaylistOrder::Random => PlaylistScheduler::new()
-                            .pick_next(&pool, "", PlaylistOrder::Random)
-                            .unwrap_or_else(|| pool[0].clone()),
-                    };
-                    self.apply_video_to_target(target);
-                }
-            }
-            Action::ToggleVideoInActiveGroup(path) => {
-                if self.config.active_group.is_empty() {
-                    return None;
-                }
-                let ord = self.config.toggle_video_in_active_group(&path);
-                let msg = match ord {
-                    Some(n) => format!("{} (#{})", s.toast_group_added, n),
-                    None => s.toast_group_removed.to_string(),
-                };
-                self.save_and_reload(&msg);
-            }
-            Action::ClearActiveGroup => {
-                self.config.clear_active_group_videos();
-                self.editing_group = true;
-                self.save_and_reload(s.toast_saved);
-            }
-            Action::NextInGroup => {
-                let pool = self.config.manual_next_pool();
-                let cur = self.active_video_for_selected().to_string();
-                let mut sched = PlaylistScheduler::new();
-                if let Some(next) = sched.pick_next(&pool, &cur, self.config.playlist_order) {
-                    self.apply_video_to_target(next);
-                    self.toast = Some(s.toast_switched_next.to_string());
-                    self.request_repaint();
-                } else {
-                    self.send_ipc_async_and_refresh("NEXT", false);
-                    self.toast = Some(s.toast_switched_next.to_string());
-                    self.request_repaint();
-                }
-            }
-            Action::RemoveLibraryVideo(path) => {
-                self.config.remove_from_library(&path);
-                self.copy_meta.remove(&path.to_ascii_lowercase());
-                self.missing_paths.retain(|m| !m.eq_ignore_ascii_case(&path));
-                self.renderer
-                    .prune_thumbnails(&self.config.library, BRAND_ICON_KEY);
-                self.thumbs.prune(&self.config.library);
-                self.save_and_reload(s.toast_saved);
-            }
-            Action::CleanMissingVideos => {
-                let removed = self.config.prune_missing_library();
-                self.refresh_missing_paths();
-                self.renderer
-                    .prune_thumbnails(&self.config.library, BRAND_ICON_KEY);
-                self.thumbs.prune(&self.config.library);
-                if removed > 0 {
-                    self.save_and_reload(s.toast_cleaned_missing);
-                } else {
-                    self.request_repaint();
-                }
-            }
-            Action::ConfirmCompressPrompt => {
-                if let Some(prompt) = self.oversize_prompt.take() {
-                    let target = if self.config.import_resolution == ImportResolution::Original {
-                        ImportResolution::P1440
-                    } else {
-                        self.config.import_resolution
-                    };
-                    self.start_mp4_convert_batch(vec![prompt.path], target, true, false);
-                }
-            }
-            Action::DismissCompressPrompt => {
-                self.oversize_prompt = None;
-                self.request_repaint();
-            }
-            Action::SetScaleMode(m) => {
-                self.config.scale_mode = m;
-                self.save_and_reload(s.toast_saved);
-            }
-            Action::SetCoverOffsetX(v) => {
-                let active_path = self.config.video_path.clone();
-                if !active_path.is_empty() {
-                    self.config.set_cover_offset_for(&active_path, v);
-                    self.save_and_reload(s.toast_saved);
-                }
-            }
-            Action::SetFpsCap(fps) => {
-                self.config.fps_cap = fps;
-                self.save_and_reload(s.toast_saved);
-            }
-            Action::SetSpeedPercent(spd) => {
-                self.config.speed_percent = spd;
-                self.save_and_reload(s.toast_saved);
-            }
-            Action::SetDimPercent(dim) => {
-                self.config.dim_percent = dim;
-                self.save_and_reload(s.toast_saved);
-            }
-            Action::SetScreensaverIdleMins(mins) => {
-                self.config.screensaver_idle_mins = mins;
-                self.save_and_reload(s.toast_saved);
-            }
-            Action::PreviewScreensaver => {
-                self.send_ipc_async_and_refresh("PREVIEW_SCREENSAVER", true);
-            }
-            Action::SetOcclusionMode(m) => {
-                self.config.occlusion_mode = m;
-                self.save_and_reload(s.toast_saved);
-            }
-            Action::SetHibernateDelay(secs) => {
-                self.config.hibernate_delay_secs = secs;
-                self.save_and_reload(s.toast_saved);
-            }
-            Action::ToggleHibernateFullscreen => {
-                self.config.hibernate_on_fullscreen = !self.config.hibernate_on_fullscreen;
-                self.save_and_reload(s.toast_saved);
-            }
-            Action::TogglePauseBatterySaver => {
-                self.config.pause_on_battery_saver = !self.config.pause_on_battery_saver;
-                self.save_and_reload(s.toast_saved);
-            }
-            Action::ToggleSyncStatic => {
-                let turning_off = self.config.sync_static_wallpaper;
-                self.config.sync_static_wallpaper = !self.config.sync_static_wallpaper;
-                let msg = if turning_off && !self.config.original_static_wallpaper.is_empty() {
-                    s.toast_static_restored
-                } else {
-                    s.toast_saved
-                };
-                self.save_and_reload(msg);
-            }
-            Action::ToggleHotkeys => {
-                self.config.hotkeys_enabled = !self.config.hotkeys_enabled;
-                self.save_and_reload(s.toast_saved);
-            }
-            Action::SetBatteryPolicy(p) => {
-                self.config.battery_policy = p;
-                self.save_and_reload(s.toast_saved);
-            }
-            Action::SetPlaylistInterval(mins) => {
-                self.config.playlist_interval_mins = mins;
-                self.save_and_reload(s.toast_saved);
-            }
-            Action::SetPlaylistOrder(order) => {
-                self.config.playlist_order = order;
-                // Automatically enable end-of-video switching when picking Loop/Shuffle from Off
-                // with 2+ videos available, so clicking Random/Loop immediately takes effect!
-                if self.config.playlist_interval_mins == 0
-                    && self.config.active_playlist_pool().len() > 1
-                {
-                    self.config.playlist_interval_mins = PLAYLIST_ON_VIDEO_END;
-                }
-                self.save_and_reload(s.toast_saved);
-            }
-            Action::TogglePreferIgpu => {
-                self.config.prefer_igpu = !self.config.prefer_igpu;
-                self.save_and_reload(s.toast_saved);
-            }
-            Action::ToggleEcoQos => {
-                self.config.eco_qos = !self.config.eco_qos;
-                self.save_and_reload(s.toast_saved);
-            }
-            Action::ToggleForceHibernateApp(proc_name) => {
-                toggle_app_rule(&mut self.config.force_hibernate_apps, &proc_name);
-                self.save_and_reload(s.toast_saved);
-            }
-            Action::ToggleIgnoreOcclusionApp(proc_name) => {
-                toggle_app_rule(&mut self.config.ignore_occlusion_apps, &proc_name);
-                self.save_and_reload(s.toast_saved);
-            }
-            Action::PickBlacklistExe => {
-                return Some(DeferredUiTask::PickBlacklistExe {
-                    hwnd: self.hwnd,
-                    lang: self.lang,
-                });
-            }
-            Action::PickWhitelistExe => {
-                return Some(DeferredUiTask::PickWhitelistExe {
-                    hwnd: self.hwnd,
-                    lang: self.lang,
-                });
-            }
-            Action::RefreshRunningApps => {
-                self.running_apps = enumerate_running_window_apps();
-                self.request_repaint();
-            }
-            Action::ToggleAutostart => {
-                let target = !self.config.autostart;
-                if set_autostart_enabled(target) {
-                    self.config.autostart = target;
-                    self.save_and_reload(s.toast_saved);
-                }
-            }
-            Action::ToggleManualPause => {
-                if self.telemetry.is_none() {
-                    self.config.manual_paused = false;
-                    let _ = self.config.save();
-                    if self.ensure_daemon_running() {
-                        self.toast = Some(s.toast_engine_started.to_string());
-                    }
-                    self.request_repaint();
-                } else {
-                    self.config.manual_paused = !self.config.manual_paused;
-                    self.save_and_reload(s.toast_saved);
-                }
-            }
-            Action::StartDaemon => {
-                self.config.manual_paused = false;
-                let _ = self.config.save();
-                if self.ensure_daemon_running() {
-                    self.toast = Some(s.toast_engine_started.to_string());
-                } else {
-                    self.toast = Some(s.toast_saved_offline.to_string());
-                }
-                self.request_repaint();
-            }
-            Action::InstallToMachine => {
-                if !self.installing {
-                    self.installing = true;
-                    let autostart = self.config.autostart;
-                    let relaunch = self.telemetry.is_some();
-                    let (tx, rx) = mpsc::channel();
-                    self.install_rx = Some(rx);
-                    let hwnd_raw = self.hwnd.0 as isize;
-                    std::thread::spawn(move || {
-                        let res = install_self(autostart, relaunch);
-                        let _ = tx.send(res);
-                        unsafe {
-                            let _ = PostMessageW(
-                                HWND(hwnd_raw as *mut _),
-                                WM_INSTALL_DONE,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
-                        }
-                    });
-                    self.request_repaint();
-                }
-            }
-            Action::DismissInstallBanner => {
-                self.config.dismiss_install_banner = true;
-                let _ = self.config.save();
-                self.request_repaint();
-            }
-            Action::OpenInstallFolder => open_install_folder(),
-            Action::OpenReleases => open_releases_page(),
-            Action::OpenGithubStar => {
-                open_github_star_page();
-                self.config.star_prompt_dismissed = true;
-                self.star_prompt_open = false;
-                self.star_modal_rect = None;
-                self.save_and_reload(s.toast_star_thanks);
-            }
-            Action::ShareProject => {
-                if copy_text_to_clipboard(GITHUB_REPO_URL) {
-                    self.toast = Some(s.toast_share_copied.to_string());
-                    self.request_repaint();
-                }
-            }
-            Action::StarPromptAccept | Action::StarPromptLater | Action::StarPromptDismiss => {
-                self.handle_star_modal_action(action);
-            }
-            Action::ReattachDesktop => {
-                self.send_ipc_async_and_refresh("REATTACH", false);
-                self.toast = Some(s.toast_reattached.to_string());
-                self.request_repaint();
-            }
-            Action::TrimVram => {
-                self.send_ipc_async_and_refresh("TRIM", false);
-                self.toast = Some(s.toast_trimmed.to_string());
-                self.request_repaint();
-            }
-            Action::QuitDaemon => {
-                let _ = ipc::send_command("QUIT");
-                unsafe {
-                    PostQuitMessage(0);
-                }
-            }
-            Action::ToggleInfo(text, ax, ay) => {
-                let same = self
-                    .active_info
-                    .as_ref()
-                    .is_some_and(|(cur, _, _)| cur == &text);
-                if same {
-                    self.active_info = None;
-                } else {
-                    self.active_info = Some((text, ax, ay));
-                }
-                self.request_repaint();
-            }
-            Action::OpenCardMenu(path, ax, ay) => {
-                self.open_card_context_menu(path, ax, ay);
-            }
-            Action::OpenGroupMenu(ax, ay) => {
-                self.open_group_context_menu(ax, ay);
-            }
-            Action::CardMenuExec(cmd) => {
-                self.handle_card_menu_cmd(cmd);
-            }
-        }
-        None
-    }
-
-    fn handle_star_modal_action(&mut self, action: Action) {
-        let s = tr(self.lang);
-        let live_secs = self
-            .telemetry
-            .as_ref()
-            .map(|t| t.usage_seconds)
-            .unwrap_or(0);
-        match action {
-            Action::StarPromptAccept => {
-                open_github_star_page();
-                self.config.usage_seconds = self.config.usage_seconds.max(live_secs);
-                self.config.star_prompt_dismissed = true;
-                self.star_prompt_open = false;
-                self.star_modal_rect = None;
-                self.last_hover_idx = None;
-                self.save_and_reload(s.toast_star_thanks);
-            }
-            Action::StarPromptLater => {
-                self.config.snooze_star_prompt(live_secs);
-                self.star_prompt_open = false;
-                self.star_modal_rect = None;
-                self.last_hover_idx = None;
-                let _ = self.config.save();
-                self.send_ipc_async_and_refresh("RELOAD", false);
-                self.request_repaint();
-            }
-            Action::StarPromptDismiss => {
-                self.config.usage_seconds = self.config.usage_seconds.max(live_secs);
-                self.config.star_prompt_dismissed = true;
-                self.star_prompt_open = false;
-                self.star_modal_rect = None;
-                self.last_hover_idx = None;
-                let _ = self.config.save();
-                self.send_ipc_async_and_refresh("RELOAD", false);
-                self.request_repaint();
-            }
-            _ => {}
         }
     }
 
@@ -2135,6 +699,64 @@ impl SettingsApp {
         }
     }
 
+    fn ensure_ui_anim_timer(&mut self) {
+        if !self.anims.timer_active {
+            unsafe {
+                let _ = SetTimer(self.hwnd, TIMER_UI_ANIM, 16, None);
+            }
+            self.anims.timer_active = true;
+        }
+    }
+
+    fn tick_ui_animations(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        let mut active = false;
+        if let Some((_, _, started)) = self.anims.nav_pill {
+            if now.duration_since(started).as_secs_f32() * 1000.0 >= NAV_ANIM_MS {
+                self.anims.nav_pill = None;
+            } else {
+                active = true;
+            }
+        }
+        self.anims.toggles.retain(|_, (_, _, started)| {
+            now.duration_since(*started).as_secs_f32() * 1000.0 < TOGGLE_ANIM_MS
+        });
+        if !self.anims.toggles.is_empty() {
+            active = true;
+        }
+        if !active && self.anims.timer_active {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_UI_ANIM);
+            }
+            self.anims.timer_active = false;
+        }
+        active
+    }
+
+    fn current_nav_pill_y(&self, body_top: f32) -> Option<f32> {
+        let (from_y, to_y, started) = self.anims.nav_pill?;
+        let raw = (started.elapsed().as_secs_f32() * 1000.0 / NAV_ANIM_MS).clamp(0.0, 1.0);
+        let eased = widgets::ease_out_cubic(raw);
+        let y = from_y + (to_y - from_y) * eased;
+        Some(y.max(body_top))
+    }
+
+    fn start_toggle_anim(&mut self, id: u8, new_on: bool) {
+        let from = self
+            .toggle_anim_progress(id, !new_on)
+            .unwrap_or(if !new_on { 1.0 } else { 0.0 });
+        let to = if new_on { 1.0 } else { 0.0 };
+        self.anims.toggles
+            .insert(id, (from, to, std::time::Instant::now()));
+        self.ensure_ui_anim_timer();
+    }
+
+    fn toggle_anim_progress(&self, id: u8, _current_on: bool) -> Option<f32> {
+        let &(from, to, started) = self.anims.toggles.get(&id)?;
+        let raw = (started.elapsed().as_secs_f32() * 1000.0 / TOGGLE_ANIM_MS).clamp(0.0, 1.0);
+        Some(from + (to - from) * widgets::ease_out_cubic(raw))
+    }
+
     fn render(&mut self) {
         for img in self.thumbs.poll_ready() {
             self.renderer
@@ -2143,21 +765,33 @@ impl SettingsApp {
 
         let w = self.renderer.width_dip();
         let h = self.renderer.height_dip();
-        let body_top = 0.0f32;
+        let body_top = H_TITLEBAR;
         let body_bottom = (h - H_STATUS).max(body_top + 80.0);
         let body_h = body_bottom - body_top;
-        self.body_bounds = (body_top, body_bottom);
+        self.viewport.body_bounds = (body_top, body_bottom);
         let nav_w = compute_nav_width(w);
 
         self.hits.clear();
-        self.library_items.clear();
-        self.cover_preview = None;
-        self.cover_input_rect = None;
+        self.viewport.library_items.clear();
+        self.cover.preview = None;
+        self.cover.input_rect = None;
+        self.custom_theme.accent_rect = None;
+        self.custom_theme.surface_rect = None;
+        self.sliders.screensaver = None;
+        self.sliders.bitrate = None;
+        self.sliders.rgb = [None; 3];
         self.renderer.begin_frame();
-        self.renderer
-            .draw_ambient_flow_backdrop(w, h, nav_w, body_bottom, &self.palette);
+        self.renderer.draw_ambient_flow_backdrop(
+            w,
+            h,
+            nav_w,
+            body_top,
+            body_bottom,
+            &self.palette,
+        );
 
-        self.draw_nav_rail(nav_w, body_bottom);
+        self.draw_titlebar(w);
+        self.draw_nav_rail(nav_w, body_top, body_bottom);
         let shell_hit_count = self.hits.len();
 
         let clip = D2D_RECT_F {
@@ -2174,8 +808,8 @@ impl SettingsApp {
         }
 
         let (content_x, content_w) = compute_content_area(w, nav_w);
-        let y_start = body_top + PAGE_PAD_TOP - self.scroll_y;
-        let y_body = if self.optimizing {
+        let y_start = body_top + PAGE_PAD_TOP - self.viewport.scroll_y;
+        let y_body = if self.jobs.optimizing {
             self.draw_flow_progress_card(content_x, y_start, content_w)
         } else {
             y_start
@@ -2245,26 +879,26 @@ impl SettingsApp {
         );
 
         let total_h = (end_y - y_start) + 20.0;
-        self.max_scroll = (total_h - body_h).max(0.0);
+        self.viewport.max_scroll = (total_h - body_h).max(0.0);
         let mut scroll_clamped = false;
-        if self.scroll_y > self.max_scroll {
-            self.scroll_y = self.max_scroll;
+        if self.viewport.scroll_y > self.viewport.max_scroll {
+            self.viewport.scroll_y = self.viewport.max_scroll;
             scroll_clamped = true;
         }
 
-        if self.max_scroll > 4.0 {
+        if self.viewport.max_scroll > 4.0 {
             let track_top = body_top + 6.0;
             let track_h = (body_h - 12.0).max(24.0);
             let thumb_h = ((body_h / total_h) * track_h).clamp(28.0, track_h);
             let travel = (track_h - thumb_h).max(1.0);
-            let thumb_y = track_top + (self.scroll_y / self.max_scroll) * travel;
+            let thumb_y = track_top + (self.viewport.scroll_y / self.viewport.max_scroll) * travel;
             let track_rect = rect(w - 13.0, track_top, w - 1.0, track_top + track_h);
-            self.scrollbar = Some(ScrollbarGeom {
+            self.viewport.scrollbar = Some(ScrollbarGeom {
                 track_rect,
                 thumb_top: thumb_y,
                 thumb_h,
             });
-            let active = self.dragging_scrollbar || self.scrollbar_hovered;
+            let active = self.viewport.dragging_scrollbar || self.viewport.scrollbar_hovered;
             if active {
                 // Subtle Fluent hover trough
                 self.renderer.fill_round_rect(
@@ -2275,7 +909,7 @@ impl SettingsApp {
                 self.renderer.fill_round_rect(
                     rect(w - 9.0, thumb_y, w - 2.5, thumb_y + thumb_h),
                     3.25,
-                    if self.dragging_scrollbar {
+                    if self.viewport.dragging_scrollbar {
                         self.palette.accent
                     } else {
                         self.palette.text_secondary
@@ -2289,9 +923,9 @@ impl SettingsApp {
                 );
             }
         } else {
-            self.scrollbar = None;
-            self.dragging_scrollbar = false;
-            self.scrollbar_hovered = false;
+            self.viewport.scrollbar = None;
+            self.viewport.dragging_scrollbar = false;
+            self.viewport.scrollbar_hovered = false;
         }
 
         unsafe {
@@ -2343,12 +977,12 @@ impl SettingsApp {
                 }
             }
         }
-        let _ = self.config.save();
+        self.save_ui_config();
         self.send_ipc_async_and_refresh("RELOAD", false);
     }
 
     fn draw_wallpaper_drag_ghost(&self, win_w: f32, win_h: f32) {
-        let Some(ref drag) = self.drag_wallpaper else {
+        let Some(ref drag) = self.viewport.drag_wallpaper else {
             return;
         };
         if !drag.active {
@@ -2356,7 +990,7 @@ impl SettingsApp {
         }
         let p = self.palette;
         let gw = drag.item_w.min(win_w - 24.0).max(120.0);
-        let gh = drag.item_h.min(180.0).max(48.0);
+        let gh = drag.item_h.clamp(48.0, 180.0);
         let gx = (self.mouse_x - drag.grab_dx).clamp(8.0, (win_w - gw - 8.0).max(8.0));
         let gy = (self.mouse_y - drag.grab_dy).clamp(8.0, (win_h - gh - 8.0).max(8.0));
         let grc = rect(gx, gy, gx + gw, gy + gh);
@@ -2423,7 +1057,7 @@ impl SettingsApp {
             .stroke_round_rect(crc, 8.0, p.card_border, 1.0);
 
         let (frac, idx, total) = self
-            .optimize_progress
+            .jobs.optimize_progress
             .as_ref()
             .map(|pr| {
                 (
@@ -2436,9 +1070,9 @@ impl SettingsApp {
         let pct = (frac * 100.0).round().clamp(0.0, 100.0) as u32;
 
         let title = if total > 1 {
-            format!("{}  ({}/{})", self.optimize_label, idx, total)
+            format!("{}  ({}/{})", self.jobs.optimize_label, idx, total)
         } else {
-            self.optimize_label.clone()
+            self.jobs.optimize_label.clone()
         };
         self.renderer.draw_text(
             &title,
@@ -2461,22 +1095,94 @@ impl SettingsApp {
 
         let track = rect(x + 12.0, y + 24.0, x + w - 12.0, y + 40.0);
         self.renderer
-            .draw_flow_progress(track, frac, self.wave_phase, &p);
+            .draw_flow_progress(track, frac, self.jobs.wave_phase, &p);
 
         y + card_h + 8.0
     }
 
-    fn draw_nav_rail(&mut self, nav_w: f32, rail_bottom: f32) {
+    fn draw_titlebar(&mut self, w: f32) {
+        let p = self.palette;
+        let logo_rc = rect(12.0, 8.0, 28.0, 24.0);
+        if !self.renderer.draw_bitmap_fit(BRAND_ICON_KEY, logo_rc) {
+            self.renderer.fill_circle(20.0, 16.0, 6.0, p.accent);
+        }
+        let btn_total_w = CAPTION_BTN_W * 3.0;
+        self.renderer.draw_text(
+            "TinyFlow",
+            rect(34.0, 0.0, (w - btn_total_w - 8.0).max(60.0), H_TITLEBAR),
+            &self.renderer.font_small,
+            p.text_secondary,
+            false,
+            false,
+            true,
+        );
+
+        let zoomed = unsafe { IsZoomed(self.hwnd).as_bool() };
+        let btns = [
+            ("\u{E921}", false, Action::WindowMinimize),
+            (
+                if zoomed { "\u{E923}" } else { "\u{E922}" },
+                false,
+                Action::WindowToggleMaximize,
+            ),
+            ("\u{E8BB}", true, Action::WindowClose),
+        ];
+        for (idx, (glyph, is_close, act)) in btns.into_iter().enumerate() {
+            let bx = w - btn_total_w + idx as f32 * CAPTION_BTN_W;
+            let brc = rect(bx, 0.0, bx + CAPTION_BTN_W, H_TITLEBAR);
+            let hov = pt_in_rect(self.mouse_x, self.mouse_y, brc);
+            let pressed = self.mouse_down && hov;
+            let text_col = if is_close {
+                if pressed {
+                    self.renderer
+                        .fill_round_rect(brc, 0.0, rgba(196, 43, 28, 0.85));
+                    rgba(255, 255, 255, 0.92)
+                } else if hov {
+                    self.renderer
+                        .fill_round_rect(brc, 0.0, rgba(196, 43, 28, 1.0));
+                    rgba(255, 255, 255, 1.0)
+                } else {
+                    p.text_secondary
+                }
+            } else {
+                if pressed {
+                    self.renderer.fill_round_rect(brc, 0.0, p.nav_pressed);
+                } else if hov {
+                    self.renderer.fill_round_rect(brc, 0.0, p.nav_hover);
+                }
+                if hov {
+                    p.text_primary
+                } else {
+                    p.text_secondary
+                }
+            };
+            self.renderer.draw_text(
+                glyph,
+                brc,
+                &self.renderer.font_icon_caption,
+                text_col,
+                true,
+                false,
+                true,
+            );
+            self.hits.push(HitRegion {
+                rect: brc,
+                action: act,
+            });
+        }
+    }
+
+    fn draw_nav_rail(&mut self, nav_w: f32, body_top: f32, rail_bottom: f32) {
         let p = self.palette;
         let s = tr(self.lang);
         let expanded = nav_w >= NAV_W;
 
-        // 1. Brand area (56px)
+        // 1. Brand area (below integrated titlebar)
         if expanded {
             if p.ambient_waves {
                 self.renderer.fill_circle(
                     28.0,
-                    26.0,
+                    body_top + 22.0,
                     15.0,
                     D2D1_COLOR_F {
                         a: if p.dark { 0.14 } else { 0.10 },
@@ -2484,13 +1190,13 @@ impl SettingsApp {
                     },
                 );
             }
-            let logo_rc = rect(16.0, 14.0, 40.0, 38.0);
+            let logo_rc = rect(16.0, body_top + 10.0, 40.0, body_top + 34.0);
             if !self.renderer.draw_bitmap_fit(BRAND_ICON_KEY, logo_rc) {
-                self.renderer.fill_circle(28.0, 26.0, 7.0, p.accent);
+                self.renderer.fill_circle(28.0, body_top + 22.0, 7.0, p.accent);
             }
             self.renderer.draw_text(
                 "TinyFlow",
-                rect(48.0, 9.0, nav_w - 10.0, 29.0),
+                rect(48.0, body_top + 5.0, nav_w - 10.0, body_top + 25.0),
                 &self.renderer.font_title,
                 p.text_primary,
                 false,
@@ -2498,23 +1204,35 @@ impl SettingsApp {
                 true,
             );
             let ver_lbl = format!("v{}", APP_VERSION);
-            let ver_w = (estimate_text_width_dip(&ver_lbl) + 12.0).clamp(46.0, nav_w - 58.0);
-            let ver_rc = rect(48.0, 31.0, 48.0 + ver_w, 48.0);
-            self.renderer.fill_round_rect(ver_rc, R_INNER, p.mint_soft);
-            self.renderer.draw_text(
-                &ver_lbl,
-                ver_rc,
-                &self.renderer.font_caption,
-                p.mint_text,
-                true,
-                false,
-                true,
-            );
+            if p.ambient_waves {
+                let ver_w = (estimate_text_width_dip(&ver_lbl) + 12.0).clamp(46.0, nav_w - 58.0);
+                let ver_rc = rect(48.0, body_top + 27.0, 48.0 + ver_w, body_top + 44.0);
+                self.renderer.fill_round_rect(ver_rc, R_INNER, p.mint_soft);
+                self.renderer.draw_text(
+                    &ver_lbl,
+                    ver_rc,
+                    &self.renderer.font_caption,
+                    p.mint_text,
+                    true,
+                    false,
+                    true,
+                );
+            } else {
+                self.renderer.draw_text_tabular(
+                    &ver_lbl,
+                    rect(48.0, body_top + 26.0, nav_w - 10.0, body_top + 42.0),
+                    &self.renderer.font_small,
+                    p.text_tertiary,
+                    false,
+                    false,
+                    true,
+                );
+            }
         } else {
             let cx = nav_w * 0.5;
-            let logo_rc = rect(cx - 12.0, 16.0, cx + 12.0, 40.0);
+            let logo_rc = rect(cx - 12.0, body_top + 12.0, cx + 12.0, body_top + 36.0);
             if !self.renderer.draw_bitmap_fit(BRAND_ICON_KEY, logo_rc) {
-                self.renderer.fill_circle(cx, 28.0, 7.0, p.accent);
+                self.renderer.fill_circle(cx, body_top + 24.0, 7.0, p.accent);
             }
         }
 
@@ -2525,26 +1243,44 @@ impl SettingsApp {
             (Tab::Power, "\u{E945}", s.tab_power),
             (Tab::System, "\u{E713}", s.tab_system),
         ];
-        let mut ny = 64.0f32;
+        let mut ny = nav_tab_item_y(body_top, Tab::Wallpapers);
+        let animated_pill_y = self.current_nav_pill_y(body_top);
         for (tab, glyph, label) in nav_items {
             let item_rc = rect(SP_2, ny, nav_w - SP_2, ny + NAV_ITEM_H);
             let active = self.tab == tab;
             let hov = pt_in_rect(self.mouse_x, self.mouse_y, item_rc);
+            let pressed = self.mouse_down && hov;
 
             if active {
-                let sel_bg = D2D1_COLOR_F {
-                    a: (p.nav_hover.a * 1.6).clamp(0.08, 0.28),
-                    ..p.nav_hover
+                let sel_bg = if pressed {
+                    p.nav_pressed
+                } else if p.ambient_waves {
+                    D2D1_COLOR_F {
+                        a: (p.nav_hover.a * 1.6).clamp(0.08, 0.28),
+                        ..p.nav_hover
+                    }
+                } else {
+                    p.nav_hover
                 };
                 self.renderer.fill_round_rect(item_rc, R_CTRL, sel_bg);
-                let cy = (item_rc.top + item_rc.bottom) * 0.5;
-                self.renderer.fill_round_rect_gradient(
-                    rect(item_rc.left + 2.0, cy - 8.0, item_rc.left + 5.0, cy + 8.0),
-                    1.5,
-                    p.accent_start,
-                    p.accent_mid,
-                    p.accent_end,
-                );
+                if animated_pill_y.is_none() {
+                    let cy = (item_rc.top + item_rc.bottom) * 0.5;
+                    let pill_rc =
+                        rect(item_rc.left + 2.0, cy - 8.0, item_rc.left + 5.0, cy + 8.0);
+                    if p.ambient_waves {
+                        self.renderer.fill_round_rect_gradient(
+                            pill_rc,
+                            1.5,
+                            p.accent_start,
+                            p.accent_mid,
+                            p.accent_end,
+                        );
+                    } else {
+                        self.renderer.fill_round_rect(pill_rc, 1.5, p.accent);
+                    }
+                }
+            } else if pressed {
+                self.renderer.fill_round_rect(item_rc, R_CTRL, p.nav_pressed);
             } else if hov {
                 self.renderer.fill_round_rect(item_rc, R_CTRL, p.nav_hover);
             }
@@ -2591,6 +1327,21 @@ impl SettingsApp {
             });
             ny += NAV_ITEM_H + SP_1;
         }
+        if let Some(anim_y) = animated_pill_y {
+            let cy = anim_y + NAV_ITEM_H * 0.5;
+            let pill_rc = rect(SP_2 + 2.0, cy - 8.0, SP_2 + 5.0, cy + 8.0);
+            if p.ambient_waves {
+                self.renderer.fill_round_rect_gradient(
+                    pill_rc,
+                    1.5,
+                    p.accent_start,
+                    p.accent_mid,
+                    p.accent_end,
+                );
+            } else {
+                self.renderer.fill_round_rect(pill_rc, 1.5, p.accent);
+            }
+        }
 
         // 3. Bottom Engine Card
         if expanded {
@@ -2610,12 +1361,14 @@ impl SettingsApp {
                     ("Idle", "—".to_string())
                 };
                 let dot_col = state_color(&p, st);
-                self.renderer.fill_circle(
-                    cx + 5.0,
-                    card_rc.top + 19.0,
-                    6.0,
-                    D2D1_COLOR_F { a: 0.22, ..dot_col },
-                );
+                if p.ambient_waves {
+                    self.renderer.fill_circle(
+                        cx + 5.0,
+                        card_rc.top + 19.0,
+                        6.0,
+                        D2D1_COLOR_F { a: 0.22, ..dot_col },
+                    );
+                }
                 self.renderer.fill_circle(cx + 5.0, card_rc.top + 19.0, 3.5, dot_col);
                 self.renderer.draw_text(
                     localized_engine_state(self.lang, st),
@@ -2626,7 +1379,7 @@ impl SettingsApp {
                     false,
                     true,
                 );
-                self.renderer.draw_text(
+                self.renderer.draw_text_tabular(
                     &res_fps,
                     rect(cx, card_rc.top + 30.0, cr, card_rc.top + 48.0),
                     &self.renderer.font_small,
@@ -2733,7 +1486,7 @@ impl SettingsApp {
         primary: Option<(&str, &str, ButtonKind, Action)>,
     ) -> f32 {
         let p = self.palette;
-        let hdr_h = 36.0;
+        let hdr_h = 40.0;
         let btn_w = primary
             .as_ref()
             .map(|(_, lbl, _, _)| (estimate_text_width_dip(lbl) + 42.0).clamp(108.0, 190.0))
@@ -2753,3280 +1506,13 @@ impl SettingsApp {
             true,
         );
         if let Some((icon, lbl, kind, act)) = primary {
-            let brc = rect(x + w - btn_w, y + 3.0, x + w, y + 3.0 + H_CTRL);
+            let by = y + (hdr_h - H_CTRL) * 0.5;
+            let brc = rect(x + w - btn_w, by, x + w, by + H_CTRL);
             self.draw_button_v2(brc, Some(icon), lbl, kind, act);
         }
-        y + hdr_h + SP_4
+        y + hdr_h + SP_3
     }
 
-    fn draw_wallpapers_page(&mut self, x: f32, mut y: f32, w: f32) -> f32 {
-        let p = self.palette;
-        let s = tr(self.lang);
-        let active_path = self.active_video_for_selected().to_string();
-        let lib = self.config.library.clone();
-        let families = crate::player::transcode::fold_library_families(&lib, &active_path);
-
-        // Subtitle: folded wallpaper count + optional Clean Missing button
-        if !families.is_empty() {
-            let count_lbl = s
-                .lbl_library_count
-                .replace("{n}", &families.len().to_string());
-            let missing_n = self.missing_paths.len();
-            if missing_n > 0 {
-                let clean_lbl = format!("{} ({})", s.btn_clean_missing, missing_n);
-                let clean_w = (estimate_text_width_dip(&clean_lbl) + 24.0).clamp(112.0, 190.0);
-                self.renderer.draw_text(
-                    &count_lbl,
-                    rect(x, y - 8.0, x + w - clean_w - SP_2, y + 18.0),
-                    &self.renderer.font_small,
-                    p.text_secondary,
-                    false,
-                    false,
-                    true,
-                );
-                self.draw_button_v2(
-                    rect(x + w - clean_w, y - 10.0, x + w, y + 20.0),
-                    None,
-                    &clean_lbl,
-                    ButtonKind::Secondary,
-                    Action::CleanMissingVideos,
-                );
-                y += 26.0;
-            } else {
-                self.renderer.draw_text(
-                    &count_lbl,
-                    rect(x, y - 8.0, x + w, y + 14.0),
-                    &self.renderer.font_small,
-                    p.text_secondary,
-                    false,
-                    false,
-                    true,
-                );
-                y += 20.0;
-            }
-        }
-
-        // InfoBars: portable install, engine offline, oversize MP4 compression
-        let show_install_banner = !self.config.dismiss_install_banner
-            && matches!(
-                self.install_status,
-                InstallStatus::PortableInDownloads | InstallStatus::Portable
-            );
-        if show_install_banner {
-            let tip = if self.install_status == InstallStatus::PortableInDownloads {
-                s.banner_downloads
-            } else {
-                s.banner_portable
-            };
-            y = self.draw_info_bar(
-                x,
-                y,
-                w,
-                InfoBarKind::Info,
-                tip,
-                Some((s.btn_quick_install, Action::InstallToMachine)),
-                Some(Action::DismissInstallBanner),
-            ) + SP_2;
-        }
-
-        if self.telemetry.is_none() {
-            y = self.draw_info_bar(
-                x,
-                y,
-                w,
-                InfoBarKind::Warn,
-                s.daemon_offline_short,
-                Some((s.btn_start_engine, Action::StartDaemon)),
-                None,
-            ) + SP_2;
-        }
-
-        if let Some(prompt) = self.oversize_prompt.clone() {
-            let target_tag = if self.config.import_resolution == ImportResolution::Original {
-                "2K"
-            } else {
-                match self.config.import_resolution {
-                    ImportResolution::P720 => "720p",
-                    ImportResolution::P1080 => "1080p",
-                    ImportResolution::P1440 => "2K",
-                    ImportResolution::Original => "2K",
-                }
-            };
-            let msg = format!(
-                "{} ({}×{} · {:.0}MB) · {} [{}]",
-                s.banner_oversize_prefix,
-                prompt.info.width,
-                prompt.info.height,
-                prompt.info.size_mb,
-                s.banner_oversize_suffix,
-                target_tag,
-            );
-            y = self.draw_info_bar(
-                x,
-                y,
-                w,
-                InfoBarKind::Warn,
-                &msg,
-                Some((
-                    if self.optimizing { "..." } else { s.btn_make_compressed },
-                    Action::ConfirmCompressPrompt,
-                )),
-                Some(Action::DismissCompressPrompt),
-            ) + SP_2;
-        }
-
-        // Video Groups chip row
-        let show_groups = !lib.is_empty() || !self.config.groups.is_empty();
-        let has_active_group = show_groups
-            && !self.config.active_group.is_empty()
-            && self.config.active_group_ref().is_some();
-
-        if show_groups {
-            let group_lbl_w = estimate_text_width_dip(s.lbl_group_bar).clamp(48.0, 96.0);
-            let chip_start_x = x + group_lbl_w + SP_3;
-            let chip_max_x = x + w;
-            let chip_h = 28.0f32;
-            let chip_gap_x = SP_2;
-            let chip_gap_y = 6.0f32;
-
-            let mut chip_items: Vec<(String, Action, bool, bool)> = Vec::new();
-            chip_items.push((
-                s.lbl_group_single.to_string(),
-                Action::SelectGroup(String::new()),
-                !has_active_group,
-                false,
-            ));
-            for g in &self.config.groups {
-                chip_items.push((
-                    format!("{} ({})", g.name, g.videos.len()),
-                    Action::SelectGroup(g.name.clone()),
-                    has_active_group && self.config.active_group == g.name,
-                    false,
-                ));
-            }
-            chip_items.push((
-                s.btn_group_new.to_string(),
-                Action::CreateGroup,
-                false,
-                true,
-            ));
-
-            self.renderer.draw_text(
-                s.lbl_group_bar,
-                rect(x, y, x + group_lbl_w, y + chip_h),
-                &self.renderer.font_body_semi,
-                p.text_primary,
-                false,
-                false,
-                true,
-            );
-
-            let mut cx_chip = chip_start_x;
-            let mut cy_chip = y;
-            for (lbl, act, is_sel, is_new) in chip_items {
-                let cw = if is_new {
-                    let clean = strip_legacy_icon_prefix(&lbl);
-                    (estimate_text_width_dip(clean) + 34.0).clamp(76.0, 176.0)
-                } else {
-                    (estimate_text_width_dip(&lbl) + 24.0).clamp(56.0, 176.0)
-                };
-                if cx_chip > chip_start_x && cx_chip + cw > chip_max_x {
-                    cx_chip = chip_start_x;
-                    cy_chip += chip_h + chip_gap_y;
-                }
-                let brc = rect(cx_chip, cy_chip, cx_chip + cw, cy_chip + chip_h);
-                self.draw_chip(brc, &lbl, is_sel, is_new, act);
-                cx_chip += cw + chip_gap_x;
-            }
-            y = cy_chip + chip_h + SP_3;
-        }
-
-        // Group Toolbar Card (only when a named group is active)
-        if has_active_group {
-            let inner_x = x + SP_4;
-            let inner_w = (w - SP_4 * 2.0).max(200.0);
-
-            let order_opts = [
-                (s.opt_order_seq, PlaylistOrder::Sequential),
-                (s.opt_order_rand, PlaylistOrder::Random),
-            ];
-            let order_lbl_w = estimate_text_width_dip(s.lbl_playlist_order) + SP_2;
-            let order_seg_w = measure_segmented_width(&[s.opt_order_seq, s.opt_order_rand]);
-
-            let triggers = [
-                (s.opt_off, 0u32),
-                (s.opt_on_video_end, PLAYLIST_ON_VIDEO_END),
-                ("5m", 5u32),
-                ("15m", 15u32),
-                ("30m", 30u32),
-                ("60m", 60u32),
-                (s.opt_on_boot, PLAYLIST_ON_BOOT),
-            ];
-            let trig_lbl_w = estimate_text_width_dip(s.lbl_group_trigger) + 28.0;
-            let trig_seg_w = measure_segmented_width(&[
-                s.opt_off,
-                s.opt_on_video_end,
-                "5m",
-                "15m",
-                "30m",
-                "60m",
-                s.opt_on_boot,
-            ]);
-
-            let row1_inline = order_lbl_w + order_seg_w + SP_4 + trig_lbl_w + trig_seg_w <= inner_w;
-            let trig_fits_with_lbl = trig_lbl_w + trig_seg_w <= inner_w;
-            let row1_h = if row1_inline {
-                H_ROW
-            } else if trig_fits_with_lbl {
-                38.0 + 38.0 + SP_1
-            } else {
-                38.0 + 24.0 + H_CTRL + SP_2
-            };
-            let edit_hint_h = if self.editing_group { 26.0 } else { 0.0 };
-            let row2_h = 44.0f32;
-            let row3_h = 34.0f32;
-            let card_h = edit_hint_h + row1_h + row2_h + row3_h;
-            let card_rc = rect(x, y, x + w, y + card_h);
-            self.draw_card(card_rc);
-            if self.editing_group {
-                self.renderer
-                    .stroke_round_rect(card_rc, R_CARD, p.accent, 1.5);
-            }
-
-            let mut cy = y;
-            if self.editing_group {
-                self.renderer.draw_text(
-                    s.tip_group_pick_order,
-                    rect(inner_x, cy + 4.0, inner_x + inner_w, cy + edit_hint_h),
-                    &self.renderer.font_small,
-                    p.accent,
-                    false,
-                    false,
-                    true,
-                );
-                cy += edit_hint_h;
-                self.draw_row_divider(x, cy, w);
-            }
-
-            let group_videos = self
-                .config
-                .active_group_ref()
-                .map(|g| g.videos.clone())
-                .unwrap_or_default();
-            let strip_text = if group_videos.is_empty() {
-                s.tip_group_pick_order.to_string()
-            } else {
-                let parts: Vec<String> = group_videos
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, vp)| {
-                        let name = Path::new(vp)
-                            .file_stem()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or(vp);
-                        format!("#{} {}", idx + 1, name)
-                    })
-                    .collect();
-                let prefix = if self.config.playlist_order == PlaylistOrder::Random {
-                    format!("🎲 {}", s.lbl_group_seq_prefix)
-                } else {
-                    s.lbl_group_seq_prefix.to_string()
-                };
-                format!("{}{}", prefix, parts.join("  →  "))
-            };
-
-            // Row 1: Order + Schedule segmented controls
-            if row1_inline {
-                let r1_cy = cy + H_ROW * 0.5;
-                self.renderer.draw_text(
-                    s.lbl_playlist_order,
-                    rect(inner_x, cy, inner_x + order_lbl_w, cy + H_ROW),
-                    &self.renderer.font_small,
-                    p.text_secondary,
-                    false,
-                    false,
-                    true,
-                );
-                self.draw_segmented(
-                    inner_x + order_lbl_w + order_seg_w,
-                    r1_cy,
-                    &order_opts,
-                    self.config.playlist_order,
-                    Action::SetPlaylistOrder,
-                );
-
-                let trig_lbl_x = inner_x + inner_w - trig_seg_w - trig_lbl_w;
-                self.renderer.draw_text(
-                    s.lbl_group_trigger,
-                    rect(trig_lbl_x, cy, trig_lbl_x + trig_lbl_w - 24.0, cy + H_ROW),
-                    &self.renderer.font_small,
-                    p.text_secondary,
-                    false,
-                    false,
-                    true,
-                );
-                let info_cx = trig_lbl_x + estimate_text_width_dip(s.lbl_group_trigger) + 12.0;
-                self.draw_info_button(info_cx, r1_cy, &strip_text);
-                self.draw_segmented(
-                    inner_x + inner_w,
-                    r1_cy,
-                    &triggers,
-                    self.config.playlist_interval_mins,
-                    Action::SetPlaylistInterval,
-                );
-            } else {
-                let r1a_cy = cy + 20.0;
-                self.renderer.draw_text(
-                    s.lbl_playlist_order,
-                    rect(inner_x, cy + 4.0, inner_x + order_lbl_w, cy + 36.0),
-                    &self.renderer.font_small,
-                    p.text_secondary,
-                    false,
-                    false,
-                    true,
-                );
-                self.draw_segmented(
-                    inner_x + inner_w,
-                    r1a_cy,
-                    &order_opts,
-                    self.config.playlist_order,
-                    Action::SetPlaylistOrder,
-                );
-
-                let r1b_y = cy + 38.0;
-                if trig_fits_with_lbl {
-                    let r1b_cy = r1b_y + 19.0;
-                    self.renderer.draw_text(
-                        s.lbl_group_trigger,
-                        rect(inner_x, r1b_y, inner_x + trig_lbl_w - 24.0, r1b_y + 38.0),
-                        &self.renderer.font_small,
-                        p.text_secondary,
-                        false,
-                        false,
-                        true,
-                    );
-                    let info_cx = inner_x + estimate_text_width_dip(s.lbl_group_trigger) + 12.0;
-                    self.draw_info_button(info_cx, r1b_cy, &strip_text);
-                    self.draw_segmented(
-                        inner_x + inner_w,
-                        r1b_cy,
-                        &triggers,
-                        self.config.playlist_interval_mins,
-                        Action::SetPlaylistInterval,
-                    );
-                } else {
-                    self.renderer.draw_text(
-                        s.lbl_group_trigger,
-                        rect(inner_x, r1b_y, inner_x + inner_w - 28.0, r1b_y + 22.0),
-                        &self.renderer.font_small,
-                        p.text_secondary,
-                        false,
-                        false,
-                        true,
-                    );
-                    let info_cx = (inner_x + estimate_text_width_dip(s.lbl_group_trigger) + 12.0)
-                        .min(inner_x + inner_w - 10.0);
-                    self.draw_info_button(info_cx, r1b_y + 11.0, &strip_text);
-                    let track_rc = rect(
-                        inner_x,
-                        r1b_y + 24.0,
-                        inner_x + inner_w,
-                        r1b_y + 24.0 + H_CTRL,
-                    );
-                    self.draw_segmented_equal(
-                        track_rc,
-                        &triggers,
-                        self.config.playlist_interval_mins,
-                        Action::SetPlaylistInterval,
-                    );
-                }
-            }
-            cy += row1_h;
-            self.draw_row_divider(x, cy, w);
-
-            // Row 2: [Play Group] [Next] [Edit Order / Done] ... [⋯]
-            let btn_top = cy + (row2_h - H_CTRL) * 0.5;
-            let btn_bot = btn_top + H_CTRL;
-            let mut bx = inner_x;
-
-            let play_clean = strip_legacy_icon_prefix(s.btn_group_play);
-            let play_w = (estimate_text_width_dip(play_clean) + 42.0).clamp(96.0, 148.0);
-            self.draw_button_v2(
-                rect(bx, btn_top, bx + play_w, btn_bot),
-                Some("\u{E768}"),
-                s.btn_group_play,
-                if self.editing_group {
-                    ButtonKind::Secondary
-                } else {
-                    ButtonKind::Primary
-                },
-                Action::PlayActiveGroup,
-            );
-            bx += play_w + SP_2;
-
-            let next_w = (estimate_text_width_dip(s.btn_next_now) + 28.0).clamp(78.0, 126.0);
-            self.draw_button_v2(
-                rect(bx, btn_top, bx + next_w, btn_bot),
-                None,
-                s.btn_next_now,
-                ButtonKind::Secondary,
-                Action::NextInGroup,
-            );
-            bx += next_w + SP_2;
-
-            let (edit_icon, edit_lbl, edit_kind) = if self.editing_group {
-                ("\u{E73E}", s.btn_group_done, ButtonKind::Primary)
-            } else {
-                ("\u{E70F}", s.btn_group_edit, ButtonKind::Secondary)
-            };
-            let edit_clean = strip_legacy_icon_prefix(edit_lbl);
-            let edit_w = (estimate_text_width_dip(edit_clean) + 42.0).clamp(96.0, 152.0);
-            self.draw_button_v2(
-                rect(bx, btn_top, bx + edit_w, btn_bot),
-                Some(edit_icon),
-                edit_lbl,
-                edit_kind,
-                Action::ToggleGroupEditMode,
-            );
-
-            let more_rc = rect(inner_x + inner_w - 32.0, btn_top - 1.0, inner_x + inner_w, btn_top + 31.0);
-            self.draw_icon_button(
-                more_rc,
-                "\u{E712}",
-                false,
-                Action::OpenGroupMenu(more_rc.right, more_rc.bottom + 2.0),
-            );
-            cy += row2_h;
-            self.draw_row_divider(x, cy, w);
-
-            // Row 3: single-line sequence summary + `i` popover trigger
-            self.renderer.draw_text(
-                &strip_text,
-                rect(inner_x, cy, inner_x + inner_w - 28.0, cy + row3_h),
-                &self.renderer.font_small,
-                p.text_secondary,
-                false,
-                false,
-                true,
-            );
-            self.draw_info_button(inner_x + inner_w - 10.0, cy + row3_h * 0.5, &strip_text);
-            y += card_h + SP_4;
-        }
-
-        // Empty-library onboarding or grid/list
-        if lib.is_empty() {
-            let card = rect(x, y, x + w, y + 220.0);
-            self.draw_card(card);
-            self.renderer.draw_text(
-                s.onboard_title,
-                rect(x + SP_5, y + 20.0, x + w - SP_5, y + 46.0),
-                &self.renderer.font_title,
-                p.text_primary,
-                true,
-                false,
-                true,
-            );
-            self.renderer.draw_text(
-                s.onboard_subtitle,
-                rect(x + SP_5, y + 48.0, x + w - SP_5, y + 70.0),
-                &self.renderer.font_body,
-                p.text_secondary,
-                true,
-                false,
-                true,
-            );
-
-            let steps = [
-                (s.onboard_step1_t, s.onboard_step1_d),
-                (s.onboard_step2_t, s.onboard_step2_d),
-                (s.onboard_step3_t, s.onboard_step3_d),
-            ];
-            let sg = SP_3;
-            let sw = (w - SP_5 * 2.0 - sg * 2.0) / 3.0;
-            for (i, (st, sd)) in steps.iter().enumerate() {
-                let sx = x + SP_5 + i as f32 * (sw + sg);
-                let src = rect(sx, y + 84.0, sx + sw, y + 146.0);
-                self.renderer.fill_round_rect(src, R_CARD, p.control_bg);
-                self.renderer.draw_text(
-                    st,
-                    rect(sx + 10.0, y + 92.0, sx + sw - 10.0, y + 116.0),
-                    &self.renderer.font_body_semi,
-                    p.text_primary,
-                    true,
-                    false,
-                    true,
-                );
-                self.renderer.draw_text(
-                    sd,
-                    rect(sx + 10.0, y + 118.0, sx + sw - 10.0, y + 140.0),
-                    &self.renderer.font_small,
-                    p.text_secondary,
-                    true,
-                    false,
-                    true,
-                );
-            }
-
-            let cta_w = 196.0;
-            self.draw_button_v2(
-                rect(
-                    x + (w - cta_w) * 0.5,
-                    y + 166.0,
-                    x + (w + cta_w) * 0.5,
-                    y + 166.0 + H_CTRL,
-                ),
-                Some("\u{E710}"),
-                s.btn_pick_first,
-                ButtonKind::Primary,
-                Action::ImportVideo,
-            );
-            y += 232.0;
-        } else if self.config.ui_layout == UiLayout::List {
-            y = self.draw_wallpapers_list(x, y, w, &families);
-        } else {
-            y = self.draw_wallpapers_grid(x, y, w, &families);
-        }
-
-        y
-    }
-
-    fn format_family_variant_badge(
-        &self,
-        fam: &crate::player::transcode::WallpaperFamily,
-    ) -> Option<String> {
-        use crate::player::transcode::CopyVariantKind;
-        let s = tr(self.lang);
-        let derived_n = fam.derived_count();
-        if fam.active_kind.is_derived() {
-            let tag = match fam.active_kind {
-                CopyVariantKind::OrigLowVram => s.ctx_variant_orig,
-                CopyVariantKind::LegacyCopy => s.badge_copy,
-                other => other.short_tag(),
-            };
-            let extra = fam.members.len().saturating_sub(1);
-            if extra > 0 {
-                Some(format!("{} · +{}", tag, extra))
-            } else {
-                Some(tag.to_string())
-            }
-        } else if derived_n > 0 {
-            Some(format!("+{} {}", derived_n, s.badge_copy))
-        } else {
-            None
-        }
-    }
-
-    fn draw_wallpapers_list(
-        &mut self,
-        x: f32,
-        y: f32,
-        w: f32,
-        families: &[crate::player::transcode::WallpaperFamily],
-    ) -> f32 {
-        let p = self.palette;
-        let s = tr(self.lang);
-        const ROW_H: f32 = 64.0;
-        const THUMB_W: f32 = 96.0;
-        const THUMB_H: f32 = 54.0;
-
-        let list_h = (families.len() as f32 * ROW_H).max(ROW_H);
-        let list_rc = rect(x, y, x + w, y + list_h);
-        self.draw_card(list_rc);
-
-        let (vp_top, vp_bottom) = self.body_bounds;
-        let has_active_group =
-            !self.config.active_group.is_empty() && self.config.active_group_ref().is_some();
-
-        let drag_active = self
-            .drag_wallpaper
-            .as_ref()
-            .filter(|d| d.active)
-            .map(|d| (d.source_idx, d.target_idx));
-
-        for (i, fam) in families.iter().enumerate() {
-            let ry = y + i as f32 * ROW_H;
-            if ry + ROW_H < vp_top - 4.0 || ry > vp_bottom + 4.0 {
-                continue;
-            }
-            if i > 0 {
-                self.draw_row_divider(x, ry, w);
-            }
-
-            let path = &fam.active_path;
-            let disp_path = &fam.display_path;
-            let row_rc = rect(x + 4.0, ry + 3.0, x + w - 4.0, ry + ROW_H - 3.0);
-            self.library_items.push(LibraryItemGeom {
-                index: i,
-                path: disp_path.clone(),
-                rect: row_rc,
-            });
-            let is_drag_src = drag_active.is_some_and(|(src, _)| src == i);
-            let is_active = fam.is_active;
-            let group_match = if has_active_group {
-                fam.members
-                    .iter()
-                    .find_map(|(_, mp)| {
-                        self.config
-                            .active_group_video_order(mp)
-                            .map(|ord| (ord, mp.clone()))
-                    })
-            } else {
-                None
-            };
-            let group_order = group_match.as_ref().map(|(ord, _)| *ord);
-            let group_toggle_path = group_match
-                .map(|(_, mp)| mp)
-                .unwrap_or_else(|| path.clone());
-            let is_missing = fam
-                .members
-                .iter()
-                .all(|(_, mp)| self.missing_paths.contains(mp));
-            let in_vp = self.mouse_y >= vp_top && self.mouse_y <= vp_bottom;
-            let hovered = drag_active.is_none()
-                && self.card_menu.is_none()
-                && in_vp
-                && pt_in_rect(self.mouse_x, self.mouse_y, row_rc);
-
-            if is_drag_src {
-                self.renderer.fill_round_rect(
-                    row_rc,
-                    R_CTRL,
-                    rgba(148, 163, 184, if p.dark { 0.14 } else { 0.18 }),
-                );
-                self.renderer
-                    .stroke_round_rect(row_rc, R_CTRL, p.accent, 1.5);
-            } else if is_missing {
-                self.renderer.fill_round_rect(
-                    row_rc,
-                    R_CTRL,
-                    rgba(220, 38, 38, if p.dark { 0.13 } else { 0.08 }),
-                );
-            } else if is_active {
-                self.renderer.fill_round_rect(
-                    row_rc,
-                    R_CTRL,
-                    D2D1_COLOR_F {
-                        a: if p.dark { 0.14 } else { 0.10 },
-                        ..p.accent
-                    },
-                );
-                self.renderer.fill_round_rect_gradient(
-                    rect(x + 6.0, ry + 14.0, x + 9.0, ry + ROW_H - 14.0),
-                    1.5,
-                    p.accent_start,
-                    p.accent_mid,
-                    p.accent_end,
-                );
-            } else if hovered {
-                self.renderer.fill_round_rect(row_rc, R_CTRL, p.nav_hover);
-            }
-
-            let thumb_x = x + SP_4;
-            let thumb_y = ry + (ROW_H - THUMB_H) * 0.5;
-            let thumb_rc = rect(thumb_x, thumb_y, thumb_x + THUMB_W, thumb_y + THUMB_H);
-            if is_missing {
-                self.renderer.fill_round_rect(
-                    thumb_rc,
-                    R_CTRL,
-                    rgba(220, 38, 38, if p.dark { 0.22 } else { 0.14 }),
-                );
-                self.renderer.draw_text(
-                    "!",
-                    thumb_rc,
-                    &self.renderer.font_title,
-                    p.danger,
-                    true,
-                    false,
-                    true,
-                );
-            } else if !self
-                .renderer
-                .draw_thumbnail_rounded(disp_path, thumb_rc, R_CTRL, false, false)
-                && !self
-                    .renderer
-                    .draw_thumbnail_rounded(path, thumb_rc, R_CTRL, false, false)
-            {
-                self.renderer.fill_round_rect(thumb_rc, R_CTRL, p.control_bg);
-                self.renderer.draw_text(
-                    s.loading_thumb,
-                    thumb_rc,
-                    &self.renderer.font_caption,
-                    p.text_secondary,
-                    true,
-                    false,
-                    true,
-                );
-            }
-            self.renderer.stroke_round_rect(
-                thumb_rc,
-                R_CTRL,
-                if is_missing {
-                    p.danger
-                } else if is_active {
-                    p.accent
-                } else if group_order.is_some() {
-                    p.mint_border
-                } else {
-                    p.control_border
-                },
-                if is_active || group_order.is_some() || is_missing {
-                    1.5
-                } else {
-                    0.8
-                },
-            );
-
-            self.hits.push(HitRegion {
-                rect: row_rc,
-                action: if self.editing_group && has_active_group {
-                    Action::ToggleVideoInActiveGroup(group_toggle_path.clone())
-                } else {
-                    Action::ApplyVideo(path.clone())
-                },
-            });
-
-            let mut right_cursor = x + w - SP_3;
-            if is_missing {
-                let del_rc = rect(right_cursor - 28.0, ry + 18.0, right_cursor, ry + 46.0);
-                self.draw_icon_button(
-                    del_rc,
-                    "\u{E711}",
-                    true,
-                    Action::RemoveLibraryVideo(disp_path.clone()),
-                );
-                right_cursor -= 34.0;
-            } else {
-                let more_rc = rect(right_cursor - 28.0, ry + 18.0, right_cursor, ry + 46.0);
-                if hovered || pt_in_rect(self.mouse_x, self.mouse_y, more_rc) {
-                    self.draw_icon_button(
-                        more_rc,
-                        "\u{E712}",
-                        false,
-                        Action::OpenCardMenu(path.clone(), more_rc.right, more_rc.bottom + 2.0),
-                    );
-                } else {
-                    self.renderer.draw_text(
-                        "\u{E712}",
-                        more_rc,
-                        &self.renderer.font_icon,
-                        p.text_secondary,
-                        true,
-                        false,
-                        true,
-                    );
-                    self.hits.push(HitRegion {
-                        rect: more_rc,
-                        action: Action::OpenCardMenu(
-                            path.clone(),
-                            more_rc.right,
-                            more_rc.bottom + 2.0,
-                        ),
-                    });
-                }
-                right_cursor -= 34.0;
-            }
-
-            if has_active_group && !is_missing {
-                let grp_w = 56.0;
-                let grp_rc = rect(right_cursor - grp_w, ry + 20.0, right_cursor, ry + 44.0);
-                let grp_hov = self.card_menu.is_none()
-                    && in_vp
-                    && pt_in_rect(self.mouse_x, self.mouse_y, grp_rc);
-                if let Some(ord) = group_order {
-                    let lbl = format!("✓ #{}", ord);
-                    self.renderer.fill_round_rect(
-                        grp_rc,
-                        R_INNER,
-                        if grp_hov { p.accent } else { p.mint_start },
-                    );
-                    self.renderer.draw_text(
-                        &lbl,
-                        grp_rc,
-                        &self.renderer.font_caption,
-                        p.mint_on_fill,
-                        true,
-                        false,
-                        true,
-                    );
-                    self.hits.push(HitRegion {
-                        rect: grp_rc,
-                        action: Action::ToggleVideoInActiveGroup(group_toggle_path.clone()),
-                    });
-                    right_cursor -= grp_w + SP_2;
-                } else if self.editing_group || hovered || grp_hov {
-                    if grp_hov {
-                        self.renderer.fill_round_rect(grp_rc, R_INNER, p.accent);
-                    } else {
-                        self.renderer.fill_round_rect(grp_rc, R_INNER, p.control_bg);
-                        self.renderer
-                            .stroke_round_rect(grp_rc, R_INNER, p.control_border, 0.9);
-                    }
-                    self.renderer.draw_text(
-                        s.btn_group_pick,
-                        grp_rc,
-                        &self.renderer.font_caption,
-                        if grp_hov { p.accent_text } else { p.text_primary },
-                        true,
-                        false,
-                        true,
-                    );
-                    self.hits.push(HitRegion {
-                        rect: grp_rc,
-                        action: Action::ToggleVideoInActiveGroup(group_toggle_path.clone()),
-                    });
-                    right_cursor -= grp_w + SP_2;
-                }
-            }
-
-            if is_active && !is_missing {
-                let act_w = (estimate_text_width_dip(s.badge_active) + 14.0).clamp(48.0, 70.0);
-                let act_rc = rect(right_cursor - act_w, ry + 20.0, right_cursor, ry + 44.0);
-                self.renderer.fill_round_rect(act_rc, R_INNER, p.accent);
-                self.renderer.draw_text(
-                    s.badge_active,
-                    act_rc,
-                    &self.renderer.font_caption,
-                    p.accent_text,
-                    true,
-                    false,
-                    true,
-                );
-                right_cursor -= act_w + SP_2;
-            }
-
-            if !is_missing {
-                if let Some(variant_badge) = self.format_family_variant_badge(fam) {
-                    let copy_w = (estimate_text_width_dip(&variant_badge) + 14.0).clamp(42.0, 118.0);
-                    let copy_rc = rect(right_cursor - copy_w, ry + 20.0, right_cursor, ry + 44.0);
-                    self.renderer.fill_round_rect(copy_rc, R_INNER, p.mint_soft);
-                    self.renderer
-                        .stroke_round_rect(copy_rc, R_INNER, p.accent, 0.85);
-                    self.renderer.draw_text(
-                        &variant_badge,
-                        copy_rc,
-                        &self.renderer.font_caption,
-                        p.accent,
-                        true,
-                        false,
-                        true,
-                    );
-                    right_cursor -= copy_w + SP_2;
-                }
-            }
-
-            let text_l = thumb_rc.right + SP_3;
-            let text_r = (right_cursor - SP_2).max(text_l + 60.0);
-            let title = Path::new(disp_path)
-                .file_stem()
-                .and_then(|n| n.to_str())
-                .filter(|n| !n.is_empty())
-                .unwrap_or(disp_path);
-            self.renderer.draw_text(
-                title,
-                rect(text_l, ry + 11.0, text_r, ry + 32.0),
-                &self.renderer.font_body_semi,
-                if is_missing { p.danger } else { p.text_primary },
-                false,
-                false,
-                true,
-            );
-
-            let subtitle = if is_missing {
-                format!("{}  ·  {}", s.badge_missing, disp_path)
-            } else {
-                let meta = self.get_copy_hover_meta(path);
-                let folder = Path::new(disp_path)
-                    .parent()
-                    .and_then(|d| d.file_name())
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("");
-                if folder.is_empty() {
-                    meta
-                } else {
-                    format!("{}  ·  {}", meta, folder)
-                }
-            };
-            self.renderer.draw_text(
-                &subtitle,
-                rect(text_l, ry + 33.0, text_r, ry + 53.0),
-                &self.renderer.font_small,
-                p.text_secondary,
-                false,
-                false,
-                true,
-            );
-
-            if let Some((src_idx, dst_idx)) = drag_active {
-                if dst_idx == i && dst_idx != src_idx {
-                    let bar_y = if dst_idx < src_idx {
-                        ry - 1.5
-                    } else {
-                        ry + ROW_H - 1.5
-                    };
-                    self.renderer.fill_round_rect_gradient(
-                        rect(x + 6.0, bar_y, x + w - 6.0, bar_y + 3.0),
-                        1.5,
-                        p.accent_start,
-                        p.accent_mid,
-                        p.accent_end,
-                    );
-                }
-            }
-        }
-
-        y + list_h + SP_3
-    }
-
-    fn draw_wallpapers_grid(
-        &mut self,
-        x: f32,
-        y: f32,
-        w: f32,
-        families: &[crate::player::transcode::WallpaperFamily],
-    ) -> f32 {
-        let p = self.palette;
-        let s = tr(self.lang);
-        let cols = (((w + 12.0) / (176.0 + 12.0)).floor() as usize).clamp(2, 5);
-        let gap = SP_3;
-        let card_w = (w - gap * (cols - 1) as f32) / cols as f32;
-        let card_h = (card_w * 9.0 / 16.0).round();
-
-        let (vp_top, vp_bottom) = self.body_bounds;
-        let has_active_group =
-            !self.config.active_group.is_empty() && self.config.active_group_ref().is_some();
-
-        let drag_active = self
-            .drag_wallpaper
-            .as_ref()
-            .filter(|d| d.active)
-            .map(|d| (d.source_idx, d.target_idx));
-
-        for (i, fam) in families.iter().enumerate() {
-            let col = i % cols;
-            let row = i / cols;
-            let cx = x + col as f32 * (card_w + gap);
-            let cy = y + row as f32 * (card_h + gap);
-            if cy + card_h < vp_top - 4.0 || cy > vp_bottom + 4.0 {
-                continue;
-            }
-            let path = &fam.active_path;
-            let disp_path = &fam.display_path;
-            let crc = rect(cx, cy, cx + card_w, cy + card_h);
-            self.library_items.push(LibraryItemGeom {
-                index: i,
-                path: disp_path.clone(),
-                rect: crc,
-            });
-            let is_drag_src = drag_active.is_some_and(|(src, _)| src == i);
-            let is_active = fam.is_active;
-            let group_match = if has_active_group {
-                fam.members
-                    .iter()
-                    .find_map(|(_, mp)| {
-                        self.config
-                            .active_group_video_order(mp)
-                            .map(|ord| (ord, mp.clone()))
-                    })
-            } else {
-                None
-            };
-            let group_order = group_match.as_ref().map(|(ord, _)| *ord);
-            let group_toggle_path = group_match
-                .map(|(_, mp)| mp)
-                .unwrap_or_else(|| path.clone());
-            let is_missing = fam
-                .members
-                .iter()
-                .all(|(_, mp)| self.missing_paths.contains(mp));
-            let in_vp = self.mouse_y >= vp_top && self.mouse_y <= vp_bottom;
-            let hovered = drag_active.is_none()
-                && self.card_menu.is_none()
-                && in_vp
-                && pt_in_rect(self.mouse_x, self.mouse_y, crc);
-
-            let inner = rect(cx + 1.5, cy + 1.5, cx + card_w - 1.5, cy + card_h - 1.5);
-            let mut drew_thumb = false;
-            if is_missing {
-                self.renderer.fill_round_rect(
-                    inner,
-                    R_CARD,
-                    rgba(220, 38, 38, if p.dark { 0.14 } else { 0.09 }),
-                );
-                self.renderer.draw_text(
-                    s.badge_missing,
-                    rect(
-                        inner.left + 8.0,
-                        inner.top + 8.0,
-                        inner.right - 8.0,
-                        inner.bottom - 26.0,
-                    ),
-                    &self.renderer.font_body_semi,
-                    p.danger,
-                    true,
-                    false,
-                    true,
-                );
-            } else if self
-                .renderer
-                .draw_thumbnail_rounded(disp_path, inner, R_CARD, true, hovered)
-                || self
-                    .renderer
-                    .draw_thumbnail_rounded(path, inner, R_CARD, true, hovered)
-            {
-                drew_thumb = true;
-            } else {
-                self.renderer.fill_glass(inner, R_CARD, p.card_bg, p.glass_rim);
-                self.renderer.draw_text(
-                    s.loading_thumb,
-                    inner,
-                    &self.renderer.font_small,
-                    p.text_secondary,
-                    true,
-                    false,
-                    true,
-                );
-            }
-
-            if !drew_thumb {
-                let scrim = rect(
-                    cx + 2.0,
-                    cy + card_h - 32.0,
-                    cx + card_w - 2.0,
-                    cy + card_h - 2.0,
-                );
-                self.renderer.fill_round_rect(
-                    scrim,
-                    R_CTRL,
-                    rgba(6, 16, 30, if hovered { 0.80 } else { 0.66 }),
-                );
-            }
-
-            let fname = Path::new(disp_path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(disp_path);
-            let fname_right = if has_active_group && hovered {
-                cx + card_w - 32.0
-            } else {
-                cx + card_w - 8.0
-            };
-            self.renderer.draw_text(
-                fname,
-                rect(
-                    cx + 8.0,
-                    cy + card_h - 27.0,
-                    fname_right,
-                    cy + card_h - 3.0,
-                ),
-                &self.renderer.font_small,
-                rgba(248, 250, 252, 0.96),
-                false,
-                false,
-                true,
-            );
-
-            // Top-left badge strip (`Playing` + folded variant pill)
-            let mut left_badge_x = cx + 7.0;
-            let top_badge_limit = if has_active_group {
-                cx + card_w - 64.0
-            } else if hovered {
-                cx + card_w - 36.0
-            } else {
-                cx + card_w - 7.0
-            };
-
-            if is_active && !is_missing {
-                let act_w = (estimate_text_width_dip(s.badge_active) + 12.0).clamp(44.0, 68.0);
-                let badge = rect(
-                    left_badge_x,
-                    cy + 7.0,
-                    (left_badge_x + act_w).min(top_badge_limit),
-                    cy + 25.0,
-                );
-                self.renderer.fill_round_rect(badge, R_INNER, p.accent);
-                self.renderer.draw_text(
-                    s.badge_active,
-                    badge,
-                    &self.renderer.font_caption,
-                    p.accent_text,
-                    true,
-                    false,
-                    true,
-                );
-                left_badge_x = badge.right + 4.0;
-            }
-
-            if !is_missing {
-                if let Some(variant_badge) = self.format_family_variant_badge(fam) {
-                    let copy_w =
-                        (estimate_text_width_dip(&variant_badge) + 12.0).clamp(36.0, card_w - 16.0);
-                    let (copy_l, copy_t, copy_r, copy_b) =
-                        if left_badge_x + copy_w <= top_badge_limit {
-                            (left_badge_x, cy + 7.0, left_badge_x + copy_w, cy + 25.0)
-                        } else {
-                            (
-                                cx + 7.0,
-                                cy + 29.0,
-                                (cx + 7.0 + copy_w).min(cx + card_w - 7.0),
-                                cy + 47.0,
-                            )
-                        };
-                    let copy_rc = rect(copy_l, copy_t, copy_r, copy_b);
-                    self.renderer
-                        .fill_round_rect(copy_rc, R_INNER, rgba(12, 22, 38, 0.84));
-                    self.renderer
-                        .stroke_round_rect(copy_rc, R_INNER, p.accent, 0.95);
-                    self.renderer.draw_text(
-                        &variant_badge,
-                        copy_rc,
-                        &self.renderer.font_caption,
-                        rgba(248, 250, 252, 0.98),
-                        true,
-                        false,
-                        true,
-                    );
-
-                    if hovered {
-                        let meta_txt = self.get_copy_hover_meta(path);
-                        let tag_w =
-                            (estimate_text_width_dip(&meta_txt) + 14.0).clamp(88.0, card_w - 14.0);
-                        let tag_y = if copy_t > cy + 20.0 { cy + 51.0 } else { cy + 29.0 };
-                        let tag_rc = rect(
-                            cx + 7.0,
-                            tag_y,
-                            (cx + 7.0 + tag_w).min(cx + card_w - 7.0),
-                            tag_y + 18.0,
-                        );
-                        self.renderer
-                            .fill_round_rect(tag_rc, R_INNER, rgba(8, 16, 30, 0.90));
-                        self.renderer
-                            .stroke_round_rect(tag_rc, R_INNER, p.accent, 0.9);
-                        self.renderer.draw_text(
-                            &meta_txt,
-                            tag_rc,
-                            &self.renderer.font_caption,
-                            rgba(248, 250, 252, 0.98),
-                            true,
-                            false,
-                            true,
-                        );
-                    }
-                }
-            }
-
-            if is_active && !is_missing {
-                let glow_rc = rect(
-                    crc.left - 1.5,
-                    crc.top - 1.5,
-                    crc.right + 1.5,
-                    crc.bottom + 1.5,
-                );
-                self.renderer.stroke_round_rect(
-                    glow_rc,
-                    R_CARD + 1.5,
-                    D2D1_COLOR_F {
-                        a: if p.dark { 0.24 } else { 0.18 },
-                        ..p.accent
-                    },
-                    2.0,
-                );
-            }
-            self.renderer.stroke_round_rect(
-                crc,
-                R_CARD,
-                if is_missing {
-                    p.danger
-                } else if is_active {
-                    p.accent
-                } else if group_order.is_some() {
-                    p.mint_border
-                } else if hovered {
-                    p.control_border
-                } else {
-                    p.card_border
-                },
-                if is_active || is_missing || group_order.is_some() {
-                    2.0
-                } else {
-                    1.0
-                },
-            );
-
-            self.hits.push(HitRegion {
-                rect: crc,
-                action: if self.editing_group && has_active_group {
-                    Action::ToggleVideoInActiveGroup(group_toggle_path.clone())
-                } else {
-                    Action::ApplyVideo(path.clone())
-                },
-            });
-
-            if has_active_group && !is_missing {
-                let grp_rc = rect(cx + card_w - 57.0, cy + 7.0, cx + card_w - 7.0, cy + 25.0);
-                let grp_hov = self.card_menu.is_none()
-                    && in_vp
-                    && pt_in_rect(self.mouse_x, self.mouse_y, grp_rc);
-                if let Some(ord) = group_order {
-                    let lbl = format!("✓ #{}", ord);
-                    self.renderer.fill_round_rect(
-                        grp_rc,
-                        R_INNER,
-                        if grp_hov { p.accent } else { p.mint_start },
-                    );
-                    self.renderer.draw_text(
-                        &lbl,
-                        grp_rc,
-                        &self.renderer.font_caption,
-                        p.mint_on_fill,
-                        true,
-                        false,
-                        true,
-                    );
-                } else if self.editing_group || hovered || grp_hov {
-                    if grp_hov {
-                        self.renderer.fill_round_rect(grp_rc, R_INNER, p.accent);
-                    } else {
-                        self.renderer
-                            .fill_round_rect(grp_rc, R_INNER, rgba(20, 14, 22, 0.78));
-                    }
-                    self.renderer.draw_text(
-                        s.btn_group_pick,
-                        grp_rc,
-                        &self.renderer.font_caption,
-                        if grp_hov {
-                            p.accent_text
-                        } else {
-                            rgba(254, 248, 243, 0.95)
-                        },
-                        true,
-                        false,
-                        true,
-                    );
-                }
-                self.hits.push(HitRegion {
-                    rect: grp_rc,
-                    action: Action::ToggleVideoInActiveGroup(group_toggle_path),
-                });
-            }
-
-            if is_missing {
-                let del_rc = rect(
-                    cx + card_w - 28.0,
-                    cy + 6.0,
-                    cx + card_w - 6.0,
-                    cy + 28.0,
-                );
-                if hovered || pt_in_rect(self.mouse_x, self.mouse_y, del_rc) {
-                    self.renderer
-                        .fill_round_rect(del_rc, R_INNER, rgba(20, 14, 22, 0.78));
-                    self.draw_icon_button(
-                        del_rc,
-                        "\u{E711}",
-                        true,
-                        Action::RemoveLibraryVideo(disp_path.clone()),
-                    );
-                }
-            } else if hovered {
-                let more_rc = if has_active_group {
-                    rect(
-                        cx + card_w - 30.0,
-                        cy + card_h - 28.0,
-                        cx + card_w - 6.0,
-                        cy + card_h - 4.0,
-                    )
-                } else {
-                    rect(
-                        cx + card_w - 30.0,
-                        cy + 6.0,
-                        cx + card_w - 6.0,
-                        cy + 30.0,
-                    )
-                };
-                self.renderer
-                    .fill_round_rect(more_rc, R_INNER, rgba(16, 18, 24, 0.76));
-                let more_hov = pt_in_rect(self.mouse_x, self.mouse_y, more_rc);
-                self.renderer.draw_text(
-                    "\u{E712}",
-                    more_rc,
-                    &self.renderer.font_icon_sm,
-                    if more_hov {
-                        rgba(255, 255, 255, 1.0)
-                    } else {
-                        rgba(248, 250, 252, 0.88)
-                    },
-                    true,
-                    false,
-                    true,
-                );
-                self.hits.push(HitRegion {
-                    rect: more_rc,
-                    action: Action::OpenCardMenu(path.clone(), more_rc.right, more_rc.bottom + 2.0),
-                });
-            }
-
-            if is_drag_src {
-                self.renderer.fill_round_rect(
-                    crc,
-                    R_CARD,
-                    rgba(10, 14, 24, if p.dark { 0.58 } else { 0.36 }),
-                );
-                self.renderer
-                    .stroke_round_rect(crc, R_CARD, p.accent, 1.5);
-            }
-
-            if let Some((src_idx, dst_idx)) = drag_active {
-                if dst_idx == i && dst_idx != src_idx {
-                    let bar_x = if dst_idx < src_idx {
-                        (cx - gap * 0.5 - 2.0).max(x - 2.0)
-                    } else {
-                        (cx + card_w + gap * 0.5 - 2.0).min(x + w - 2.0)
-                    };
-                    self.renderer.fill_round_rect_gradient(
-                        rect(bar_x, cy + 4.0, bar_x + 4.0, cy + card_h - 4.0),
-                        2.0,
-                        p.accent_start,
-                        p.accent_mid,
-                        p.accent_end,
-                    );
-                }
-            }
-        }
-
-        let rows = families.len().div_ceil(cols);
-        y + rows as f32 * (card_h + gap) + SP_1
-    }
-
-    fn resolve_active_video_dims(&mut self) -> (u32, u32) {
-        if let Some(primary) = self.telemetry.as_ref().and_then(|t| t.primary.as_ref()) {
-            if primary.video_w >= 2 && primary.video_h >= 2 {
-                return (primary.video_w, primary.video_h);
-            }
-        }
-        let path = self.config.video_path.clone();
-        if path.is_empty() {
-            return (2560, 1080);
-        }
-        if let Some((ref cached_path, w, h)) = self.active_video_dims {
-            if cached_path.eq_ignore_ascii_case(&path) {
-                return (w, h);
-            }
-        }
-        let probed = crate::player::transcode::probe_video_dimensions(&path).unwrap_or((2560, 1440));
-        self.active_video_dims = Some((path, probed.0.max(2), probed.1.max(2)));
-        (probed.0.max(2), probed.1.max(2))
-    }
-
-    fn push_cover_offset_live(&mut self, force: bool) {
-        let now = std::time::Instant::now();
-        let should_push = force
-            || self
-                .cover_last_push
-                .is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_millis(65));
-        if should_push {
-            self.cover_last_push = Some(now);
-            let _ = self.config.save();
-            self.send_ipc_async_and_refresh("RELOAD", false);
-        }
-    }
-
-    fn focus_cover_input(&mut self) {
-        self.cover_input_focused = true;
-        self.cover_input_buf = self.config.active_cover_offset_x().to_string();
-        self.cover_input_replace_on_type = true;
-        self.active_info = None;
-        self.request_repaint();
-    }
-
-    fn commit_cover_input(&mut self) {
-        if !self.cover_input_focused {
-            return;
-        }
-        self.cover_input_focused = false;
-        self.cover_input_replace_on_type = false;
-        let cur = self.config.active_cover_offset_x();
-        let next = parse_cover_coord_input(&self.cover_input_buf, cur);
-        self.cover_input_buf.clear();
-        let active_path = self.config.video_path.clone();
-        if !active_path.is_empty() && next != cur {
-            self.config.set_cover_offset_for(&active_path, next);
-            self.push_cover_offset_live(true);
-        } else {
-            self.push_cover_offset_live(true);
-        }
-        self.request_repaint();
-    }
-
-    fn cancel_cover_input(&mut self) {
-        if self.cover_input_focused {
-            self.cover_input_focused = false;
-            self.cover_input_replace_on_type = false;
-            self.cover_input_buf.clear();
-            self.request_repaint();
-        }
-    }
-
-    fn nudge_cover_offset(&mut self, delta: i32) {
-        let active_path = self.config.video_path.clone();
-        if active_path.is_empty() {
-            return;
-        }
-        let cur = self.config.active_cover_offset_x() as i32;
-        let next = (cur + delta).clamp(0, 100) as u8;
-        if next as i32 != cur {
-            self.config.set_cover_offset_for(&active_path, next);
-            if self.cover_input_focused {
-                self.cover_input_buf = next.to_string();
-                self.cover_input_replace_on_type = false;
-            }
-            self.push_cover_offset_live(false);
-            self.request_repaint();
-        }
-    }
-
-    /// Minimalist, elegant Cover framing panel shown inline beneath "Scaling Mode -> Crop to Fill":
-    /// Left: clean numeric coordinate input (`X [ 50 ] %`) with optional `↺ 50` center reset.
-    /// Right: real-aspect-ratio visual preview of the active wallpaper with darkened cropped wings
-    /// and a draggable viewfinder frame illustrating the exact portion shown on the primary monitor.
-    fn draw_cover_framing_row(&mut self, x: f32, y: f32, w: f32, row_h: f32) {
-        let p = self.palette;
-        let s = tr(self.lang);
-        let offset_x = self.config.active_cover_offset_x();
-
-        let preview_slot_w = (w * 0.36).clamp(168.0, 218.0);
-        let preview_slot_h = (row_h - 16.0).max(62.0);
-        let preview_slot_r = x + w - SP_4;
-        let preview_slot_l = preview_slot_r - preview_slot_w;
-        let preview_slot_t = y + (row_h - preview_slot_h) * 0.5;
-
-        let left_l = x + SP_4;
-        let left_r = (preview_slot_l - 14.0).max(left_l + 160.0);
-
-        // Row 1 (left): crisp title + info icon
-        let lbl_w = estimate_text_width_dip(s.lbl_cover_pos).min(136.0);
-        self.renderer.draw_text(
-            s.lbl_cover_pos,
-            rect(left_l, y + 9.0, left_l + lbl_w + 4.0, y + 29.0),
-            &self.renderer.font_body_semi,
-            p.text_primary,
-            false,
-            false,
-            true,
-        );
-        self.draw_info_button(left_l + lbl_w + 13.0, y + 19.0, s.sub_cover_pos);
-
-        // Row 2 (left): sleek numeric coordinate input (`X  [ 50 ]  %`) + optional `↺ 50` reset pill
-        let input_rc = rect(left_l, y + 34.0, left_l + 114.0, y + 60.0);
-        let input_hov = self.card_menu.is_none() && pt_in_rect(self.mouse_x, self.mouse_y, input_rc);
-        if self.cover_input_focused {
-            self.renderer.fill_round_rect(
-                rect(
-                    input_rc.left - 1.5,
-                    input_rc.top - 1.5,
-                    input_rc.right + 1.5,
-                    input_rc.bottom + 1.5,
-                ),
-                7.5,
-                D2D1_COLOR_F {
-                    a: if p.dark { 0.22 } else { 0.16 },
-                    ..p.accent
-                },
-            );
-        }
-        self.renderer.fill_round_rect(
-            input_rc,
-            6.5,
-            if self.cover_input_focused {
-                p.card_bg
-            } else if input_hov {
-                p.nav_hover
-            } else {
-                p.control_bg
-            },
-        );
-        self.renderer.stroke_round_rect(
-            input_rc,
-            6.5,
-            if self.cover_input_focused {
-                p.accent
-            } else if input_hov {
-                p.text_secondary
-            } else {
-                p.control_border
-            },
-            if self.cover_input_focused { 1.5 } else { 0.9 },
-        );
-
-        // Prefix `X`
-        self.renderer.draw_text(
-            "X",
-            rect(input_rc.left + 8.0, input_rc.top, input_rc.left + 24.0, input_rc.bottom),
-            &self.renderer.font_caption,
-            p.text_secondary,
-            true,
-            false,
-            true,
-        );
-        // Vertical hairline separator after `X`
-        self.renderer.fill_round_rect(
-            rect(input_rc.left + 25.0, input_rc.top + 6.0, input_rc.left + 26.0, input_rc.bottom - 6.0),
-            0.5,
-            p.control_border,
-        );
-
-        // Editable coordinate text (`0`..`100`)
-        let val_rc = rect(input_rc.left + 28.0, input_rc.top + 2.0, input_rc.right - 26.0, input_rc.bottom - 2.0);
-        let display_val = if self.cover_input_focused {
-            if self.cover_input_replace_on_type {
-                self.cover_input_buf.clone()
-            } else {
-                format!("{}|", self.cover_input_buf)
-            }
-        } else {
-            offset_x.to_string()
-        };
-        if self.cover_input_focused && self.cover_input_replace_on_type {
-            self.renderer.fill_round_rect(
-                rect(val_rc.left + 6.0, val_rc.top + 2.0, val_rc.right - 6.0, val_rc.bottom - 2.0),
-                3.5,
-                D2D1_COLOR_F {
-                    a: if p.dark { 0.30 } else { 0.22 },
-                    ..p.accent
-                },
-            );
-        }
-        self.renderer.draw_text(
-            &display_val,
-            val_rc,
-            &self.renderer.font_body_semi,
-            if self.cover_input_focused { p.accent } else { p.text_primary },
-            true,
-            false,
-            true,
-        );
-
-        // Suffix `%`
-        self.renderer.draw_text(
-            "%",
-            rect(input_rc.right - 24.0, input_rc.top, input_rc.right - 6.0, input_rc.bottom),
-            &self.renderer.font_caption,
-            p.text_secondary,
-            true,
-            false,
-            true,
-        );
-        self.cover_input_rect = Some(input_rc);
-
-        // Range hint `0–100` or one-click `↺ 50` center reset pill
-        if offset_x != 50 {
-            let rst_rc = rect(input_rc.right + 8.0, input_rc.top, input_rc.right + 56.0, input_rc.bottom);
-            let rst_hov = self.card_menu.is_none() && pt_in_rect(self.mouse_x, self.mouse_y, rst_rc);
-            self.renderer.fill_round_rect(
-                rst_rc,
-                6.0,
-                if rst_hov { p.nav_hover } else { p.control_bg },
-            );
-            self.renderer
-                .stroke_round_rect(rst_rc, 6.0, p.control_border, 0.8);
-            self.renderer.draw_text(
-                "↺ 50",
-                rst_rc,
-                &self.renderer.font_caption,
-                if rst_hov { p.accent } else { p.text_secondary },
-                true,
-                false,
-                true,
-            );
-            self.hits.push(HitRegion {
-                rect: rst_rc,
-                action: Action::SetCoverOffsetX(50),
-            });
-        } else {
-            self.renderer.draw_text(
-                "0 – 100",
-                rect(input_rc.right + 10.0, input_rc.top, left_r, input_rc.bottom),
-                &self.renderer.font_caption,
-                p.text_secondary,
-                false,
-                false,
-                true,
-            );
-        }
-
-        // Compute real video vs primary monitor aspect ratios for the visual framing box
-        let (vw, vh) = self.resolve_active_video_dims();
-        let (mw, mh) = self
-            .telemetry
-            .as_ref()
-            .and_then(|t| t.primary.as_ref())
-            .filter(|m| m.width > 1 && m.height > 1)
-            .map(|m| (m.width as u32, m.height as u32))
-            .or_else(|| {
-                crate::desktop::primary_monitor()
-                    .map(|m| (m.width().max(2) as u32, m.height().max(2) as u32))
-            })
-            .unwrap_or((1920, 1080));
-
-        let vid_ar = (vw as f32 / vh as f32).clamp(0.65, 3.2);
-        let mon_ar = (mw as f32 / mh as f32).clamp(0.5, 3.6);
-        let slot_rc = rect(
-            preview_slot_l,
-            preview_slot_t,
-            preview_slot_r,
-            preview_slot_t + preview_slot_h,
-        );
-        let (vid_rc, crop_rc, has_horiz_crop) =
-            compute_cover_preview_rects(slot_rc, vid_ar, mon_ar, offset_x);
-
-        // Row 3 (left): concise resolution / crop status caption
-        let hint_text = if has_horiz_crop {
-            let crop_pct = ((1.0 - (mon_ar / vid_ar)).max(0.0) * 100.0).round() as u32;
-            format!("{}×{} → {}×{}  ·  ±{}%", vw, vh, mw, mh, crop_pct)
-        } else {
-            s.cover_pos_no_crop_hint.to_string()
-        };
-        self.renderer.draw_text(
-            &hint_text,
-            rect(left_l, y + 64.0, left_r, y + row_h - 4.0),
-            &self.renderer.font_caption,
-            p.text_secondary,
-            false,
-            false,
-            true,
-        );
-
-        // Right column: refined visual viewfinder box
-        self.renderer
-            .fill_round_rect(slot_rc, 6.5, rgba(8, 13, 24, if p.dark { 0.50 } else { 0.08 }));
-        self.renderer
-            .stroke_round_rect(slot_rc, 6.5, p.control_border, 0.8);
-
-        self.renderer
-            .fill_round_rect(vid_rc, 5.0, rgba(16, 24, 40, 0.92));
-        if !self.config.video_path.is_empty() {
-            let _ = self.renderer.draw_thumbnail_rounded(
-                &self.config.video_path,
-                vid_rc,
-                5.0,
-                false,
-                false,
-            );
-        }
-
-        // Darken excluded regions outside the viewfinder box
-        let scrim = rgba(4, 8, 18, 0.65);
-        if crop_rc.left > vid_rc.left + 0.5 {
-            self.renderer.fill_round_rect(
-                rect(vid_rc.left, vid_rc.top, crop_rc.left, vid_rc.bottom),
-                2.0,
-                scrim,
-            );
-        }
-        if crop_rc.right < vid_rc.right - 0.5 {
-            self.renderer.fill_round_rect(
-                rect(crop_rc.right, vid_rc.top, vid_rc.right, vid_rc.bottom),
-                2.0,
-                scrim,
-            );
-        }
-        if crop_rc.top > vid_rc.top + 0.5 {
-            self.renderer.fill_round_rect(
-                rect(vid_rc.left, vid_rc.top, vid_rc.right, crop_rc.top),
-                2.0,
-                scrim,
-            );
-        }
-        if crop_rc.bottom < vid_rc.bottom - 0.5 {
-            self.renderer.fill_round_rect(
-                rect(vid_rc.left, crop_rc.bottom, vid_rc.right, vid_rc.bottom),
-                2.0,
-                scrim,
-            );
-        }
-
-        self.renderer
-            .stroke_round_rect(vid_rc, 5.0, rgba(255, 255, 255, 0.22), 0.9);
-
-        let box_hov = self.dragging_cover_pos
-            || (self.card_menu.is_none() && pt_in_rect(self.mouse_x, self.mouse_y, vid_rc));
-        self.renderer.stroke_round_rect(
-            crop_rc,
-            4.0,
-            if box_hov { p.accent_hover_start } else { p.accent },
-            if box_hov { 2.2 } else { 1.8 },
-        );
-        self.renderer.stroke_round_rect(
-            rect(
-                crop_rc.left + 1.5,
-                crop_rc.top + 1.5,
-                crop_rc.right - 1.5,
-                crop_rc.bottom - 1.5,
-            ),
-            3.0,
-            rgba(255, 255, 255, 0.72),
-            0.85,
-        );
-
-        let brk = 7.0f32.min((crop_rc.right - crop_rc.left) * 0.24);
-        let brk_c = rgba(255, 255, 255, 0.94);
-        self.renderer.fill_round_rect(
-            rect(crop_rc.left + 3.0, crop_rc.top + 3.0, crop_rc.left + 3.0 + brk, crop_rc.top + 4.8),
-            0.9,
-            brk_c,
-        );
-        self.renderer.fill_round_rect(
-            rect(crop_rc.right - 3.0 - brk, crop_rc.top + 3.0, crop_rc.right - 3.0, crop_rc.top + 4.8),
-            0.9,
-            brk_c,
-        );
-        self.renderer.fill_round_rect(
-            rect(crop_rc.left + 3.0, crop_rc.bottom - 4.8, crop_rc.left + 3.0 + brk, crop_rc.bottom - 3.0),
-            0.9,
-            brk_c,
-        );
-        self.renderer.fill_round_rect(
-            rect(crop_rc.right - 3.0 - brk, crop_rc.bottom - 4.8, crop_rc.right - 3.0, crop_rc.bottom - 3.0),
-            0.9,
-            brk_c,
-        );
-
-        let mid_x = (crop_rc.left + crop_rc.right) * 0.5;
-        let mid_y = (crop_rc.top + crop_rc.bottom) * 0.5;
-        let pill_rc = rect(mid_x - 14.0, mid_y - 8.0, mid_x + 14.0, mid_y + 8.0);
-        self.renderer
-            .fill_round_rect(pill_rc, 4.0, rgba(8, 16, 30, 0.74));
-        self.renderer.draw_text(
-            if has_horiz_crop { "↔" } else { "□" },
-            pill_rc,
-            &self.renderer.font_caption,
-            rgba(255, 255, 255, 0.95),
-            true,
-            false,
-            true,
-        );
-
-        self.cover_preview = Some(CoverPreviewGeom {
-            vid_rect: vid_rc,
-            crop_rect: crop_rc,
-            has_horiz_crop,
-        });
-    }
-
-    /// Display & Pacing settings (Spec 6.2).
-    fn draw_playback_page(&mut self, x: f32, mut y: f32, w: f32) -> f32 {
-        let s = tr(self.lang);
-
-        // Section 1: Display & Framing
-        y = self.draw_section_label_v2(x, y, w, s.sec_display);
-        let scale_opts = [
-            (s.opt_cover, ScaleMode::Cover),
-            (s.opt_contain, ScaleMode::Contain),
-            (s.opt_stretch, ScaleMode::Stretch),
-        ];
-        let scale_labels = [s.opt_cover, s.opt_contain, s.opt_stretch];
-        let dim_opts = [
-            ("0%", 0u8),
-            ("15%", 15u8),
-            ("30%", 30u8),
-            ("45%", 45u8),
-            ("60%", 60u8),
-        ];
-        let dim_labels = ["0%", "15%", "30%", "45%", "60%"];
-
-        let h_scale = measure_segmented_row_height(
-            w,
-            s.lbl_scale,
-            !s.sub_scale.is_empty(),
-            &scale_labels,
-        );
-        let show_cover_box = self.config.scale_mode == ScaleMode::Cover;
-        let cover_box_h = if show_cover_box { 92.0 } else { 0.0 };
-        let h_dim =
-            measure_segmented_row_height(w, s.lbl_dim, !s.sub_dim.is_empty(), &dim_labels);
-        let card1_h = h_scale + cover_box_h + h_dim;
-
-        self.draw_card(rect(x, y, x + w, y + card1_h));
-        let mut ry = self.draw_segmented_row(
-            x,
-            y,
-            w,
-            s.lbl_scale,
-            s.sub_scale,
-            &scale_opts,
-            self.config.scale_mode,
-            true,
-            Action::SetScaleMode,
-        );
-        if show_cover_box {
-            self.draw_cover_framing_row(x, ry, w, cover_box_h);
-            ry += cover_box_h;
-            self.draw_row_divider(x, ry, w);
-        }
-        let _ = self.draw_segmented_row(
-            x,
-            ry,
-            w,
-            s.lbl_dim,
-            s.sub_dim,
-            &dim_opts,
-            self.config.dim_percent,
-            false,
-            Action::SetDimPercent,
-        );
-        y += card1_h + SECTION_GAP;
-
-        // Section 2: Playback Pacing
-        y = self.draw_section_label_v2(x, y, w, s.sec_pacing);
-        let fps_opts = [
-            ("24", 24u32),
-            (s.opt_fps_rec, 30u32),
-            ("60", 60u32),
-            (s.opt_fps_native, 0u32),
-        ];
-        let fps_labels = ["24", s.opt_fps_rec, "60", s.opt_fps_native];
-        let speed_opts = [
-            ("0.5x", 50u32),
-            ("0.75x", 75u32),
-            ("1.0x", 100u32),
-            ("1.25x", 125u32),
-        ];
-        let speed_labels = ["0.5x", "0.75x", "1.0x", "1.25x"];
-
-        let h_fps =
-            measure_segmented_row_height(w, s.lbl_fps, !s.sub_fps.is_empty(), &fps_labels);
-        let h_speed = measure_segmented_row_height(
-            w,
-            s.lbl_speed,
-            !s.sub_speed.is_empty(),
-            &speed_labels,
-        );
-        let card2_h = h_fps + h_speed;
-
-        self.draw_card(rect(x, y, x + w, y + card2_h));
-        let ry2 = self.draw_segmented_row(
-            x,
-            y,
-            w,
-            s.lbl_fps,
-            s.sub_fps,
-            &fps_opts,
-            self.config.fps_cap,
-            true,
-            Action::SetFpsCap,
-        );
-        let _ = self.draw_segmented_row(
-            x,
-            ry2,
-            w,
-            s.lbl_speed,
-            s.sub_speed,
-            &speed_opts,
-            self.config.speed_percent,
-            false,
-            Action::SetSpeedPercent,
-        );
-        y += card2_h + SECTION_GAP;
-
-        // Section 3: macOS-style Same-Timeline Dynamic Screensaver
-        y = self.draw_section_label_v2(x, y, w, s.sec_screensaver);
-        let ss_opts = [
-            (s.opt_off, 0u32),
-            ("1m", 1u32),
-            ("3m", 3u32),
-            ("5m", 5u32),
-            ("10m", 10u32),
-            ("15m", 15u32),
-        ];
-        let ss_labels = [s.opt_off, "1m", "3m", "5m", "10m", "15m"];
-        let h_ss_idle = measure_segmented_row_height(
-            w,
-            s.lbl_screensaver_idle,
-            !s.sub_screensaver_idle.is_empty(),
-            &ss_labels,
-        );
-        let card3_h = h_ss_idle + H_ROW;
-        self.draw_card(rect(x, y, x + w, y + card3_h));
-        let ry3 = self.draw_segmented_row(
-            x,
-            y,
-            w,
-            s.lbl_screensaver_idle,
-            s.sub_screensaver_idle,
-            &ss_opts,
-            self.config.screensaver_idle_mins,
-            true,
-            Action::SetScreensaverIdleMins,
-        );
-        let btn_w = (estimate_text_width_dip(s.btn_screensaver_preview) + 40.0).clamp(112.0, 200.0);
-        let btn_rc = rect(
-            x + w - SP_4 - btn_w,
-            ry3 + (H_ROW - H_CTRL) * 0.5,
-            x + w - SP_4,
-            ry3 + (H_ROW + H_CTRL) * 0.5,
-        );
-        self.renderer.draw_text(
-            s.lbl_screensaver_preview,
-            rect(x + SP_4, ry3, btn_rc.left - SP_3, ry3 + H_ROW),
-            &self.renderer.font_body,
-            self.palette.text_primary,
-            false,
-            false,
-            true,
-        );
-        self.draw_button_v2(
-            btn_rc,
-            Some("\u{E768}"),
-            s.btn_screensaver_preview,
-            ButtonKind::Secondary,
-            Action::PreviewScreensaver,
-        );
-        y + card3_h
-    }
-
-    /// Power, Sleep & Occlusion, and Per-App Rules settings (Spec 6.3).
-    fn draw_power_page(&mut self, x: f32, mut y: f32, w: f32) -> f32 {
-        let p = self.palette;
-        let s = tr(self.lang);
-
-        // Section 1: Power & Battery
-        y = self.draw_section_label_v2(x, y, w, s.sec_power);
-        let bat_opts = [
-            (s.opt_bat_pause, BatteryPolicy::Pause),
-            ("24", BatteryPolicy::Fps24),
-            (s.opt_fps_rec, BatteryPolicy::Fps30),
-            ("60", BatteryPolicy::Fps60),
-            (s.opt_fps_native, BatteryPolicy::Native),
-        ];
-        let bat_labels = [
-            s.opt_bat_pause,
-            "24",
-            s.opt_fps_rec,
-            "60",
-            s.opt_fps_native,
-        ];
-        let h_bat = measure_segmented_row_height(
-            w,
-            s.lbl_battery,
-            !s.sub_battery.is_empty(),
-            &bat_labels,
-        );
-        let card1_h = h_bat + H_ROW * 3.0;
-        self.draw_card(rect(x, y, x + w, y + card1_h));
-
-        let mut ry = self.draw_segmented_row(
-            x,
-            y,
-            w,
-            s.lbl_battery,
-            s.sub_battery,
-            &bat_opts,
-            self.config.battery_policy,
-            true,
-            Action::SetBatteryPolicy,
-        );
-        ry = self.draw_toggle_row(
-            x,
-            ry,
-            w,
-            s.tog_battery_saver,
-            "",
-            self.config.pause_on_battery_saver,
-            true,
-            Action::TogglePauseBatterySaver,
-        );
-        ry = self.draw_toggle_row(
-            x,
-            ry,
-            w,
-            s.tog_prefer_igpu,
-            "",
-            self.config.prefer_igpu,
-            true,
-            Action::TogglePreferIgpu,
-        );
-        let _ = self.draw_toggle_row(
-            x,
-            ry,
-            w,
-            s.tog_eco_qos,
-            "",
-            self.config.eco_qos,
-            false,
-            Action::ToggleEcoQos,
-        );
-        y += card1_h + SECTION_GAP;
-
-        // Section 2: Smart Sleep & Occlusion
-        y = self.draw_section_label_v2(x, y, w, s.sec_sleep);
-        let occ_opts = [
-            (s.opt_occ_smart, OcclusionMode::SmartPerMonitor),
-            (s.opt_occ_max, OcclusionMode::MaximizedOnly),
-            (s.opt_off, OcclusionMode::Never),
-        ];
-        let occ_labels = [s.opt_occ_smart, s.opt_occ_max, s.opt_off];
-        let hib_opts = [
-            ("5s", 5u32),
-            ("15s", 15u32),
-            ("30s", 30u32),
-            ("60s", 60u32),
-            (s.opt_off, 0u32),
-        ];
-        let hib_labels = ["5s", "15s", "30s", "60s", s.opt_off];
-
-        let h_occ =
-            measure_segmented_row_height(w, s.lbl_occ, !s.sub_occ.is_empty(), &occ_labels);
-        let h_hib = measure_segmented_row_height(
-            w,
-            s.lbl_hib_delay,
-            !s.sub_hib_delay.is_empty(),
-            &hib_labels,
-        );
-        let card2_h = h_occ + h_hib + H_ROW;
-        self.draw_card(rect(x, y, x + w, y + card2_h));
-
-        let mut ry2 = self.draw_segmented_row(
-            x,
-            y,
-            w,
-            s.lbl_occ,
-            s.sub_occ,
-            &occ_opts,
-            self.config.occlusion_mode,
-            true,
-            Action::SetOcclusionMode,
-        );
-        ry2 = self.draw_segmented_row(
-            x,
-            ry2,
-            w,
-            s.lbl_hib_delay,
-            s.sub_hib_delay,
-            &hib_opts,
-            self.config.hibernate_delay_secs,
-            true,
-            Action::SetHibernateDelay,
-        );
-        let _ = self.draw_toggle_row(
-            x,
-            ry2,
-            w,
-            s.tog_fs_hibernate,
-            "",
-            self.config.hibernate_on_fullscreen,
-            false,
-            Action::ToggleHibernateFullscreen,
-        );
-        y += card2_h + SECTION_GAP;
-
-        // Section 3: Per-App Rules (Blacklist & Whitelist + Running Apps + .exe Picker)
-        y = self.draw_section_label_v2(x, y, w, s.sec_app_rules);
-        let bl_chips = self.build_app_rule_chips(true);
-        let wl_chips = self.build_app_rule_chips(false);
-        let flow_w = (w - SP_4 * 2.0).max(120.0);
-        let bl_h = measure_chip_flow_height(flow_w, &bl_chips);
-        let wl_h = measure_chip_flow_height(flow_w, &wl_chips);
-
-        let pick_clean = strip_legacy_icon_prefix(s.btn_pick_exe);
-        let pick_w = (estimate_text_width_dip(pick_clean) + 38.0).clamp(88.0, 152.0);
-        let refresh_lbl = s
-            .lbl_running_apps
-            .trim_end_matches(':')
-            .trim_end_matches('：')
-            .trim();
-        let refresh_w = (estimate_text_width_dip(refresh_lbl) + 38.0).clamp(88.0, 156.0);
-
-        let bl_title_need = estimate_text_width_dip(s.lbl_blacklist) + 28.0;
-        let bl_wrap = bl_title_need + pick_w + refresh_w + SP_4 * 2.0 + SP_2 * 2.0 > w;
-        let bl_hdr_h = if bl_wrap { 40.0 + H_CTRL + SP_2 } else { 44.0 };
-
-        let wl_title_need = estimate_text_width_dip(s.lbl_whitelist) + 28.0;
-        let wl_wrap = wl_title_need + pick_w + SP_4 * 2.0 + SP_2 > w;
-        let wl_hdr_h = if wl_wrap { 40.0 + H_CTRL + SP_2 } else { 44.0 };
-
-        let block1_h = bl_hdr_h + bl_h + SP_4;
-        let block2_h = wl_hdr_h + wl_h + SP_4;
-        let card3_h = block1_h + block2_h;
-
-        self.draw_card(rect(x, y, x + w, y + card3_h));
-
-        // Sub-block 1: Blacklist
-        let bl_title_r = if bl_wrap {
-            x + w - SP_4
-        } else {
-            x + w - SP_4 - pick_w - refresh_w - SP_2 * 2.0
-        };
-        let bl_title_max = if s.sub_blacklist.is_empty() {
-            bl_title_r
-        } else {
-            bl_title_r - 22.0
-        };
-        self.renderer.draw_text(
-            s.lbl_blacklist,
-            rect(x + SP_4, y + 10.0, bl_title_max.max(x + SP_4 + 40.0), y + 34.0),
-            &self.renderer.font_body_semi,
-            p.text_primary,
-            false,
-            false,
-            true,
-        );
-        if !s.sub_blacklist.is_empty() {
-            let bl_info_cx =
-                (x + SP_4 + estimate_text_width_dip(s.lbl_blacklist) + 12.0).min(bl_title_r - 10.0);
-            self.draw_info_button(bl_info_cx, y + 22.0, s.sub_blacklist);
-        }
-        let (bl_btn_y, bl_pick_x, bl_ref_x) = if bl_wrap {
-            (y + 40.0, x + SP_4, x + SP_4 + pick_w + SP_2)
-        } else {
-            (
-                y + 7.0,
-                x + w - SP_4 - refresh_w - SP_2 - pick_w,
-                x + w - SP_4 - refresh_w,
-            )
-        };
-        self.draw_button_v2(
-            rect(bl_pick_x, bl_btn_y, bl_pick_x + pick_w, bl_btn_y + H_CTRL),
-            Some("\u{E710}"),
-            s.btn_pick_exe,
-            ButtonKind::Secondary,
-            Action::PickBlacklistExe,
-        );
-        self.draw_button_v2(
-            rect(bl_ref_x, bl_btn_y, bl_ref_x + refresh_w, bl_btn_y + H_CTRL),
-            Some("\u{E72C}"),
-            refresh_lbl,
-            ButtonKind::Secondary,
-            Action::RefreshRunningApps,
-        );
-        self.draw_chip_flow(x + SP_4, y + bl_hdr_h, flow_w, &bl_chips);
-
-        // Divider between Blacklist & Whitelist
-        let mid_y = y + block1_h;
-        self.draw_row_divider(x, mid_y, w);
-
-        // Sub-block 2: Whitelist
-        let wl_title_r = if wl_wrap {
-            x + w - SP_4
-        } else {
-            x + w - SP_4 - pick_w - SP_2
-        };
-        let wl_title_max = if s.sub_whitelist.is_empty() {
-            wl_title_r
-        } else {
-            wl_title_r - 22.0
-        };
-        self.renderer.draw_text(
-            s.lbl_whitelist,
-            rect(
-                x + SP_4,
-                mid_y + 10.0,
-                wl_title_max.max(x + SP_4 + 40.0),
-                mid_y + 34.0,
-            ),
-            &self.renderer.font_body_semi,
-            p.text_primary,
-            false,
-            false,
-            true,
-        );
-        if !s.sub_whitelist.is_empty() {
-            let wl_info_cx = (x + SP_4 + estimate_text_width_dip(s.lbl_whitelist) + 12.0)
-                .min(wl_title_r - 10.0);
-            self.draw_info_button(wl_info_cx, mid_y + 22.0, s.sub_whitelist);
-        }
-        let (wl_btn_y, wl_pick_x) = if wl_wrap {
-            (mid_y + 40.0, x + SP_4)
-        } else {
-            (mid_y + 7.0, x + w - SP_4 - pick_w)
-        };
-        self.draw_button_v2(
-            rect(wl_pick_x, wl_btn_y, wl_pick_x + pick_w, wl_btn_y + H_CTRL),
-            Some("\u{E710}"),
-            s.btn_pick_exe,
-            ButtonKind::Secondary,
-            Action::PickWhitelistExe,
-        );
-        self.draw_chip_flow(x + SP_4, mid_y + wl_hdr_h, flow_w, &wl_chips);
-
-        y + card3_h
-    }
-
-    fn build_app_rule_chips(&self, is_blacklist: bool) -> Vec<(String, bool, Action)> {
-        let mut out: Vec<(String, bool, Action)> = Vec::new();
-        let active_list = if is_blacklist {
-            &self.config.force_hibernate_apps
-        } else {
-            &self.config.ignore_occlusion_apps
-        };
-        let make_act = |name: String| -> Action {
-            if is_blacklist {
-                Action::ToggleForceHibernateApp(name)
-            } else {
-                Action::ToggleIgnoreOcclusionApp(name)
-            }
-        };
-
-        for app in active_list {
-            let short = app.strip_suffix(".exe").unwrap_or(app);
-            out.push((format!("{} ×", short), true, make_act(app.clone())));
-        }
-
-        let mut suggestions: Vec<String> = Vec::new();
-        if is_blacklist {
-            for preset in ["blender.exe", "obs64.exe", "davinciresolve.exe"] {
-                if !active_list.iter().any(|a| a.eq_ignore_ascii_case(preset)) {
-                    suggestions.push(preset.to_string());
-                }
-            }
-        }
-        for run in &self.running_apps {
-            if !active_list.iter().any(|a| a.eq_ignore_ascii_case(run))
-                && !suggestions.iter().any(|s| s.eq_ignore_ascii_case(run))
-            {
-                suggestions.push(run.clone());
-            }
-        }
-
-        for sug in suggestions.into_iter().take(6) {
-            let short = sug.strip_suffix(".exe").unwrap_or(&sug);
-            out.push((format!("+ {}", short), false, make_act(sug)));
-        }
-        out
-    }
-
-    fn draw_chip_flow(
-        &mut self,
-        x: f32,
-        y: f32,
-        max_w: f32,
-        chips: &[(String, bool, Action)],
-    ) {
-        let mut cx = x;
-        let mut cy = y;
-        let chip_h = 28.0;
-        let gap = SP_2;
-
-        for (label, active, action) in chips {
-            let cw = chip_width_dip(label);
-            if cx > x && cx + cw > x + max_w {
-                cx = x;
-                cy += chip_h + gap;
-            }
-            let crc = rect(cx, cy, cx + cw, cy + chip_h);
-            self.draw_chip(crc, label, *active, false, action.clone());
-            cx += cw + gap;
-        }
-    }
-
-    /// System diagnostics, General preferences, Installation & About page (Spec 6.4).
-    fn draw_system_page(&mut self, x: f32, mut y: f32, w: f32) -> f32 {
-        let p = self.palette;
-        let s = tr(self.lang);
-
-        // 1. Running Status (2x2 KPI grid + Monitor card or Offline InfoBar)
-        y = self.draw_section_label_v2(x, y, w, s.sec_telemetry);
-        if let Some(tele) = self.telemetry.clone() {
-            let kpis = [
-                (
-                    s.kpi_mem,
-                    format!("{:.1} / VRAM {:.0}M", tele.working_set_mb, tele.vram_mb),
-                ),
-                (s.kpi_gpu, short_gpu_name(&tele.adapter_name)),
-                (
-                    s.kpi_topo,
-                    if tele.topology.contains("24H2") {
-                        "24H2+ Raised".to_string()
-                    } else {
-                        tele.topology.clone()
-                    },
-                ),
-                (
-                    s.kpi_power,
-                    if tele.on_battery {
-                        if tele.battery_saver {
-                            s.pwr_bat_saver
-                        } else {
-                            s.pwr_bat
-                        }
-                    } else {
-                        s.pwr_ac
-                    }
-                    .to_string(),
-                ),
-            ];
-
-            let cols = if w < 520.0 { 1usize } else { 2usize };
-            let kw = if cols == 1 { w } else { (w - SP_2) * 0.5 };
-            let kh = 56.0;
-            let kpi_rows = if cols == 1 { 4 } else { 2 };
-            for (i, (lbl, val)) in kpis.iter().enumerate() {
-                let col = i % cols;
-                let row = i / cols;
-                let kx = x + col as f32 * (kw + SP_2);
-                let ky = y + row as f32 * (kh + SP_2);
-                let krc = rect(kx, ky, kx + kw, ky + kh);
-                self.draw_card(krc);
-                self.renderer.draw_text(
-                    lbl,
-                    rect(kx + SP_3, ky + 8.0, kx + kw - SP_3, ky + 24.0),
-                    &self.renderer.font_caption,
-                    p.text_secondary,
-                    false,
-                    false,
-                    true,
-                );
-                self.renderer.draw_text(
-                    val,
-                    rect(kx + SP_3, ky + 26.0, kx + kw - SP_3, ky + 48.0),
-                    &self.renderer.font_body_semi,
-                    p.text_primary,
-                    false,
-                    false,
-                    true,
-                );
-            }
-            y += kpi_rows as f32 * kh + (kpi_rows - 1) as f32 * SP_2 + SP_3;
-
-            if let Some(ref m) = tele.primary {
-                let b_reattach_w = (estimate_text_width_dip(s.btn_reattach) + 24.0).clamp(96.0, 156.0);
-                let b_trim_w = (estimate_text_width_dip(s.btn_trim) + 24.0).clamp(84.0, 146.0);
-                let stack_btns = w < 620.0;
-                let mon_h = if stack_btns { 56.0 + H_CTRL + SP_3 } else { 60.0 };
-                let mrc = rect(x, y, x + w, y + mon_h);
-                self.draw_card(mrc);
-
-                let dot_col = state_color(&p, &m.state);
-                self.renderer
-                    .fill_circle(x + SP_4 + 4.0, y + 19.0, 3.8, dot_col);
-
-                let hw = if m.state == "Hibernated" || m.state == "NoVideo" {
-                    s.state_sleeping
-                } else if m.hw_decode {
-                    s.hw_decode_ok
-                } else {
-                    s.sw_decode_warn
-                };
-                let state_lbl = localized_engine_state(self.lang, &m.state);
-                let l1 = format!(
-                    "{}×{}  ·  {}  ·  {}  ·  {}  ·  {:.1} fps",
-                    m.width, m.height, state_lbl, m.render_path, hw, m.fps
-                );
-                let text_right = if stack_btns {
-                    x + w - SP_4
-                } else {
-                    x + w - SP_4 - b_reattach_w - b_trim_w - SP_2 * 2.0
-                };
-                self.renderer.draw_text(
-                    &l1,
-                    rect(x + SP_4 + 14.0, y + 9.0, text_right, y + 29.0),
-                    &self.renderer.font_body_semi,
-                    p.text_primary,
-                    false,
-                    false,
-                    true,
-                );
-                let src_line = if m.video_path.is_empty() {
-                    s.no_video_selected.to_string()
-                } else {
-                    format!("{}×{}  ·  {}", m.video_w, m.video_h, m.video_path)
-                };
-                self.renderer.draw_text(
-                    &src_line,
-                    rect(x + SP_4 + 14.0, y + 31.0, text_right, y + 49.0),
-                    &self.renderer.font_caption,
-                    p.text_secondary,
-                    false,
-                    false,
-                    true,
-                );
-
-                let (btn_y, rx_reattach, rx_trim) = if stack_btns {
-                    (y + 54.0, x + SP_4, x + SP_4 + b_reattach_w + SP_2)
-                } else {
-                    (
-                        y + (mon_h - H_CTRL) * 0.5,
-                        x + w - SP_4 - b_trim_w - SP_2 - b_reattach_w,
-                        x + w - SP_4 - b_trim_w,
-                    )
-                };
-                self.draw_button_v2(
-                    rect(rx_reattach, btn_y, rx_reattach + b_reattach_w, btn_y + H_CTRL),
-                    None,
-                    s.btn_reattach,
-                    ButtonKind::Secondary,
-                    Action::ReattachDesktop,
-                );
-                self.draw_button_v2(
-                    rect(rx_trim, btn_y, rx_trim + b_trim_w, btn_y + H_CTRL),
-                    None,
-                    s.btn_trim,
-                    ButtonKind::Secondary,
-                    Action::TrimVram,
-                );
-                y += mon_h;
-            }
-        } else {
-            y = self.draw_info_bar(
-                x,
-                y,
-                w,
-                InfoBarKind::Warn,
-                s.daemon_offline_diag,
-                Some((s.btn_start_engine, Action::StartDaemon)),
-                None,
-            );
-        }
-        y += SECTION_GAP;
-
-        // 2. General Card (Language, Theme, Layout, Autostart, Static Sync, Hotkeys)
-        y = self.draw_section_label_v2(x, y, w, s.sec_general);
-        let lang_opts = [
-            (s.opt_lang_auto, LanguageSetting::Auto),
-            ("中文", LanguageSetting::Zh),
-            ("日本語", LanguageSetting::Ja),
-            ("EN", LanguageSetting::En),
-            ("ES", LanguageSetting::Es),
-            ("FR", LanguageSetting::Fr),
-        ];
-        let lang_labels = [s.opt_lang_auto, "中文", "日本語", "EN", "ES", "FR"];
-        let theme_opts = [
-            (s.opt_theme_win11, UiThemeStyle::Win11),
-            (s.opt_theme_warm, UiThemeStyle::Warm),
-            (s.opt_theme_ocean, UiThemeStyle::Ocean),
-        ];
-        let theme_labels = [s.opt_theme_win11, s.opt_theme_warm, s.opt_theme_ocean];
-        let layout_opts = [
-            (s.opt_layout_grid, UiLayout::Grid),
-            (s.opt_layout_list, UiLayout::List),
-        ];
-        let layout_labels = [s.opt_layout_grid, s.opt_layout_list];
-
-        let h_lang = measure_segmented_row_height(w, s.lbl_language, false, &lang_labels);
-        let h_theme = measure_segmented_row_height(w, s.lbl_ui_theme, false, &theme_labels);
-        let h_layout = measure_segmented_row_height(w, s.lbl_ui_layout, false, &layout_labels);
-        let gen_h = h_lang + h_theme + h_layout + H_ROW * 3.0;
-
-        self.draw_card(rect(x, y, x + w, y + gen_h));
-        let mut gy = self.draw_segmented_row(
-            x,
-            y,
-            w,
-            s.lbl_language,
-            "",
-            &lang_opts,
-            self.config.language,
-            true,
-            Action::SetLanguage,
-        );
-        gy = self.draw_segmented_row(
-            x,
-            gy,
-            w,
-            s.lbl_ui_theme,
-            "",
-            &theme_opts,
-            self.config.ui_theme,
-            true,
-            Action::SetUiTheme,
-        );
-        gy = self.draw_segmented_row(
-            x,
-            gy,
-            w,
-            s.lbl_ui_layout,
-            "",
-            &layout_opts,
-            self.config.ui_layout,
-            true,
-            Action::SetUiLayout,
-        );
-        gy = self.draw_toggle_row(
-            x,
-            gy,
-            w,
-            s.tog_autostart,
-            "",
-            self.config.autostart,
-            true,
-            Action::ToggleAutostart,
-        );
-        gy = self.draw_toggle_row(
-            x,
-            gy,
-            w,
-            s.tog_static_sync,
-            "",
-            self.config.sync_static_wallpaper,
-            true,
-            Action::ToggleSyncStatic,
-        );
-        let _ = self.draw_toggle_row(
-            x,
-            gy,
-            w,
-            s.tog_hotkeys,
-            s.sub_hotkeys,
-            self.config.hotkeys_enabled,
-            false,
-            Action::ToggleHotkeys,
-        );
-        y += gen_h + SECTION_GAP;
-
-        // 3. Installation Card
-        y = self.draw_section_label_v2(x, y, w, s.sec_install);
-        let (status_dot, status_text, is_installed) = match &self.install_status {
-            InstallStatus::InstalledAndRunningFromInstallDir => (
-                p.status_active,
-                format!(
-                    "{}  ·  {}",
-                    s.st_installed,
-                    crate::install::installed_exe_path().display()
-                ),
-                true,
-            ),
-            InstallStatus::InstalledElsewhere(p_exe) => (
-                p.status_eco,
-                format!("{}  ·  {}", s.st_installed_elsewhere, p_exe.display()),
-                false,
-            ),
-            InstallStatus::PortableInDownloads => (p.status_eco, s.st_portable_dl.to_string(), false),
-            InstallStatus::Portable => (p.status_paused, s.st_portable.to_string(), false),
-        };
-        let inst_lbl = if is_installed {
-            s.btn_repair_shortcuts
-        } else {
-            s.btn_install_now
-        };
-        let b_inst_w = (estimate_text_width_dip(inst_lbl) + 26.0).clamp(96.0, 168.0);
-        let b_open_w = (estimate_text_width_dip(s.btn_open_folder) + 24.0).clamp(88.0, 156.0);
-        let b_rel_w = (estimate_text_width_dip(s.btn_check_update) + 24.0).clamp(88.0, 156.0);
-        let btns_total_w = b_inst_w + b_open_w + b_rel_w + SP_2 * 2.0;
-        let inst_two_rows = w < 680.0 || btns_total_w + 240.0 > w;
-        let inst_h = if inst_two_rows {
-            H_ROW_COMPACT + H_CTRL + SP_3
-        } else {
-            54.0
-        };
-
-        self.draw_card(rect(x, y, x + w, y + inst_h));
-        let status_row_h = if inst_two_rows { H_ROW_COMPACT } else { inst_h };
-        self.renderer
-            .fill_circle(x + SP_4 + 4.0, y + status_row_h * 0.5, 3.8, status_dot);
-        let status_r = if inst_two_rows {
-            x + w - SP_4
-        } else {
-            x + w - SP_4 - btns_total_w - SP_3
-        };
-        self.renderer.draw_text(
-            &status_text,
-            rect(x + SP_4 + 14.0, y, status_r, y + status_row_h),
-            &self.renderer.font_body,
-            p.text_primary,
-            false,
-            false,
-            true,
-        );
-        let (inst_by, b1_x) = if inst_two_rows {
-            (y + H_ROW_COMPACT, x + SP_4)
-        } else {
-            (y + (inst_h - H_CTRL) * 0.5, x + w - SP_4 - btns_total_w)
-        };
-        let b2_x = b1_x + b_inst_w + SP_2;
-        let b3_x = b2_x + b_open_w + SP_2;
-        self.draw_button_v2(
-            rect(b1_x, inst_by, b1_x + b_inst_w, inst_by + H_CTRL),
-            None,
-            inst_lbl,
-            if is_installed {
-                ButtonKind::Secondary
-            } else {
-                ButtonKind::Primary
-            },
-            Action::InstallToMachine,
-        );
-        self.draw_button_v2(
-            rect(b2_x, inst_by, b2_x + b_open_w, inst_by + H_CTRL),
-            None,
-            s.btn_open_folder,
-            ButtonKind::Secondary,
-            Action::OpenInstallFolder,
-        );
-        self.draw_button_v2(
-            rect(b3_x, inst_by, b3_x + b_rel_w, inst_by + H_CTRL),
-            None,
-            s.btn_check_update,
-            ButtonKind::Secondary,
-            Action::OpenReleases,
-        );
-        y += inst_h + SECTION_GAP;
-
-        // 4. About / Credits Card
-        y = self.draw_section_label_v2(x, y, w, s.sec_credits);
-        let devs = [
-            ("fUrUa", p.accent_start, s.btn_github_star, Action::OpenGithubStar),
-            (
-                "搞哥毛哥首席大技霸",
-                p.accent_end,
-                s.btn_share_project,
-                Action::ShareProject,
-            ),
-        ];
-        let stack_devs = w < 580.0;
-        let dev_h = if stack_devs {
-            SP_2 * 2.0 + 38.0 * 2.0 + SP_2
-        } else {
-            52.0
-        };
-        self.draw_card(rect(x, y, x + w, y + dev_h));
-
-        let dev_col_w = if stack_devs {
-            w - SP_4 * 2.0
-        } else {
-            (w - SP_4 * 2.0 - SP_2) * 0.5
-        };
-        for (i, (name, dot_col, btn_lbl, btn_act)) in devs.iter().enumerate() {
-            let (dx, dy, pill_h) = if stack_devs {
-                (x + SP_4, y + SP_2 + i as f32 * (38.0 + SP_2), 38.0)
-            } else {
-                (x + SP_4 + i as f32 * (dev_col_w + SP_2), y + 8.0, 36.0)
-            };
-            let pill = rect(dx, dy, dx + dev_col_w, dy + pill_h);
-            self.renderer.fill_round_rect(pill, R_CTRL, p.control_bg);
-            self.renderer
-                .stroke_round_rect(pill, R_CTRL, p.control_border, 1.0);
-            self.renderer
-                .fill_circle(dx + SP_3, dy + pill_h * 0.5, 3.4, *dot_col);
-
-            let btn_w = (estimate_text_width_dip(btn_lbl) + 22.0)
-                .clamp(76.0, (dev_col_w - 84.0).max(76.0));
-            let btn_x = dx + dev_col_w - btn_w - 6.0;
-            self.renderer.draw_text(
-                name,
-                rect(dx + 22.0, dy, btn_x - SP_2, dy + pill_h),
-                &self.renderer.font_body_semi,
-                p.text_primary,
-                false,
-                false,
-                true,
-            );
-            let btn_rc = rect(
-                btn_x,
-                dy + (pill_h - 26.0) * 0.5,
-                btn_x + btn_w,
-                dy + (pill_h + 26.0) * 0.5,
-            );
-            self.draw_button_v2(btn_rc, None, btn_lbl, ButtonKind::Secondary, btn_act.clone());
-        }
-
-        y + dev_h + SP_2
-    }
-
-    /// Circular `i` info badge right next to a setting title; clicking toggles the floating info popover.
-    pub(super) fn draw_info_button(&mut self, cx: f32, cy: f32, info_text: &str) {
-        if info_text.is_empty() {
-            return;
-        }
-        let p = self.palette;
-        let r = 6.5;
-        let hit_rc = rect(cx - 10.0, cy - 10.0, cx + 10.0, cy + 10.0);
-        let active = self
-            .active_info
-            .as_ref()
-            .is_some_and(|(txt, _, _)| txt == info_text);
-        let hov = pt_in_rect(self.mouse_x, self.mouse_y, hit_rc);
-
-        if active {
-            self.renderer.fill_circle(cx, cy, r, p.accent);
-        } else if hov {
-            self.renderer.fill_circle(cx, cy, r, p.mint_soft);
-            self.renderer.stroke_circle(cx, cy, r, p.accent, 1.0);
-        } else {
-            self.renderer
-                .stroke_circle(cx, cy, r, p.text_secondary, 0.95);
-        }
-
-        self.renderer.draw_text(
-            "i",
-            rect(cx - r, cy - r - 0.5, cx + r, cy + r),
-            &self.renderer.font_caption,
-            if active {
-                p.accent_text
-            } else if hov {
-                p.accent
-            } else {
-                p.text_secondary
-            },
-            true,
-            false,
-            true,
-        );
-        self.hits.push(HitRegion {
-            rect: hit_rc,
-            action: Action::ToggleInfo(info_text.to_string(), cx, cy),
-        });
-    }
-
-    /// Floating frosted popover anchored to the clicked `i` icon, rendered above all scrolled content.
-    fn draw_info_popover(&self, w: f32, h: f32) {
-        let Some((ref text, ax, ay)) = self.active_info else {
-            return;
-        };
-        let p = self.palette;
-        let pop_w = (estimate_text_width_dip(text) + 28.0).clamp(180.0, (w - 28.0).min(360.0));
-        let est_lines = ((estimate_text_width_dip(text) / (pop_w - 24.0)).ceil() as usize).clamp(1, 4);
-        let pop_h = 18.0 + est_lines as f32 * 17.5;
-
-        let left = (ax - 18.0).clamp(12.0, (w - pop_w - 12.0).max(12.0));
-        let mut top = ay + 13.0;
-        if top + pop_h > h - H_STATUS - 8.0 {
-            top = (ay - pop_h - 13.0).max(8.0);
-        }
-        let pop_rc = rect(left, top, left + pop_w, top + pop_h);
-
-        let shadow_rc = rect(left, top + 2.0, left + pop_w, top + pop_h + 4.0);
-        self.renderer.fill_round_rect(
-            shadow_rc,
-            8.0,
-            rgba(0, 0, 0, if p.dark { 0.36 } else { 0.14 }),
-        );
-        let bg = popover_bg_color(&p);
-        self.renderer.fill_round_rect(pop_rc, 8.0, bg);
-        self.renderer
-            .stroke_round_rect(pop_rc, 8.0, p.accent, 1.1);
-        self.renderer.draw_text(
-            text,
-            rect(left + 11.0, top + 7.0, left + pop_w - 11.0, top + pop_h - 7.0),
-            &self.renderer.font_tooltip,
-            p.text_primary,
-            false,
-            false,
-            true,
-        );
-    }
-
-    /// Floating glassmorphic card context menu styled identically to TinyFlow's current theme
-    /// (Warm / Cool / Win11 Default, Light & Dark), rendered at top z-order above all cards.
-    fn draw_card_context_menu(&mut self, w: f32, h: f32) {
-        let Some(menu) = self.card_menu.clone() else {
-            return;
-        };
-        let p = self.palette;
-        let s = tr(self.lang);
-
-        const PAD_X: f32 = 5.0;
-        const PAD_Y: f32 = 5.0;
-        const ROW_H: f32 = 28.0;
-        const SEP_H: f32 = 9.0;
-
-        let mut max_label_w = 0.0f32;
-        let mut total_h = PAD_Y * 2.0;
-        for item in &menu.items {
-            if item.label.is_empty() {
-                total_h += SEP_H;
-            } else {
-                total_h += ROW_H;
-                let is_conf = menu.confirm_cmd.is_some() && menu.confirm_cmd == item.cmd;
-                let text = if is_conf && item.cmd == Some(CardMenuCmd::DeleteFile) {
-                    s.ctx_confirm_delete_file
-                } else if is_conf && item.cmd == Some(CardMenuCmd::DeleteGroup) {
-                    s.ctx_confirm_delete_group
-                } else if is_conf && item.cmd == Some(CardMenuCmd::CleanDerivedCopies) {
-                    s.ctx_confirm_clean_derived
-                } else {
-                    item.label.as_str()
-                };
-                max_label_w = max_label_w.max(estimate_text_width_dip(text));
-            }
-        }
-        let menu_w = (max_label_w + 30.0).clamp(168.0, (w - 20.0).min(316.0));
-        let menu_rc = compute_card_menu_rect(menu.anchor_x, menu.anchor_y, menu_w, total_h, w, h);
-
-        if let Some(m) = self.card_menu.as_mut() {
-            m.rect = menu_rc;
-        }
-
-        // Layered soft ambient drop shadow + glassmorphic themed card shell
-        let shadow_outer = rect(
-            menu_rc.left - 2.0,
-            menu_rc.top + 3.0,
-            menu_rc.right + 2.0,
-            menu_rc.bottom + 7.0,
-        );
-        let shadow_inner = rect(
-            menu_rc.left,
-            menu_rc.top + 1.5,
-            menu_rc.right,
-            menu_rc.bottom + 3.5,
-        );
-        self.renderer.fill_round_rect(
-            shadow_outer,
-            10.0,
-            rgba(0, 0, 0, if p.dark { 0.30 } else { 0.10 }),
-        );
-        self.renderer.fill_round_rect(
-            shadow_inner,
-            9.0,
-            rgba(0, 0, 0, if p.dark { 0.32 } else { 0.12 }),
-        );
-        self.renderer
-            .fill_glass(menu_rc, 8.5, popover_bg_color(&p), p.glass_rim);
-        self.renderer.stroke_round_rect(
-            menu_rc,
-            8.5,
-            D2D1_COLOR_F {
-                a: if p.dark { 0.36 } else { 0.28 },
-                ..p.accent_start
-            },
-            1.0,
-        );
-
-        let mut cy = menu_rc.top + PAD_Y;
-        for item in &menu.items {
-            if item.label.is_empty() {
-                let ly = cy + SEP_H * 0.5;
-                self.renderer.draw_line(
-                    menu_rc.left + 10.0,
-                    ly,
-                    menu_rc.right - 10.0,
-                    ly,
-                    p.divider,
-                    1.0,
-                );
-                cy += SEP_H;
-                continue;
-            }
-
-            let row_rc = rect(
-                menu_rc.left + PAD_X,
-                cy + 1.0,
-                menu_rc.right - PAD_X,
-                cy + ROW_H - 1.0,
-            );
-            let is_confirm_del = menu.confirm_cmd.is_some() && menu.confirm_cmd == item.cmd;
-            let hov = !item.disabled && pt_in_rect(self.mouse_x, self.mouse_y, row_rc);
-
-            let text_color = if item.disabled {
-                D2D1_COLOR_F {
-                    a: 0.46,
-                    ..p.text_secondary
-                }
-            } else if is_confirm_del {
-                self.renderer.fill_round_rect(
-                    row_rc,
-                    6.0,
-                    rgba(220, 38, 38, if hov { 0.96 } else { 0.88 }),
-                );
-                rgba(255, 255, 255, 1.0)
-            } else if item.danger {
-                if hov {
-                    self.renderer.fill_round_rect(
-                        row_rc,
-                        6.0,
-                        rgba(220, 38, 38, if p.dark { 0.24 } else { 0.13 }),
-                    );
-                    self.renderer
-                        .stroke_round_rect(row_rc, 6.0, rgba(220, 38, 38, 0.45), 0.9);
-                }
-                p.danger
-            } else if hov {
-                self.renderer.fill_round_rect(row_rc, R_CTRL, p.card_hover);
-                p.text_primary
-            } else {
-                p.text_primary
-            };
-
-            let display_label = if is_confirm_del && item.cmd == Some(CardMenuCmd::DeleteFile) {
-                s.ctx_confirm_delete_file
-            } else if is_confirm_del && item.cmd == Some(CardMenuCmd::DeleteGroup) {
-                s.ctx_confirm_delete_group
-            } else if is_confirm_del && item.cmd == Some(CardMenuCmd::CleanDerivedCopies) {
-                s.ctx_confirm_clean_derived
-            } else {
-                item.label.as_str()
-            };
-            self.renderer.draw_text(
-                display_label,
-                rect(row_rc.left + 9.0, row_rc.top, row_rc.right - 9.0, row_rc.bottom),
-                if is_confirm_del || (hov && !item.danger) {
-                    &self.renderer.font_caption
-                } else {
-                    &self.renderer.font_small
-                },
-                text_color,
-                false,
-                false,
-                true,
-            );
-
-            if !item.disabled {
-                if let Some(cmd) = item.cmd {
-                    self.hits.push(HitRegion {
-                        rect: row_rc,
-                        action: Action::CardMenuExec(cmd),
-                    });
-                }
-            }
-            cy += ROW_H;
-        }
-    }
-
-    /// Gentle, respectful open-source GitHub Star prompt modal shown once the user has
-    /// accumulated >= 1 hour of active usage and opens the Settings window.
-    fn draw_star_prompt_modal(&mut self, w: f32, h: f32) {
-        if !self.star_prompt_open {
-            self.star_modal_rect = None;
-            return;
-        }
-        let p = self.palette;
-        let s = tr(self.lang);
-
-        // Translucent backdrop scrim
-        self.renderer.fill_round_rect(
-            rect(0.0, 0.0, w, h),
-            0.0,
-            rgba(0, 0, 0, if p.dark { 0.56 } else { 0.34 }),
-        );
-
-        let mrc = compute_star_modal_rect(w, h);
-        self.star_modal_rect = Some(mrc);
-        let left = mrc.left;
-        let top = mrc.top;
-        let mw = mrc.right - mrc.left;
-
-        // Elevated drop shadow + high-contrast themed surface
-        self.renderer.fill_round_rect(
-            rect(left, top + 4.0, mrc.right, mrc.bottom + 8.0),
-            R_OVERLAY,
-            rgba(0, 0, 0, if p.dark { 0.50 } else { 0.22 }),
-        );
-        self.renderer
-            .fill_round_rect(mrc, R_OVERLAY, popover_bg_color(&p));
-        self.renderer
-            .stroke_round_rect(mrc, R_OVERLAY, p.accent, 1.25);
-
-        // Top 3-stop gradient accent shimmer bar
-        self.renderer.fill_round_rect_gradient(
-            rect(left + 16.0, top, mrc.right - 16.0, top + 3.0),
-            1.5,
-            p.accent_start,
-            p.accent_mid,
-            p.accent_end,
-        );
-
-        // Header row: star emblem circle + open-source badge pill + close '×'
-        let cx = left + 31.0;
-        let cy = top + 28.0;
-        self.renderer.fill_circle(cx, cy, 13.0, p.mint_soft);
-        self.renderer.stroke_circle(cx, cy, 13.0, p.accent, 1.0);
-        self.renderer.draw_text(
-            "★",
-            rect(cx - 13.0, cy - 13.0, cx + 13.0, cy + 13.0),
-            &self.renderer.font_heading,
-            p.accent,
-            true,
-            false,
-            true,
-        );
-
-        let close_rc = rect(mrc.right - 34.0, top + 14.0, mrc.right - 12.0, top + 36.0);
-        let close_hov = pt_in_rect(self.mouse_x, self.mouse_y, close_rc);
-        if close_hov {
-            self.renderer
-                .fill_round_rect(close_rc, 6.0, p.control_bg);
-        }
-        self.renderer.draw_text(
-            "×",
-            close_rc,
-            &self.renderer.font_heading,
-            if close_hov {
-                p.text_primary
-            } else {
-                p.text_secondary
-            },
-            true,
-            false,
-            true,
-        );
-        self.hits.push(HitRegion {
-            rect: close_rc,
-            action: Action::StarPromptLater,
-        });
-
-        let badge_max_w = (close_rc.left - (left + 52.0) - 8.0).max(100.0);
-        let badge_w = (estimate_text_width_dip(s.star_modal_badge) + 18.0).min(badge_max_w);
-        let badge_rc = rect(left + 52.0, top + 17.0, left + 52.0 + badge_w, top + 39.0);
-        self.renderer.fill_round_rect(badge_rc, 11.0, p.control_bg);
-        self.renderer
-            .stroke_round_rect(badge_rc, 11.0, p.control_border, 0.9);
-        self.renderer.draw_text(
-            s.star_modal_badge,
-            badge_rc,
-            &self.renderer.font_caption,
-            p.text_secondary,
-            true,
-            false,
-            true,
-        );
-
-        // Title & respectful open-source body copy
-        self.renderer.draw_text(
-            s.star_modal_title,
-            rect(left + 18.0, top + 48.0, mrc.right - 18.0, top + 72.0),
-            &self.renderer.font_heading,
-            p.text_primary,
-            false,
-            false,
-            true,
-        );
-        self.renderer.draw_text(
-            s.star_modal_body,
-            rect(left + 18.0, top + 75.0, mrc.right - 18.0, top + 139.0),
-            &self.renderer.font_tooltip,
-            p.text_secondary,
-            false,
-            false,
-            false,
-        );
-
-        // Subtle clickable GitHub repository URL pill
-        let repo_rc = rect(left + 18.0, top + 142.0, mrc.right - 18.0, top + 164.0);
-        let repo_hov = pt_in_rect(self.mouse_x, self.mouse_y, repo_rc);
-        self.renderer.fill_round_rect(
-            repo_rc,
-            6.0,
-            if repo_hov { p.mint_soft } else { p.control_bg },
-        );
-        self.renderer.stroke_round_rect(
-            repo_rc,
-            6.0,
-            if repo_hov { p.accent } else { p.control_border },
-            0.9,
-        );
-        self.renderer.draw_text(
-            "github.com/DickProMax/tinyflow",
-            repo_rc,
-            &self.renderer.font_caption,
-            p.accent,
-            true,
-            false,
-            true,
-        );
-        self.hits.push(HitRegion {
-            rect: repo_rc,
-            action: Action::StarPromptAccept,
-        });
-
-        // Primary gradient CTA: "★ 前往 GitHub 点 Star"
-        let cta_rc = rect(left + 18.0, top + 174.0, mrc.right - 18.0, top + 206.0);
-        let cta_hov = pt_in_rect(self.mouse_x, self.mouse_y, cta_rc);
-        if cta_hov {
-            self.renderer.fill_round_rect_gradient(
-                cta_rc,
-                7.0,
-                p.accent_hover_start,
-                p.accent_hover_mid,
-                p.accent_hover_end,
-            );
-        } else {
-            self.renderer.fill_round_rect_gradient(
-                cta_rc,
-                7.0,
-                p.accent_start,
-                p.accent_mid,
-                p.accent_end,
-            );
-        }
-        self.renderer.draw_text(
-            s.star_btn_go,
-            cta_rc,
-            &self.renderer.font_body_semi,
-            p.accent_text,
-            true,
-            false,
-            true,
-        );
-        self.hits.push(HitRegion {
-            rect: cta_rc,
-            action: Action::StarPromptAccept,
-        });
-
-        // Secondary quiet buttons: "稍后再说" | "不再提示"
-        let sec_gap = 8.0;
-        let sec_w = (mw - 36.0 - sec_gap) * 0.5;
-        let sec_y1 = top + 212.0;
-        let sec_y2 = top + 238.0;
-
-        let later_rc = rect(left + 18.0, sec_y1, left + 18.0 + sec_w, sec_y2);
-        let later_hov = pt_in_rect(self.mouse_x, self.mouse_y, later_rc);
-        self.renderer.fill_round_rect(
-            later_rc,
-            6.0,
-            if later_hov { p.card_hover } else { p.control_bg },
-        );
-        self.renderer
-            .stroke_round_rect(later_rc, 6.0, p.control_border, 0.95);
-        self.renderer.draw_text(
-            s.star_btn_later,
-            later_rc,
-            &self.renderer.font_small,
-            p.text_primary,
-            true,
-            false,
-            true,
-        );
-        self.hits.push(HitRegion {
-            rect: later_rc,
-            action: Action::StarPromptLater,
-        });
-
-        let never_rc = rect(
-            left + 18.0 + sec_w + sec_gap,
-            sec_y1,
-            mrc.right - 18.0,
-            sec_y2,
-        );
-        let never_hov = pt_in_rect(self.mouse_x, self.mouse_y, never_rc);
-        self.renderer.fill_round_rect(
-            never_rc,
-            6.0,
-            if never_hov { p.card_hover } else { p.control_bg },
-        );
-        self.renderer
-            .stroke_round_rect(never_rc, 6.0, p.control_border, 0.95);
-        self.renderer.draw_text(
-            s.star_btn_never,
-            never_rc,
-            &self.renderer.font_small,
-            p.text_secondary,
-            true,
-            false,
-            true,
-        );
-        self.hits.push(HitRegion {
-            rect: never_rc,
-            action: Action::StarPromptDismiss,
-        });
-    }
-
-    fn draw_status_bar(&self, w: f32, h: f32) {
-        let p = self.palette;
-        let s = tr(self.lang);
-        let top = h - H_STATUS;
-        self.renderer
-            .fill_round_rect(rect(0.0, top, w, h), 0.0, p.status_bg);
-        self.renderer.draw_gradient_line(
-            0.0,
-            top,
-            w,
-            top,
-            D2D1_COLOR_F {
-                a: if p.dark { 0.38 } else { 0.28 },
-                ..p.accent_start
-            },
-            p.divider,
-            1.0,
-        );
-
-        let (right_text, over_budget) = if let Some(ref t) = self.telemetry {
-            let total = t.working_set_mb + t.vram_mb;
-            let over = total > crate::player::MEMORY_BUDGET_MB;
-            let txt = if over {
-                format!("RAM {:.0}M · VRAM {:.0}M (>256M)", t.working_set_mb, t.vram_mb)
-            } else {
-                format!("RAM {:.0}M · VRAM {:.0}M", t.working_set_mb, t.vram_mb)
-            };
-            (txt, over)
-        } else {
-            (String::new(), false)
-        };
-        let right_w = if right_text.is_empty() {
-            0.0
-        } else {
-            estimate_text_width_dip(&right_text) + 24.0
-        };
-        let left_max = (w - right_w - 16.0).max(160.0);
-
-        if let Some(ref toast) = self.toast {
-            self.renderer.fill_circle(
-                17.0,
-                top + H_STATUS * 0.5,
-                3.6,
-                p.mint_text,
-            );
-            self.renderer.draw_text(
-                toast,
-                rect(28.0, top, left_max, h),
-                &self.renderer.font_small,
-                p.mint_text,
-                false,
-                false,
-                true,
-            );
-        } else {
-            let (dot_color, left_text) = if let Some(ref t) = self.telemetry {
-                let (st, path, fps, sw_fallback) = t
-                    .primary
-                    .as_ref()
-                    .map(|m| {
-                        let active_sw = m.video_w > 0
-                            && !m.hw_decode
-                            && (m.state == "Active" || m.state == "EcoThrottled");
-                        (m.state.as_str(), m.render_path.as_str(), m.fps, active_sw)
-                    })
-                    .unwrap_or(("Idle", "Idle", 0.0, false));
-                let dot = if sw_fallback {
-                    p.status_paused
-                } else {
-                    state_color(&p, st)
-                };
-                let sw_tag = if sw_fallback { " · SW" } else { "" };
-                (
-                    dot,
-                    format!(
-                        "{} · {} · {} · {:.0}fps{}",
-                        localized_engine_state(self.lang, st),
-                        short_gpu_name(&t.adapter_name),
-                        path,
-                        fps,
-                        sw_tag
-                    ),
-                )
-            } else {
-                (p.text_secondary, s.status_offline_bar.to_string())
-            };
-            self.renderer.fill_circle(
-                17.0,
-                top + H_STATUS * 0.5,
-                6.0,
-                D2D1_COLOR_F { a: 0.24, ..dot_color },
-            );
-            self.renderer
-                .fill_circle(17.0, top + H_STATUS * 0.5, 3.5, dot_color);
-            self.renderer.draw_text(
-                &left_text,
-                rect(28.0, top, left_max, h),
-                &self.renderer.font_small,
-                p.text_secondary,
-                false,
-                false,
-                true,
-            );
-        }
-
-        if !right_text.is_empty() {
-            self.renderer.draw_text(
-                &right_text,
-                rect(left_max + 8.0, top, w - SP_4, h),
-                &self.renderer.font_small,
-                if over_budget {
-                    p.status_paused
-                } else {
-                    p.text_secondary
-                },
-                false,
-                true,
-                true,
-            );
-        }
-    }
 }
 
 fn toggle_app_rule(list: &mut Vec<String>, proc_name: &str) {
@@ -6254,7 +1740,7 @@ fn compute_card_menu_rect(
         (anchor_x - menu_w).clamp(min_x, max_x)
     };
 
-    let min_y = 8.0;
+    let min_y = H_TITLEBAR + 4.0;
     let max_y = (win_h - H_STATUS - menu_h - 6.0).max(min_y);
     let top = if anchor_y + menu_h <= win_h - H_STATUS - 6.0 {
         anchor_y.clamp(min_y, max_y)
@@ -6274,778 +1760,399 @@ fn compute_star_modal_rect(win_w: f32, win_h: f32) -> D2D_RECT_F {
     rect(left, top, left + mw, top + mh)
 }
 
-/// Safely moves a local wallpaper file into the Windows Recycle Bin (`FOF_ALLOWUNDO`) without
-/// showing system dialogs. Must run on a background worker thread, never on the UI thread.
-fn move_file_to_recycle_bin(path: &str) -> Result<(), String> {
-    if !Path::new(path).exists() {
-        return Ok(());
-    }
-    let mut wide: Vec<u16> = path.encode_utf16().collect();
-    wide.push(0);
-    wide.push(0); // SHFileOperationW requires a double-null-terminated path list
+use state::*;
+use wnd_proc::settings_wnd_proc;
 
-    unsafe {
-        let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        let mut op = SHFILEOPSTRUCTW {
-            wFunc: FO_DELETE,
-            pFrom: PCWSTR(wide.as_ptr()),
-            fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16,
-            ..Default::default()
-        };
-        let rc = SHFileOperationW(&mut op);
-        let aborted = op.fAnyOperationsAborted.as_bool();
-        if com_ok {
-            CoUninitialize();
+impl SettingsApp {
+    fn slider_geom(&self, id: SliderId) -> Option<SliderGeom> {
+        match id {
+            SliderId::ScreensaverIdle => self.sliders.screensaver,
+            SliderId::TranscodeBitrate => self.sliders.bitrate,
+            SliderId::CustomColorR => self.sliders.rgb[0],
+            SliderId::CustomColorG => self.sliders.rgb[1],
+            SliderId::CustomColorB => self.sliders.rgb[2],
         }
-        if rc == 0 && !aborted && !Path::new(path).exists() {
-            Ok(())
-        } else {
-            Err(format!("SHFileOperationW failed (code={})", rc))
+    }
+
+    fn slider_at(&self, mx: f32, my: f32) -> Option<SliderId> {
+        if self
+            .sliders.screensaver
+            .is_some_and(|sl| pt_in_rect(mx, my, sl.hit_rect))
+        {
+            return Some(SliderId::ScreensaverIdle);
+        }
+        if self
+            .sliders.bitrate
+            .is_some_and(|sl| pt_in_rect(mx, my, sl.hit_rect))
+        {
+            return Some(SliderId::TranscodeBitrate);
+        }
+        for (idx, sid) in [
+            SliderId::CustomColorR,
+            SliderId::CustomColorG,
+            SliderId::CustomColorB,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if self.sliders.rgb[idx].is_some_and(|sl| pt_in_rect(mx, my, sl.hit_rect)) {
+                return Some(sid);
+            }
+        }
+        None
+    }
+
+    fn slider_step(&self, id: SliderId) -> u32 {
+        match id {
+            SliderId::ScreensaverIdle => {
+                (self.config.screensaver_idle_secs + SCREENSAVER_IDLE_STEP_SECS / 2)
+                    / SCREENSAVER_IDLE_STEP_SECS
+            }
+            SliderId::TranscodeBitrate => {
+                bitrate_percent_to_slider_pos(self.config.transcode_bitrate_percent)
+            }
+            SliderId::CustomColorR => get_rgb_channel(self.active_custom_target_rgb(), 0) as u32,
+            SliderId::CustomColorG => get_rgb_channel(self.active_custom_target_rgb(), 1) as u32,
+            SliderId::CustomColorB => get_rgb_channel(self.active_custom_target_rgb(), 2) as u32,
+        }
+    }
+
+    fn apply_slider_step(&mut self, id: SliderId, step: u32) -> bool {
+        match id {
+            SliderId::ScreensaverIdle => {
+                let next = step.min(SCREENSAVER_IDLE_MAX_STEPS) * SCREENSAVER_IDLE_STEP_SECS;
+                if next != self.config.screensaver_idle_secs {
+                    self.config.screensaver_idle_secs = next;
+                    true
+                } else {
+                    false
+                }
+            }
+            SliderId::TranscodeBitrate => {
+                let next = slider_pos_to_bitrate_percent(step);
+                if next != self.config.transcode_bitrate_percent {
+                    self.config.transcode_bitrate_percent = next;
+                    true
+                } else {
+                    false
+                }
+            }
+            SliderId::CustomColorR | SliderId::CustomColorG | SliderId::CustomColorB => {
+                let ch = match id {
+                    SliderId::CustomColorR => 0,
+                    SliderId::CustomColorG => 1,
+                    _ => 2,
+                };
+                let cur_rgb = self.active_custom_target_rgb();
+                let next_rgb = set_rgb_channel(cur_rgb, ch, step.min(255) as u8);
+                if next_rgb != cur_rgb {
+                    self.set_active_custom_target_rgb(next_rgb);
+                    self.apply_theme_live();
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    fn slider_raw_value(&self, id: SliderId) -> u32 {
+        match id {
+            SliderId::ScreensaverIdle => self.config.screensaver_idle_secs,
+            SliderId::TranscodeBitrate => self.config.transcode_bitrate_percent as u32,
+            SliderId::CustomColorR => get_rgb_channel(self.active_custom_target_rgb(), 0) as u32,
+            SliderId::CustomColorG => get_rgb_channel(self.active_custom_target_rgb(), 1) as u32,
+            SliderId::CustomColorB => get_rgb_channel(self.active_custom_target_rgb(), 2) as u32,
+        }
+    }
+
+    fn restore_slider_raw_value(&mut self, id: SliderId, val: u32) {
+        match id {
+            SliderId::ScreensaverIdle => self.config.screensaver_idle_secs = val,
+            SliderId::TranscodeBitrate => self.config.transcode_bitrate_percent = val as u8,
+            SliderId::CustomColorR | SliderId::CustomColorG | SliderId::CustomColorB => {
+                let ch = match id {
+                    SliderId::CustomColorR => 0,
+                    SliderId::CustomColorG => 1,
+                    _ => 2,
+                };
+                let updated = set_rgb_channel(self.active_custom_target_rgb(), ch, val.min(255) as u8);
+                self.set_active_custom_target_rgb(updated);
+                self.apply_theme_live();
+            }
+        }
+    }
+
+    fn active_custom_target_rgb(&self) -> u32 {
+        match self.custom_theme.edit_target {
+            CustomColorField::Accent => self.config.custom_theme.accent_rgb,
+            CustomColorField::Surface => self.config.custom_theme.surface_rgb,
+        }
+    }
+
+    fn set_active_custom_target_rgb(&mut self, rgb: u32) {
+        match self.custom_theme.edit_target {
+            CustomColorField::Accent => self.config.custom_theme.accent_rgb = rgb & 0x00FF_FFFF,
+            CustomColorField::Surface => self.config.custom_theme.surface_rgb = rgb & 0x00FF_FFFF,
         }
     }
 }
 
-unsafe extern "system" fn settings_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    if msg == WM_GETMINMAXINFO && lparam.0 != 0 {
-        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-        let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
-        let mut min_w = (MIN_W_DIP * dpi) / 96;
-        let mut min_h = (MIN_H_DIP * dpi) / 96;
-        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            min_w = min_w.min((mi.rcWork.right - mi.rcWork.left - 24).max(480));
-            min_h = min_h.min((mi.rcWork.bottom - mi.rcWork.top - 24).max(360));
-        }
-        mmi.ptMinTrackSize.x = min_w;
-        mmi.ptMinTrackSize.y = min_h;
-        return LRESULT(0);
+fn get_rgb_channel(rgb: u32, ch: usize) -> u8 {
+    match ch {
+        0 => ((rgb >> 16) & 0xFF) as u8,
+        1 => ((rgb >> 8) & 0xFF) as u8,
+        _ => (rgb & 0xFF) as u8,
     }
+}
 
-    // Run synchronous window-positioning APIs BEFORE borrowing `SETTINGS_APP` so nested
-    // `WM_WINDOWPOSCHANGED` / `WM_SIZE` messages sent by Win32 never hit an active `RefCell` borrow.
-    if msg == WM_DPICHANGED && lparam.0 != 0 {
-        let suggested = &*(lparam.0 as *const RECT);
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            suggested.left,
-            suggested.top,
-            suggested.right - suggested.left,
-            suggested.bottom - suggested.top,
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-    } else if msg == WM_DISPLAYCHANGE {
-        clamp_window_to_monitor(hwnd);
-    }
+fn set_rgb_channel(rgb: u32, ch: usize, val: u8) -> u32 {
+    let shift = match ch {
+        0 => 16,
+        1 => 8,
+        _ => 0,
+    };
+    (rgb & 0x00FF_FFFF & !(0xFF << shift)) | ((val as u32) << shift)
+}
 
-    let (handled, deferred) = SETTINGS_APP.with(|cell| {
-        let Ok(mut borrow) = cell.try_borrow_mut() else {
-            return (false, None);
-        };
-        let Some(app) = borrow.as_mut() else {
-            return (false, None);
-        };
-
-        let mut deferred_task = None;
-        let handled = match msg {
-            WM_ERASEBKGND => true,
-            WM_PAINT => {
-                let mut ps = PAINTSTRUCT::default();
-                let _ = BeginPaint(hwnd, &mut ps);
-                app.render();
-                let _ = EndPaint(hwnd, &ps);
-                true
-            }
-            WM_SIZE => {
-                let w = (lparam.0 & 0xFFFF) as u32;
-                let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
-                if w > 0 && h > 0 {
-                    let dpi = GetDpiForWindow(hwnd).max(96) as f32;
-                    let _ = app.renderer.resize(w, h, dpi);
-                    app.request_repaint();
-                }
-                true
-            }
-            WM_DPICHANGED => {
-                let dpi = (wparam.0 & 0xFFFF).max(96) as f32;
-                let mut cr = RECT::default();
-                let _ = GetClientRect(hwnd, &mut cr);
-                let _ = app.renderer.resize(
-                    (cr.right - cr.left).max(64) as u32,
-                    (cr.bottom - cr.top).max(64) as u32,
-                    dpi,
-                );
-                app.request_repaint();
-                true
-            }
-            WM_DISPLAYCHANGE => {
-                let mut cr = RECT::default();
-                let _ = GetClientRect(hwnd, &mut cr);
-                let dpi = GetDpiForWindow(hwnd).max(96) as f32;
-                let _ = app.renderer.resize(
-                    (cr.right - cr.left).max(64) as u32,
-                    (cr.bottom - cr.top).max(64) as u32,
-                    dpi,
-                );
-                app.request_repaint();
-                true
-            }
-            WM_SETTINGCHANGE => {
-                app.palette = ThemePalette::from_system_with_style(app.config.ui_theme);
-                apply_win11_mica(hwnd, app.palette.dark);
-                app.request_repaint();
-                true
-            }
-            WM_SETCURSOR => {
-                if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
-                    let over_cover_input = app
-                        .cover_input_rect
-                        .is_some_and(|rc| pt_in_rect(app.mouse_x, app.mouse_y, rc));
-                    let over_cover_box = app
-                        .cover_preview
-                        .is_some_and(|cp| pt_in_rect(app.mouse_x, app.mouse_y, cp.vid_rect));
-                    let cursor_id = if over_cover_input {
-                        IDC_IBEAM
-                    } else if app.last_hover_idx.is_some()
-                        || app.scrollbar_hovered
-                        || app.dragging_scrollbar
-                        || app.drag_wallpaper.is_some()
-                        || app.dragging_cover_pos
-                        || over_cover_box
-                    {
-                        IDC_HAND
-                    } else {
-                        IDC_ARROW
-                    };
-                    if let Ok(cur) = LoadCursorW(None, cursor_id) {
-                        SetCursor(cur);
-                    }
-                    true
-                } else {
-                    false
-                }
-            }
-            WM_MOUSEMOVE => {
-                if !app.tracking_mouse_leave {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    if TrackMouseEvent(&mut tme).is_ok() {
-                        app.tracking_mouse_leave = true;
-                    }
-                }
-                let px = (lparam.0 & 0xFFFF) as i16 as f32;
-                let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                let scale = 96.0 / app.renderer.dpi;
-                app.mouse_x = px * scale;
-                app.mouse_y = py * scale;
-
-                if app.dragging_scrollbar {
-                    if let Some(sb) = app.scrollbar {
-                        let track_h = sb.track_rect.bottom - sb.track_rect.top;
-                        let new_scroll = compute_scroll_from_drag(
-                            app.mouse_y,
-                            sb.track_rect.top,
-                            track_h,
-                            sb.thumb_h,
-                            app.drag_grab_offset,
-                            app.max_scroll,
-                        );
-                        if (new_scroll - app.scroll_y).abs() > 0.25 {
-                            app.scroll_y = new_scroll;
-                            app.active_info = None;
-                            app.request_repaint();
-                        }
-                    }
-                    return (true, None);
-                }
-
-                if app.dragging_cover_pos {
-                    if let Some(cp) = app.cover_preview {
-                        let active_path = app.config.video_path.clone();
-                        if !active_path.is_empty() {
-                            let new_off = compute_cover_offset_from_drag(
-                                app.mouse_x,
-                                cp.vid_rect,
-                                cp.crop_rect,
-                                app.cover_drag_grab_x,
-                                cp.has_horiz_crop,
-                            );
-                            if new_off != app.config.active_cover_offset_x() {
-                                app.config.set_cover_offset_for(&active_path, new_off);
-                                app.push_cover_offset_live(false);
-                                app.request_repaint();
-                            }
-                        }
-                    }
-                    return (true, None);
-                }
-
-                if let Some(ref mut drag) = app.drag_wallpaper {
-                    let dx = app.mouse_x - drag.start_x;
-                    let dy = app.mouse_y - drag.start_y;
-                    if !drag.active && (dx * dx + dy * dy) >= 36.0 {
-                        drag.active = true;
-                        app.active_info = None;
-                    }
-                    if drag.active {
-                        let (vp_top, vp_bottom) = app.body_bounds;
-                        if app.max_scroll > 0.0 {
-                            if app.mouse_y < vp_top + 28.0 {
-                                app.scroll_y = (app.scroll_y - 16.0).max(0.0);
-                            } else if app.mouse_y > vp_bottom - 28.0 {
-                                app.scroll_y = (app.scroll_y + 16.0).min(app.max_scroll);
-                            }
-                        }
-                        drag.target_idx = compute_drag_target_index(
-                            &app.library_items,
-                            app.mouse_x,
-                            app.mouse_y,
-                            drag.source_idx,
-                        );
-                        app.request_repaint();
-                    }
-                    return (true, None);
-                }
-
-                let mut info_dismissed = false;
-                if let Some((_, cx, cy)) = app.active_info {
-                    // Matches the ±10 DIP click hitbox with a small comfort margin.
-                    if (app.mouse_x - cx).abs() > 11.5 || (app.mouse_y - cy).abs() > 11.5 {
-                        app.active_info = None;
-                        info_dismissed = true;
-                    }
-                }
-                let star_open = app.star_prompt_open;
-                let menu_open = app.card_menu.is_some();
-                let sb_hov = !star_open
-                    && !menu_open
-                    && app
-                        .scrollbar
-                        .is_some_and(|sb| pt_in_rect(app.mouse_x, app.mouse_y, sb.track_rect));
-                let sb_changed = sb_hov != app.scrollbar_hovered;
-                app.scrollbar_hovered = sb_hov;
-                let hover_idx = if sb_hov {
-                    None
-                } else if star_open {
-                    app.hits.iter().rposition(|h| {
-                        matches!(
-                            h.action,
-                            Action::StarPromptAccept
-                                | Action::StarPromptLater
-                                | Action::StarPromptDismiss
-                        ) && pt_in_rect(app.mouse_x, app.mouse_y, h.rect)
-                    })
-                } else if menu_open {
-                    app.hits.iter().rposition(|h| {
-                        matches!(h.action, Action::CardMenuExec(_))
-                            && pt_in_rect(app.mouse_x, app.mouse_y, h.rect)
-                    })
-                } else {
-                    app.hits
-                        .iter()
-                        .rposition(|h| pt_in_rect(app.mouse_x, app.mouse_y, h.rect))
-                };
-                let hover_changed = hover_idx != app.last_hover_idx;
-                app.last_hover_idx = hover_idx;
-                if hover_changed || info_dismissed || sb_changed {
-                    app.request_repaint();
-                }
-                true
-            }
-            WM_MOUSELEAVE_MSG => {
-                app.tracking_mouse_leave = false;
-                let had_state = app.last_hover_idx.is_some()
-                    || app.active_info.is_some()
-                    || app.scrollbar_hovered
-                    || app.mouse_x >= 0.0;
-                app.mouse_x = -1.0;
-                app.mouse_y = -1.0;
-                app.last_hover_idx = None;
-                app.scrollbar_hovered = false;
-                app.active_info = None;
-                if had_state {
-                    app.request_repaint();
-                }
-                true
-            }
-            WM_ACTIVATE => {
-                if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
-                    app.commit_cover_input();
-                    let had_state = app.active_info.is_some()
-                        || app.card_menu.is_some()
-                        || app.last_hover_idx.is_some()
-                        || app.scrollbar_hovered
-                        || app.dragging_scrollbar
-                        || app.dragging_cover_pos
-                        || app.drag_wallpaper.is_some();
-                    if app.dragging_scrollbar || app.dragging_cover_pos || app.drag_wallpaper.is_some() {
-                        app.dragging_scrollbar = false;
-                        app.dragging_cover_pos = false;
-                        app.drag_wallpaper = None;
-                        let _ = ReleaseCapture();
-                    }
-                    app.active_info = None;
-                    app.card_menu = None;
-                    app.last_hover_idx = None;
-                    app.scrollbar_hovered = false;
-                    app.mouse_x = -1.0;
-                    app.mouse_y = -1.0;
-                    app.tracking_mouse_leave = false;
-                    if had_state {
-                        app.request_repaint();
-                    }
-                }
-                false
-            }
-            WM_LBUTTONDOWN => {
-                let px = (lparam.0 & 0xFFFF) as i16 as f32;
-                let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                let scale = 96.0 / app.renderer.dpi;
-                app.mouse_x = px * scale;
-                app.mouse_y = py * scale;
-                if !app.star_prompt_open && app.card_menu.is_none() {
-                    if let Some(sb) = app.scrollbar {
-                        if pt_in_rect(app.mouse_x, app.mouse_y, sb.track_rect) {
-                            app.active_info = None;
-                            app.dragging_scrollbar = true;
-                            let on_thumb = app.mouse_y >= sb.thumb_top
-                                && app.mouse_y <= sb.thumb_top + sb.thumb_h;
-                            if on_thumb {
-                                app.drag_grab_offset = app.mouse_y - sb.thumb_top;
-                            } else {
-                                // Clicked on empty track: jump thumb center immediately to pointer & drag.
-                                app.drag_grab_offset = sb.thumb_h * 0.5;
-                                let track_h = sb.track_rect.bottom - sb.track_rect.top;
-                                app.scroll_y = compute_scroll_from_drag(
-                                    app.mouse_y,
-                                    sb.track_rect.top,
-                                    track_h,
-                                    sb.thumb_h,
-                                    app.drag_grab_offset,
-                                    app.max_scroll,
-                                );
-                            }
-                            let _ = SetCapture(hwnd);
-                            app.request_repaint();
-                            return (true, None);
-                        }
-                    }
-
-                    // Clicking inside the numeric `X [ 50 ] %` coordinate input focuses it for direct typing.
-                    if let Some(in_rc) = app.cover_input_rect {
-                        let (vp_top, vp_bottom) = app.body_bounds;
-                        if app.mouse_y >= vp_top
-                            && app.mouse_y <= vp_bottom
-                            && pt_in_rect(app.mouse_x, app.mouse_y, in_rc)
-                        {
-                            app.focus_cover_input();
-                            return (true, None);
-                        }
-                    }
-                    if app.cover_input_focused {
-                        app.commit_cover_input();
-                    }
-
-                    // Dragging inside the Cover visual framing preview box pans Cover framing live.
-                    if let Some(cp) = app.cover_preview {
-                        let (vp_top, vp_bottom) = app.body_bounds;
-                        if app.mouse_y >= vp_top
-                            && app.mouse_y <= vp_bottom
-                            && pt_in_rect(app.mouse_x, app.mouse_y, cp.vid_rect)
-                        {
-                            app.active_info = None;
-                            app.dragging_cover_pos = true;
-                            let crop_w = cp.crop_rect.right - cp.crop_rect.left;
-                            app.cover_drag_grab_x = if cp.has_horiz_crop
-                                && pt_in_rect(app.mouse_x, app.mouse_y, cp.crop_rect)
-                            {
-                                app.mouse_x - cp.crop_rect.left
-                            } else {
-                                crop_w * 0.5
-                            };
-                            let active_path = app.config.video_path.clone();
-                            if !active_path.is_empty() {
-                                let new_off = compute_cover_offset_from_drag(
-                                    app.mouse_x,
-                                    cp.vid_rect,
-                                    cp.crop_rect,
-                                    app.cover_drag_grab_x,
-                                    cp.has_horiz_crop,
-                                );
-                                if new_off != app.config.active_cover_offset_x() {
-                                    app.config.set_cover_offset_for(&active_path, new_off);
-                                    app.push_cover_offset_live(false);
-                                }
-                            }
-                            let _ = SetCapture(hwnd);
-                            app.request_repaint();
-                            return (true, None);
-                        }
-                    }
-
-                    // Arm click-vs-drag reorder when pressing on a wallpaper card/row body
-                    // (skipping child action buttons like Remove `×`, `⋯`, or Group pill).
-                    if app.tab == Tab::Wallpapers && app.config.library.len() > 1 {
-                        let (vp_top, vp_bottom) = app.body_bounds;
-                        if app.mouse_y >= vp_top && app.mouse_y <= vp_bottom {
-                            let top_action = app
-                                .hits
-                                .iter()
-                                .rev()
-                                .find(|h| pt_in_rect(app.mouse_x, app.mouse_y, h.rect))
-                                .map(|h| &h.action);
-                            let is_card_body_press = matches!(
-                                top_action,
-                                Some(Action::ApplyVideo(_))
-                                    | Some(Action::ToggleVideoInActiveGroup(_))
-                            );
-                            // If clicking directly on the top-right group pill (`rect.width <= 62`),
-                            // let it toggle immediately instead of starting a drag.
-                            let on_small_pill = app
-                                .hits
-                                .iter()
-                                .rev()
-                                .find(|h| pt_in_rect(app.mouse_x, app.mouse_y, h.rect))
-                                .is_some_and(|h| {
-                                    matches!(h.action, Action::ToggleVideoInActiveGroup(_))
-                                        && (h.rect.right - h.rect.left) <= 64.0
-                                });
-                            if is_card_body_press && !on_small_pill {
-                                if let Some(item) = app
-                                    .library_items
-                                    .iter()
-                                    .find(|it| pt_in_rect(app.mouse_x, app.mouse_y, it.rect))
-                                    .cloned()
-                                {
-                                    app.drag_wallpaper = Some(LibraryDragState {
-                                        source_idx: item.index,
-                                        path: item.path,
-                                        start_x: app.mouse_x,
-                                        start_y: app.mouse_y,
-                                        grab_dx: app.mouse_x - item.rect.left,
-                                        grab_dy: app.mouse_y - item.rect.top,
-                                        item_w: item.rect.right - item.rect.left,
-                                        item_h: item.rect.bottom - item.rect.top,
-                                        active: false,
-                                        target_idx: item.index,
-                                    });
-                                    let _ = SetCapture(hwnd);
-                                    return (true, None);
-                                }
-                            }
-                        }
-                    }
-                }
-                deferred_task = app.handle_click();
-                true
-            }
-            WM_LBUTTONUP => {
-                let px = (lparam.0 & 0xFFFF) as i16 as f32;
-                let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                let scale = 96.0 / app.renderer.dpi;
-                app.mouse_x = px * scale;
-                app.mouse_y = py * scale;
-                if app.dragging_scrollbar {
-                    app.dragging_scrollbar = false;
-                    let _ = ReleaseCapture();
-                    app.request_repaint();
-                } else if app.dragging_cover_pos {
-                    app.dragging_cover_pos = false;
-                    let _ = ReleaseCapture();
-                    app.push_cover_offset_live(true);
-                    app.request_repaint();
-                } else if let Some(drag) = app.drag_wallpaper.take() {
-                    let _ = ReleaseCapture();
-                    if drag.active {
-                        app.commit_wallpaper_reorder(drag.source_idx, drag.target_idx);
-                        app.request_repaint();
-                    } else {
-                        deferred_task = app.handle_click();
-                    }
-                }
-                true
-            }
-            WM_RBUTTONUP => {
-                if app.star_prompt_open {
-                    return (true, None);
-                }
-                let px = (lparam.0 & 0xFFFF) as i16 as f32;
-                let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                let scale = 96.0 / app.renderer.dpi;
-                app.mouse_x = px * scale;
-                app.mouse_y = py * scale;
-                if app.tab == Tab::Wallpapers {
-                    let card_path = app.hits.iter().rev().find_map(|h| {
-                        if !pt_in_rect(app.mouse_x, app.mouse_y, h.rect) {
-                            return None;
-                        }
-                        match &h.action {
-                            Action::ApplyVideo(p)
-                            | Action::ToggleVideoInActiveGroup(p)
-                            | Action::OpenCardMenu(p, _, _) => Some(p.clone()),
-                            _ => None,
-                        }
-                    });
-                    if let Some(path) = card_path {
-                        if !app.missing_paths.contains(&path) {
-                            app.open_card_context_menu(path, app.mouse_x, app.mouse_y);
-                        } else if app.card_menu.take().is_some() {
-                            app.request_repaint();
-                        }
-                    } else if app.card_menu.take().is_some() {
-                        app.request_repaint();
-                    }
-                } else if app.card_menu.take().is_some() {
-                    app.request_repaint();
-                }
-                true
-            }
-            WM_CAPTURECHANGED => {
-                if app.dragging_scrollbar || app.dragging_cover_pos || app.drag_wallpaper.is_some() {
-                    app.dragging_scrollbar = false;
-                    app.dragging_cover_pos = false;
-                    app.drag_wallpaper = None;
-                    app.request_repaint();
-                }
-                true
-            }
-            WM_CHAR => {
-                if app.cover_input_focused {
-                    let ch = (wparam.0 & 0xFFFF) as u32;
-                    if let Some(c) = char::from_u32(ch) {
-                        if c.is_ascii_digit() {
-                            if app.cover_input_replace_on_type {
-                                app.cover_input_buf.clear();
-                                app.cover_input_replace_on_type = false;
-                            }
-                            if app.cover_input_buf.len() < 3 {
-                                app.cover_input_buf.push(c);
-                            }
-                            let cur = app.config.active_cover_offset_x();
-                            let val = parse_cover_coord_input(&app.cover_input_buf, cur);
-                            if app.cover_input_buf.parse::<u32>().is_ok_and(|n| n > 100) {
-                                app.cover_input_buf = "100".to_string();
-                            }
-                            let active_path = app.config.video_path.clone();
-                            if !active_path.is_empty() && val != cur {
-                                app.config.set_cover_offset_for(&active_path, val);
-                                app.push_cover_offset_live(false);
-                            }
-                            app.request_repaint();
-                        }
-                    }
-                    true
-                } else {
-                    false
-                }
-            }
-            WM_KEYDOWN => {
-                let vk = wparam.0 as u16;
-                let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-                let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-                if app.cover_input_focused {
-                    match vk {
-                        x if x == VK_RETURN.0 => {
-                            app.commit_cover_input();
-                            return (true, None);
-                        }
-                        x if x == VK_ESCAPE.0 => {
-                            app.cancel_cover_input();
-                            return (true, None);
-                        }
-                        x if x == VK_BACK.0 => {
-                            if app.cover_input_replace_on_type {
-                                app.cover_input_buf.clear();
-                                app.cover_input_replace_on_type = false;
-                            } else {
-                                app.cover_input_buf.pop();
-                            }
-                            if !app.cover_input_buf.is_empty() {
-                                let cur = app.config.active_cover_offset_x();
-                                let val = parse_cover_coord_input(&app.cover_input_buf, cur);
-                                let active_path = app.config.video_path.clone();
-                                if !active_path.is_empty() && val != cur {
-                                    app.config.set_cover_offset_for(&active_path, val);
-                                    app.push_cover_offset_live(false);
-                                }
-                            }
-                            app.request_repaint();
-                            return (true, None);
-                        }
-                        x if x == VK_LEFT.0 || x == VK_DOWN.0 => {
-                            app.nudge_cover_offset(if shift { -5 } else { -1 });
-                            return (true, None);
-                        }
-                        x if x == VK_RIGHT.0 || x == VK_UP.0 => {
-                            app.nudge_cover_offset(if shift { 5 } else { 1 });
-                            return (true, None);
-                        }
-                        _ => {}
-                    }
-                }
-                if vk == VK_ESCAPE.0 {
-                    if app.dragging_cover_pos {
-                        app.dragging_cover_pos = false;
-                        let _ = ReleaseCapture();
-                        app.request_repaint();
-                    } else if app.drag_wallpaper.take().is_some() {
-                        let _ = ReleaseCapture();
-                        app.request_repaint();
-                    } else if app.star_prompt_open {
-                        app.handle_star_modal_action(Action::StarPromptLater);
-                    } else if app.card_menu.take().is_some() {
-                        app.last_hover_idx = None;
-                        app.request_repaint();
-                    } else {
-                        let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
-                    }
-                    true
-                } else if ctrl {
-                    let next_tab = match vk {
-                        0x31 => Some(Tab::Wallpapers),
-                        0x32 => Some(Tab::Playback),
-                        0x33 => Some(Tab::Power),
-                        0x34 => Some(Tab::System),
-                        _ => None,
-                    };
-                    if let Some(t) = next_tab {
-                        if app.tab != t {
-                            app.commit_cover_input();
-                            app.tab = t;
-                            app.scroll_y = 0.0;
-                            app.active_info = None;
-                            app.card_menu = None;
-                            app.toast = None;
-                            if t == Tab::Power {
-                                app.running_apps = enumerate_running_window_apps();
-                            }
-                            app.request_repaint();
-                        }
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-            }
-            WM_MOUSEWHEEL => {
-                if app.star_prompt_open {
-                    return (true, None);
-                }
-                let raw_delta = ((wparam.0 >> 16) as u16) as i16;
-                let over_cover_ctrl = app
-                    .cover_input_rect
-                    .is_some_and(|rc| pt_in_rect(app.mouse_x, app.mouse_y, rc))
-                    || app
-                        .cover_preview
-                        .is_some_and(|cp| pt_in_rect(app.mouse_x, app.mouse_y, cp.vid_rect));
-                if over_cover_ctrl && app.card_menu.is_none() && !app.dragging_scrollbar {
-                    let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-                    let step = if shift { 5 } else { 2 };
-                    let delta = if raw_delta > 0 { step } else { -step };
-                    app.nudge_cover_offset(delta);
-                    return (true, None);
-                }
-                let delta = raw_delta as f32;
-                app.scroll_y = (app.scroll_y - delta * 0.42).clamp(0.0, app.max_scroll);
-                app.active_info = None;
-                app.card_menu = None;
-                app.request_repaint();
-                true
-            }
-            WM_DROPFILES => {
-                let hdrop = HDROP(wparam.0 as *mut _);
-                let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
-                let mut paths = Vec::new();
-                for i in 0..count {
-                    let len = DragQueryFileW(hdrop, i, None);
-                    if len > 0 {
-                        let mut buf = vec![0u16; (len + 1) as usize];
-                        let copied = DragQueryFileW(hdrop, i, Some(&mut buf));
-                        if copied > 0 {
-                            paths.push(String::from_utf16_lossy(&buf[..copied as usize]));
-                        }
-                    }
-                }
-                DragFinish(hdrop);
-                app.import_paths(paths);
-                true
-            }
-            WM_THUMBNAIL_READY => {
-                app.request_repaint();
-                true
-            }
-            WM_OPTIMIZE_DONE => {
-                app.handle_optimize_done();
-                true
-            }
-            WM_TELEMETRY_READY => {
-                app.handle_telemetry_ready();
-                true
-            }
-            WM_INSTALL_DONE => {
-                app.handle_install_done();
-                true
-            }
-            WM_DELETE_DONE => {
-                app.handle_delete_done();
-                true
-            }
-            WM_TIMER => {
-                if wparam.0 == TIMER_WAVE_ANIM {
-                    if app.optimizing
-                        && IsWindowVisible(hwnd).as_bool()
-                        && !IsIconic(hwnd).as_bool()
-                    {
-                        app.wave_phase = (app.wave_phase + 0.14) % (std::f32::consts::TAU * 64.0);
-                        app.request_repaint();
-                    } else if !app.optimizing {
-                        let _ = KillTimer(hwnd, TIMER_WAVE_ANIM);
-                    }
-                } else if wparam.0 == TIMER_TELEMETRY_POLL
-                    && IsWindowVisible(hwnd).as_bool()
-                    && !IsIconic(hwnd).as_bool()
-                {
-                    app.request_async_telemetry();
-                }
-                true
-            }
-            WM_DESTROY => {
-                let _ = KillTimer(hwnd, TIMER_WAVE_ANIM);
-                PostQuitMessage(0);
-                true
-            }
-            _ => false,
-        };
-        (handled, deferred_task)
-    });
-
-    if let Some(task) = deferred {
-        run_deferred_ui_task(task);
-    }
-
-    if handled {
-        LRESULT(if msg == WM_ERASEBKGND || msg == WM_SETCURSOR {
-            1
-        } else {
-            0
-        })
+fn bitrate_percent_to_slider_pos(pct: u8) -> u32 {
+    if pct == 0 {
+        BITRATE_SLIDER_AUTO
     } else {
-        DefWindowProcW(hwnd, msg, wparam, lparam)
+        (pct as u32).clamp(BITRATE_SLIDER_MIN, BITRATE_SLIDER_AUTO - 1)
+    }
+}
+
+fn slider_pos_to_bitrate_percent(pos: u32) -> u8 {
+    if pos >= BITRATE_SLIDER_AUTO {
+        0
+    } else {
+        pos.clamp(BITRATE_SLIDER_MIN, BITRATE_SLIDER_AUTO - 1) as u8
+    }
+}
+
+fn format_transcode_bitrate_pct(pct: u8, auto_label: &str) -> String {
+    if pct == 0 {
+        auto_label.to_string()
+    } else {
+        format!("{}%", pct.clamp(10, 95))
+    }
+}
+
+fn format_screensaver_delay(secs: u32, off_label: &str) -> String {
+    if secs == 0 {
+        off_label.to_string()
+    } else if secs.is_multiple_of(30) {
+        let whole = secs / 60;
+        let half = if secs % 60 == 30 { 5 } else { 0 };
+        format!("{whole}.{half}m")
+    } else if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}m{}s", secs / 60, secs % 60)
+    }
+}
+
+fn nav_tab_item_y(body_top: f32, tab: Tab) -> f32 {
+    let idx = match tab {
+        Tab::Wallpapers => 0,
+        Tab::Playback => 1,
+        Tab::Power => 2,
+        Tab::System => 3,
+    };
+    body_top + 54.0 + idx as f32 * (NAV_ITEM_H + SP_1)
+}
+
+fn classify_window_hit_test(
+    x_dip: f32,
+    y_dip: f32,
+    w_dip: f32,
+    h_dip: f32,
+    zoomed: bool,
+    has_modal: bool,
+) -> u32 {
+    if !zoomed && !has_modal {
+        const BORDER: f32 = 5.0;
+        const CORNER: f32 = 8.0;
+        let left = x_dip < BORDER;
+        let right = x_dip >= w_dip - BORDER;
+        let top = y_dip < BORDER;
+        let bottom = y_dip >= h_dip - BORDER;
+
+        if y_dip < CORNER && x_dip < CORNER {
+            return HTTOPLEFT;
+        }
+        if y_dip < CORNER && x_dip >= w_dip - CORNER {
+            return HTTOPRIGHT;
+        }
+        if y_dip >= h_dip - CORNER && x_dip < CORNER {
+            return HTBOTTOMLEFT;
+        }
+        if y_dip >= h_dip - CORNER && x_dip >= w_dip - CORNER {
+            return HTBOTTOMRIGHT;
+        }
+        if top {
+            return HTTOP;
+        }
+        if bottom {
+            return HTBOTTOM;
+        }
+        if left {
+            return HTLEFT;
+        }
+        if right {
+            return HTRIGHT;
+        }
+    }
+
+    if (0.0..H_TITLEBAR).contains(&y_dip) {
+        if x_dip >= w_dip - CAPTION_BTN_W * 3.0 {
+            return HTCLIENT;
+        }
+        if !has_modal {
+            return HTCAPTION;
+        }
+    }
+
+    HTCLIENT
+}
+
+fn format_diagnostics_report(
+    config: &AppConfig,
+    telemetry: Option<&DaemonTelemetry>,
+    dpi: f32,
+) -> String {
+    let dpi_pct = ((dpi / 96.0) * 100.0).round() as u32;
+    let mut out = String::new();
+    out.push_str(&format!("TinyFlow v{}\n", APP_VERSION));
+    let theme_desc = if config.ui_theme == UiThemeStyle::Custom {
+        format!(
+            "custom({}/{}/{})",
+            format_hex_rgb(config.custom_theme.accent_rgb),
+            format_hex_rgb(config.custom_theme.surface_rgb),
+            config.custom_theme.mode.as_str()
+        )
+    } else {
+        config.ui_theme.as_str().to_string()
+    };
+    out.push_str(&format!(
+        "UI Theme: {} | Layout: {:?} | DPI Scale: {}%\n",
+        theme_desc,
+        config.ui_layout,
+        dpi_pct
+    ));
+    out.push_str(&format!(
+        "Config: scale={:?}, fps_cap={}, speed={}%, dim={}%, screensaver={}s\n",
+        config.scale_mode,
+        config.fps_cap,
+        config.speed_percent,
+        config.dim_percent,
+        config.screensaver_idle_secs
+    ));
+    out.push_str(&format!(
+        "Eco: occlusion={:?}, hibernate={}s, fullscreen_hib={}, prefer_igpu={}, eco_qos={}, library_items={}\n",
+        config.occlusion_mode,
+        config.hibernate_delay_secs,
+        config.hibernate_on_fullscreen,
+        config.prefer_igpu,
+        config.eco_qos,
+        config.library.len()
+    ));
+    if let Some(t) = telemetry {
+        out.push_str(&format!(
+            "Engine: GPU={}, Topology={}, RAM={:.1}MB, VRAM={:.1}MB, OnBattery={}, BatterySaver={}\n",
+            short_gpu_name(&t.adapter_name),
+            t.topology,
+            t.working_set_mb,
+            t.vram_mb,
+            t.on_battery,
+            t.battery_saver
+        ));
+        if let Some(ref m) = t.primary {
+            out.push_str(&format!(
+                "Display: {}x{}, State={}, RenderPath={}, HwDecode={}, FPS={:.1}, Source={}x{}\n",
+                m.width,
+                m.height,
+                m.state,
+                m.render_path,
+                m.hw_decode,
+                m.fps,
+                m.video_w,
+                m.video_h
+            ));
+        }
+    } else {
+        out.push_str("Engine: Offline\n");
+    }
+    out
+}
+
+fn append_diagnostics_extras(
+    out: &mut String,
+    flight_report: Option<&str>,
+    last_crash: Option<&str>,
+) {
+    if let Some(flight) = flight_report {
+        let trimmed = flight.trim();
+        if !trimmed.is_empty() {
+            out.push_str("--- Flight Recorder ---\n");
+            out.push_str(trimmed);
+            out.push('\n');
+        }
+    }
+    if let Some(crash) = last_crash {
+        let trimmed = crash.trim();
+        if !trimmed.is_empty() {
+            out.push_str("--- Last Crash Summary ---\n");
+            out.push_str(trimmed);
+            out.push('\n');
+        }
+    }
+}
+
+fn compute_slider_frac_from_x(mouse_x: f32, track_left: f32, track_right: f32) -> f32 {
+    let width = (track_right - track_left).max(1.0);
+    ((mouse_x - track_left) / width).clamp(0.0, 1.0)
+}
+
+fn compute_slider_value_from_x(
+    mouse_x: f32,
+    track_left: f32,
+    track_right: f32,
+    min: u32,
+    max: u32,
+) -> u32 {
+    if max <= min {
+        return min;
+    }
+    let frac = compute_slider_frac_from_x(mouse_x, track_left, track_right);
+    min + (frac * (max - min) as f32).round() as u32
+}
+
+/// Quantizes continuous `frac` (`0.0..=1.0`) to an integer step with ±12% boundary hysteresis
+/// so slight hand tremor near a step edge never flickers the displayed value back and forth.
+fn compute_slider_step_with_hysteresis(
+    frac: f32,
+    min: u32,
+    max: u32,
+    current_step: u32,
+) -> u32 {
+    if max <= min {
+        return min;
+    }
+    let f = frac.clamp(0.0, 1.0);
+    if f <= 0.002 {
+        return min;
+    }
+    if f >= 0.998 {
+        return max;
+    }
+    let pos = min as f32 + f * (max - min) as f32;
+    let cur = current_step.clamp(min, max);
+    if (pos - cur as f32).abs() < 0.62 {
+        cur
+    } else {
+        pos.round().clamp(min as f32, max as f32) as u32
     }
 }
 
@@ -7080,13 +2187,14 @@ fn parse_cover_coord_input(text: &str, fallback: u8) -> u8 {
 }
 
 /// Computes the full video canvas rect (`vid_rc`), the visible screen viewfinder rect (`crop_rc`),
-/// and whether horizontal left/right cropping is active for the Cover framing visual preview.
+/// and whether horizontal or vertical cropping is active for the Cover framing visual preview.
 fn compute_cover_preview_rects(
     slot_rc: D2D_RECT_F,
     vid_ar: f32,
     mon_ar: f32,
     cover_offset_x: u8,
-) -> (D2D_RECT_F, D2D_RECT_F, bool) {
+    cover_offset_y: u8,
+) -> (D2D_RECT_F, D2D_RECT_F, bool, bool) {
     let pad = 6.0;
     let avail_w = (slot_rc.right - slot_rc.left - pad * 2.0).max(40.0);
     let avail_h = (slot_rc.bottom - slot_rc.top - pad * 2.0).max(28.0);
@@ -7106,15 +2214,19 @@ fn compute_cover_preview_rects(
         let extra = (vw - crop_w).max(0.0);
         let frac = cover_offset_x.min(100) as f32 / 100.0;
         let cl = vl + extra * frac;
-        (vid_rc, rect(cl, vt, cl + crop_w, vt + vh), true)
-    } else {
+        (vid_rc, rect(cl, vt, cl + crop_w, vt + vh), true, false)
+    } else if mon_ar > vid_ar + 0.005 {
         let crop_h = (vh * (vid_ar / mon_ar)).clamp(16.0, vh);
-        let ct = vt + (vh - crop_h) * 0.5;
-        (vid_rc, rect(vl, ct, vl + vw, ct + crop_h), false)
+        let extra = (vh - crop_h).max(0.0);
+        let frac = cover_offset_y.min(100) as f32 / 100.0;
+        let ct = vt + extra * frac;
+        (vid_rc, rect(vl, ct, vl + vw, ct + crop_h), false, true)
+    } else {
+        (vid_rc, vid_rc, false, false)
     }
 }
 
-/// Maps pointer X while dragging inside the Cover visual preview box into `0..=100` offset.
+/// Maps pointer X while dragging inside the Cover visual preview box into `0..=100` horizontal offset.
 fn compute_cover_offset_from_drag(
     mouse_x: f32,
     vid_rc: D2D_RECT_F,
@@ -7133,6 +2245,21 @@ fn compute_cover_offset_from_drag(
         let frac = ((mouse_x - vid_rc.left) / vw).clamp(0.0, 1.0);
         (frac * 100.0).round() as u8
     }
+}
+
+/// Maps pointer Y while dragging inside a portrait/tall Cover preview box into `0..=100` vertical offset.
+fn compute_cover_offset_y_from_drag(
+    mouse_y: f32,
+    vid_rc: D2D_RECT_F,
+    crop_rc: D2D_RECT_F,
+    grab_y: f32,
+) -> u8 {
+    let vh = (vid_rc.bottom - vid_rc.top).max(1.0);
+    let ch = (crop_rc.bottom - crop_rc.top).clamp(1.0, vh);
+    let travel = (vh - ch).max(1.0);
+    let desired_top = mouse_y - grab_y;
+    let frac = ((desired_top - vid_rc.top) / travel).clamp(0.0, 1.0);
+    (frac * 100.0).round() as u8
 }
 
 #[cfg(test)]
@@ -7272,7 +2399,12 @@ mod tests {
             };
             0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
         }
-        for style in [UiThemeStyle::Warm, UiThemeStyle::Ocean, UiThemeStyle::Win11] {
+        for style in [
+            UiThemeStyle::Warm,
+            UiThemeStyle::Ocean,
+            UiThemeStyle::Win11,
+            UiThemeStyle::Custom,
+        ] {
             for dark in [false, true] {
                 let p = match style {
                     UiThemeStyle::Warm => {
@@ -7295,6 +2427,9 @@ mod tests {
                         } else {
                             ThemePalette::win11_light_palette()
                         }
+                    }
+                    UiThemeStyle::Custom => {
+                        ThemePalette::custom_palette(dark, 0x10B981, 0x0F172A)
                     }
                 };
                 let bg = popover_bg_color(&p);
@@ -7392,18 +2527,31 @@ mod tests {
     fn cover_preview_box_tracks_left_center_right_and_drag_mapping() {
         let slot = rect(400.0, 100.0, 620.0, 188.0);
         // 21:9 ultrawide video on 16:9 screen -> horizontal crop active
-        let (vid_l, crop_l, horiz) = compute_cover_preview_rects(slot, 21.0 / 9.0, 16.0 / 9.0, 0);
-        assert!(horiz);
+        let (vid_l, crop_l, horiz, vert) =
+            compute_cover_preview_rects(slot, 21.0 / 9.0, 16.0 / 9.0, 0, 50);
+        assert!(horiz && !vert);
         assert!((crop_l.left - vid_l.left).abs() < 0.01);
         assert!(crop_l.right < vid_l.right - 10.0);
 
-        let (vid_c, crop_c, _) = compute_cover_preview_rects(slot, 21.0 / 9.0, 16.0 / 9.0, 50);
+        let (vid_c, crop_c, _, _) =
+            compute_cover_preview_rects(slot, 21.0 / 9.0, 16.0 / 9.0, 50, 50);
         let left_margin = crop_c.left - vid_c.left;
         let right_margin = vid_c.right - crop_c.right;
         assert!((left_margin - right_margin).abs() < 0.1);
 
-        let (vid_r, crop_r, _) = compute_cover_preview_rects(slot, 21.0 / 9.0, 16.0 / 9.0, 100);
+        let (vid_r, crop_r, _, _) =
+            compute_cover_preview_rects(slot, 21.0 / 9.0, 16.0 / 9.0, 100, 50);
         assert!((crop_r.right - vid_r.right).abs() < 0.01);
+
+        // Portrait 9:16 video on 16:9 screen -> vertical crop active (top=0, bottom=100)
+        let (pv_t, pc_t, ph, pv) = compute_cover_preview_rects(slot, 9.0 / 16.0, 16.0 / 9.0, 50, 0);
+        assert!(!ph && pv);
+        assert!((pc_t.top - pv_t.top).abs() < 0.01);
+        let (pv_b, pc_b, _, _) = compute_cover_preview_rects(slot, 9.0 / 16.0, 16.0 / 9.0, 50, 100);
+        assert!((pc_b.bottom - pv_b.bottom).abs() < 0.01);
+        let ch = pc_t.bottom - pc_t.top;
+        assert_eq!(compute_cover_offset_y_from_drag(pv_t.top, pv_t, pc_t, ch * 0.5), 0);
+        assert_eq!(compute_cover_offset_y_from_drag(pv_b.bottom, pv_b, pc_b, ch * 0.5), 100);
 
         // Dragging from center of crop box to far left / far right maps accurately to 0 / 100
         let cw = crop_c.right - crop_c.left;
@@ -7420,5 +2568,126 @@ mod tests {
         assert_eq!(parse_cover_coord_input("100", 50), 100);
         assert_eq!(parse_cover_coord_input("250", 50), 100);
         assert_eq!(parse_cover_coord_input("", 42), 42);
+    }
+
+    #[test]
+    fn slider_value_mapping_clamps_and_rounds_across_0_to_30_mins_half_min_steps() {
+        let left = 200.0;
+        let right = 440.0;
+        assert_eq!(compute_slider_value_from_x(100.0, left, right, 0, 60), 0);
+        assert_eq!(compute_slider_value_from_x(200.0, left, right, 0, 60), 0);
+        assert_eq!(compute_slider_value_from_x(320.0, left, right, 0, 60), 30);
+        assert_eq!(compute_slider_value_from_x(440.0, left, right, 0, 60), 60);
+        assert_eq!(compute_slider_value_from_x(600.0, left, right, 0, 60), 60);
+        // 1/60th along the track maps cleanly to 1 step (= 30s)
+        let half_min_x = left + (right - left) / 60.0;
+        assert_eq!(compute_slider_value_from_x(half_min_x, left, right, 0, 60), 1);
+
+        assert_eq!(format_screensaver_delay(0, "Off"), "Off");
+        assert_eq!(format_screensaver_delay(30, "Off"), "0.5m");
+        assert_eq!(format_screensaver_delay(60, "Off"), "1.0m");
+        assert_eq!(format_screensaver_delay(90, "Off"), "1.5m");
+        assert_eq!(format_screensaver_delay(1800, "Off"), "30.0m");
+
+        // Boundary hysteresis prevents single-pixel hand tremor from oscillating across half-minute edges
+        let step_10 = compute_slider_step_with_hysteresis(10.55 / 60.0, 0, 60, 10);
+        assert_eq!(step_10, 10);
+        let step_11 = compute_slider_step_with_hysteresis(10.65 / 60.0, 0, 60, 10);
+        assert_eq!(step_11, 11);
+        // Endpoints always snap cleanly to 0 and 60
+        assert_eq!(compute_slider_step_with_hysteresis(0.0, 0, 60, 1), 0);
+        assert_eq!(compute_slider_step_with_hysteresis(1.0, 0, 60, 59), 60);
+
+        // Stepless bitrate ratio slider maps 10%..=95% and rightmost Auto (0) cleanly
+        assert_eq!(bitrate_percent_to_slider_pos(0), BITRATE_SLIDER_AUTO);
+        assert_eq!(bitrate_percent_to_slider_pos(10), 10);
+        assert_eq!(bitrate_percent_to_slider_pos(63), 63);
+        assert_eq!(bitrate_percent_to_slider_pos(95), 95);
+        assert_eq!(slider_pos_to_bitrate_percent(BITRATE_SLIDER_AUTO), 0);
+        assert_eq!(slider_pos_to_bitrate_percent(42), 42);
+        assert_eq!(slider_pos_to_bitrate_percent(10), 10);
+        assert_eq!(format_transcode_bitrate_pct(0, "Auto"), "Auto");
+        assert_eq!(format_transcode_bitrate_pct(42, "Auto"), "42%");
+    }
+
+    #[test]
+    fn window_hit_test_classifies_resize_edges_caption_and_buttons() {
+        let w = 820.0;
+        let h = 580.0;
+        // Restored window: corners & edges map to resize HT_* codes
+        assert_eq!(classify_window_hit_test(2.0, 2.0, w, h, false, false), HTTOPLEFT);
+        assert_eq!(classify_window_hit_test(w - 2.0, 2.0, w, h, false, false), HTTOPRIGHT);
+        assert_eq!(classify_window_hit_test(2.0, h - 2.0, w, h, false, false), HTBOTTOMLEFT);
+        assert_eq!(classify_window_hit_test(w - 2.0, h - 2.0, w, h, false, false), HTBOTTOMRIGHT);
+        assert_eq!(classify_window_hit_test(200.0, 2.0, w, h, false, false), HTTOP);
+        assert_eq!(classify_window_hit_test(2.0, 200.0, w, h, false, false), HTLEFT);
+        assert_eq!(classify_window_hit_test(w - 2.0, 200.0, w, h, false, false), HTRIGHT);
+        assert_eq!(classify_window_hit_test(200.0, h - 2.0, w, h, false, false), HTBOTTOM);
+
+        // Titlebar drag area vs right-aligned caption buttons
+        assert_eq!(classify_window_hit_test(140.0, 16.0, w, h, false, false), HTCAPTION);
+        assert_eq!(
+            classify_window_hit_test(w - CAPTION_BTN_W * 1.5, 16.0, w, h, false, false),
+            HTCLIENT
+        );
+        // Body client area
+        assert_eq!(classify_window_hit_test(300.0, 140.0, w, h, false, false), HTCLIENT);
+
+        // Maximized window suppresses resize borders and keeps caption/buttons active
+        assert_eq!(classify_window_hit_test(2.0, 2.0, w, h, true, false), HTCAPTION);
+        assert_eq!(classify_window_hit_test(2.0, 200.0, w, h, true, false), HTCLIENT);
+        // Modal/menu suppresses HTCAPTION drag
+        assert_eq!(classify_window_hit_test(140.0, 16.0, w, h, false, true), HTCLIENT);
+    }
+
+    #[test]
+    fn diagnostics_report_formats_telemetry_and_omits_user_paths() {
+        let mut cfg = AppConfig {
+            video_path: r"D:\secret_user_folder\my_wallpaper.mp4".to_string(),
+            ..Default::default()
+        };
+        cfg.library.push(cfg.video_path.clone());
+        let tele = DaemonTelemetry {
+            adapter_name: "NVIDIA GeForce RTX 4060".to_string(),
+            topology: "Win11 24H2 RaisedDesktop".to_string(),
+            working_set_mb: 18.4,
+            vram_mb: 42.0,
+            on_battery: false,
+            battery_saver: false,
+            primary: Some(crate::ipc::MonitorStatusSnapshot {
+                device_name: "DISPLAY1".to_string(),
+                width: 2560,
+                height: 1440,
+                state: "Active".to_string(),
+                render_path: "MPO Native NV12".to_string(),
+                hw_decode: true,
+                fps: 60.0,
+                video_path: cfg.video_path.clone(),
+                video_w: 2560,
+                video_h: 1440,
+            }),
+            ..Default::default()
+        };
+
+        let out = format_diagnostics_report(&cfg, Some(&tele), 144.0);
+        assert!(out.contains("TinyFlow v"));
+        assert!(out.contains("NVIDIA GeForce RTX 4060"));
+        assert!(out.contains("MPO Native NV12"));
+        assert!(out.contains("DPI Scale: 150%"));
+        assert!(!out.contains("secret_user_folder"));
+        assert!(!out.contains("my_wallpaper.mp4"));
+    }
+
+    #[test]
+    fn rgb_channel_helpers_extract_and_replace_bytes_cleanly() {
+        let mut rgb = 0x8AB4F8u32;
+        assert_eq!(get_rgb_channel(rgb, 0), 0x8A);
+        assert_eq!(get_rgb_channel(rgb, 1), 0xB4);
+        assert_eq!(get_rgb_channel(rgb, 2), 0xF8);
+
+        rgb = set_rgb_channel(rgb, 0, 0x10);
+        rgb = set_rgb_channel(rgb, 1, 0xB9);
+        rgb = set_rgb_channel(rgb, 2, 0x81);
+        assert_eq!(rgb, 0x10B981);
     }
 }

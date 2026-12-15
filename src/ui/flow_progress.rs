@@ -64,6 +64,7 @@ pub fn compute_fill_width(track_w: f32, progress: f32) -> f32 {
     (w * frac.max(0.03)).min(w)
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn make_three_stop_brush(
     dc: &ID2D1DeviceContext,
     x0: f32,
@@ -93,6 +94,7 @@ unsafe fn make_three_stop_brush(
     dc.CreateLinearGradientBrush(&props, None, &coll).ok()
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn build_smooth_wave_path(
     factory: &ID2D1Factory1,
     x0: f32,

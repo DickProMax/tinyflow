@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
     ID2D1LinearGradientBrush, ID2D1RenderTarget, ID2D1SolidColorBrush,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
     D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DRAW_TEXT_OPTIONS_CLIP,
     D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
     D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
@@ -32,11 +32,13 @@ use windows::Win32::Graphics::DirectComposition::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    IDWriteTypography, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE,
+    DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -62,6 +64,7 @@ pub struct D2DRenderer {
     target_bmp: Option<ID2D1Bitmap1>,
     brush: ID2D1SolidColorBrush,
     dwrite: IDWriteFactory,
+    tabular_typo: Option<IDWriteTypography>,
     pub font_display: IDWriteTextFormat,
     pub font_title: IDWriteTextFormat,
     pub font_heading: IDWriteTextFormat,
@@ -72,6 +75,7 @@ pub struct D2DRenderer {
     pub font_caption: IDWriteTextFormat,
     pub font_icon: IDWriteTextFormat,
     pub font_icon_sm: IDWriteTextFormat,
+    pub font_icon_caption: IDWriteTextFormat,
     bitmaps: HashMap<String, ID2D1Bitmap1>,
     pub width_px: u32,
     pub height_px: u32,
@@ -187,19 +191,34 @@ impl D2DRenderer {
             )?;
 
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let font_display = make_font(&dwrite, 20.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang)?;
-            let font_title = make_font(&dwrite, 15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang)?;
-            let font_heading = make_font(&dwrite, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang)?;
-            let font_body = make_font(&dwrite, 13.0, DWRITE_FONT_WEIGHT_NORMAL, false, lang)?;
+            let tabular_typo = dwrite.CreateTypography().ok().inspect(|t| {
+                let _ = t.AddFontFeature(DWRITE_FONT_FEATURE {
+                    nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+                    parameter: 1,
+                });
+            });
+            let ui_display_family = resolve_ui_font_family(&dwrite, lang, true);
+            let ui_text_family = resolve_ui_font_family(&dwrite, lang, false);
+            let font_display =
+                make_font(&dwrite, ui_display_family, 26.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang)?;
+            let font_title =
+                make_font(&dwrite, ui_display_family, 15.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang)?;
+            let font_heading =
+                make_font(&dwrite, ui_text_family, 13.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang)?;
+            let font_body =
+                make_font(&dwrite, ui_text_family, 13.5, DWRITE_FONT_WEIGHT_NORMAL, false, lang)?;
             let font_body_semi =
-                make_font(&dwrite, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang)?;
-            let font_small = make_font(&dwrite, 12.0, DWRITE_FONT_WEIGHT_NORMAL, false, lang)?;
-            let font_tooltip = make_font(&dwrite, 11.5, DWRITE_FONT_WEIGHT_NORMAL, true, lang)?;
+                make_font(&dwrite, ui_text_family, 13.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang)?;
+            let font_small =
+                make_font(&dwrite, ui_text_family, 12.0, DWRITE_FONT_WEIGHT_NORMAL, false, lang)?;
+            let font_tooltip =
+                make_font(&dwrite, ui_text_family, 11.5, DWRITE_FONT_WEIGHT_NORMAL, true, lang)?;
             let font_caption =
-                make_font(&dwrite, 11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang)?;
+                make_font(&dwrite, ui_text_family, 11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang)?;
             let icon_family = resolve_icon_font_family(&dwrite);
             let font_icon = make_icon_font(&dwrite, icon_family, 16.0)?;
             let font_icon_sm = make_icon_font(&dwrite, icon_family, 14.0)?;
+            let font_icon_caption = make_icon_font(&dwrite, icon_family, 10.0)?;
 
             let mut renderer = Self {
                 _d3d: d3d,
@@ -213,6 +232,7 @@ impl D2DRenderer {
                 target_bmp: None,
                 brush,
                 dwrite,
+                tabular_typo,
                 font_display,
                 font_title,
                 font_heading,
@@ -223,6 +243,7 @@ impl D2DRenderer {
                 font_caption,
                 font_icon,
                 font_icon_sm,
+                font_icon_caption,
                 bitmaps: HashMap::new(),
                 width_px: w,
                 height_px: h,
@@ -236,28 +257,30 @@ impl D2DRenderer {
     /// Live-switches DirectWrite font family & locale when the user switches UI language.
     pub fn set_language(&mut self, lang: Lang) {
         unsafe {
-            if let Ok(f) = make_font(&self.dwrite, 20.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang) {
+            let ui_display_family = resolve_ui_font_family(&self.dwrite, lang, true);
+            let ui_text_family = resolve_ui_font_family(&self.dwrite, lang, false);
+            if let Ok(f) = make_font(&self.dwrite, ui_display_family, 26.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang) {
                 self.font_display = f;
             }
-            if let Ok(f) = make_font(&self.dwrite, 15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang) {
+            if let Ok(f) = make_font(&self.dwrite, ui_display_family, 15.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang) {
                 self.font_title = f;
             }
-            if let Ok(f) = make_font(&self.dwrite, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang) {
+            if let Ok(f) = make_font(&self.dwrite, ui_text_family, 13.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang) {
                 self.font_heading = f;
             }
-            if let Ok(f) = make_font(&self.dwrite, 13.0, DWRITE_FONT_WEIGHT_NORMAL, false, lang) {
+            if let Ok(f) = make_font(&self.dwrite, ui_text_family, 13.5, DWRITE_FONT_WEIGHT_NORMAL, false, lang) {
                 self.font_body = f;
             }
-            if let Ok(f) = make_font(&self.dwrite, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang) {
+            if let Ok(f) = make_font(&self.dwrite, ui_text_family, 13.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang) {
                 self.font_body_semi = f;
             }
-            if let Ok(f) = make_font(&self.dwrite, 12.0, DWRITE_FONT_WEIGHT_NORMAL, false, lang) {
+            if let Ok(f) = make_font(&self.dwrite, ui_text_family, 12.0, DWRITE_FONT_WEIGHT_NORMAL, false, lang) {
                 self.font_small = f;
             }
-            if let Ok(f) = make_font(&self.dwrite, 11.5, DWRITE_FONT_WEIGHT_NORMAL, true, lang) {
+            if let Ok(f) = make_font(&self.dwrite, ui_text_family, 11.5, DWRITE_FONT_WEIGHT_NORMAL, true, lang) {
                 self.font_tooltip = f;
             }
-            if let Ok(f) = make_font(&self.dwrite, 11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang) {
+            if let Ok(f) = make_font(&self.dwrite, ui_text_family, 11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, lang) {
                 self.font_caption = f;
             }
         }
@@ -498,6 +521,7 @@ impl D2DRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_gradient_line(
         &self,
         x1: f32,
@@ -544,6 +568,7 @@ impl D2DRenderer {
         w: f32,
         h: f32,
         nav_w: f32,
+        body_top: f32,
         rail_bottom: f32,
         p: &ThemePalette,
     ) {
@@ -628,22 +653,47 @@ impl D2DRenderer {
             );
         }
 
-        // Left navigation rail frosted glass fill + vertical 1px divider
-        unsafe {
-            self.brush.SetColor(&p.header_bg);
-            self.dc.FillRectangle(
-                &D2D_RECT_F {
-                    left: 0.0,
-                    top: 0.0,
-                    right: nav_w,
-                    bottom: rail_bottom,
-                },
-                &self.brush,
-            );
+        if p.ambient_waves {
+            // Left navigation rail frosted glass fill + vertical 1px divider (below seamless titlebar)
+            unsafe {
+                self.brush.SetColor(&p.header_bg);
+                self.dc.FillRectangle(
+                    &D2D_RECT_F {
+                        left: 0.0,
+                        top: body_top,
+                        right: nav_w,
+                        bottom: rail_bottom,
+                    },
+                    &self.brush,
+                );
+            }
+            self.draw_line(nav_w, body_top, nav_w, rail_bottom, p.divider, 1.0);
+        } else {
+            // Stock Windows 11 Fluent 2 shell: top titlebar & left nav stay pure transparent Mica,
+            // while the right content area gets a subtle rounded LayerFill surface.
+            let clip_rc = D2D_RECT_F {
+                left: nav_w,
+                top: body_top,
+                right: w,
+                bottom: rail_bottom,
+            };
+            let layer_rc = D2D_RECT_F {
+                left: nav_w + 0.5,
+                top: body_top + 0.5,
+                right: w + 12.0,
+                bottom: rail_bottom + 12.0,
+            };
+            unsafe {
+                self.dc
+                    .PushAxisAlignedClip(&clip_rc, D2D1_ANTIALIAS_MODE_ALIASED);
+                self.fill_round_rect(layer_rc, 8.0, p.layer_bg);
+                self.stroke_round_rect(layer_rc, 8.0, p.layer_border, 1.0);
+                self.dc.PopAxisAlignedClip();
+            }
         }
-        self.draw_line(nav_w, 0.0, nav_w, rail_bottom, p.divider, 1.0);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_ambient_wave_stroke(
         &self,
         w: f32,
@@ -721,6 +771,54 @@ impl D2DRenderer {
         }
     }
 
+    /// Fluent 2 `ControlElevationBorder`: asymmetric vertical linear gradient stroke
+    /// (subtle highlight along the top edge -> darker grounding shadow along the bottom edge).
+    pub fn stroke_elevation_round_rect(
+        &self,
+        rect: D2D_RECT_F,
+        radius: f32,
+        top_col: D2D1_COLOR_F,
+        bottom_col: D2D1_COLOR_F,
+        width: f32,
+    ) {
+        let stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: top_col,
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.85,
+                color: bottom_col,
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: bottom_col,
+            },
+        ];
+        if let Some(grad) = self.make_linear_gradient(
+            D2D_POINT_2F {
+                x: rect.left,
+                y: rect.top,
+            },
+            D2D_POINT_2F {
+                x: rect.left,
+                y: rect.bottom,
+            },
+            &stops,
+        ) {
+            let rr = D2D1_ROUNDED_RECT {
+                rect,
+                radiusX: radius,
+                radiusY: radius,
+            };
+            unsafe {
+                self.dc.DrawRoundedRectangle(&rr, &grad, width, None);
+            }
+        } else {
+            self.stroke_round_rect(rect, radius, bottom_col, width);
+        }
+    }
+
     pub fn fill_circle(&self, cx: f32, cy: f32, r: f32, color: D2D1_COLOR_F) {
         unsafe {
             self.brush.SetColor(&color);
@@ -758,6 +856,7 @@ impl D2DRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_text(
         &self,
         text: &str,
@@ -790,6 +889,64 @@ impl D2DRenderer {
                 &self.brush,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
+    /// Draws text with OpenType tabular figures (`tnum`) so digits occupy identical horizontal
+    /// advance widths and never jitter horizontally while scrubbing sliders or timers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_tabular(
+        &self,
+        text: &str,
+        rect: D2D_RECT_F,
+        format: &IDWriteTextFormat,
+        color: D2D1_COLOR_F,
+        align_center: bool,
+        align_right: bool,
+        v_center: bool,
+    ) {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let max_w = (rect.right - rect.left).max(1.0);
+        let max_h = (rect.bottom - rect.top).max(1.0);
+        unsafe {
+            let Ok(layout) = self
+                .dwrite
+                .CreateTextLayout(&wide, format, max_w, max_h)
+            else {
+                self.draw_text(text, rect, format, color, align_center, align_right, v_center);
+                return;
+            };
+            let _ = layout.SetTextAlignment(if align_center {
+                DWRITE_TEXT_ALIGNMENT_CENTER
+            } else if align_right {
+                DWRITE_TEXT_ALIGNMENT_TRAILING
+            } else {
+                DWRITE_TEXT_ALIGNMENT_LEADING
+            });
+            let _ = layout.SetParagraphAlignment(if v_center {
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+            } else {
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR
+            });
+            if let Some(ref typo) = self.tabular_typo {
+                let _ = layout.SetTypography(
+                    typo,
+                    DWRITE_TEXT_RANGE {
+                        startPosition: 0,
+                        length: wide.len() as u32,
+                    },
+                );
+            }
+            self.brush.SetColor(&color);
+            self.dc.DrawTextLayout(
+                D2D_POINT_2F {
+                    x: rect.left,
+                    y: rect.top,
+                },
+                &layout,
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
             );
         }
     }
@@ -973,14 +1130,45 @@ impl D2DRenderer {
     }
 }
 
+unsafe fn resolve_ui_font_family(
+    dwrite: &IDWriteFactory,
+    lang: Lang,
+    display: bool,
+) -> &'static str {
+    if !matches!(lang, Lang::En | Lang::Es | Lang::Fr) {
+        return lang.font_family();
+    }
+    let candidate = if display {
+        "Segoe UI Variable Display"
+    } else {
+        "Segoe UI Variable Text"
+    };
+    let mut coll: Option<IDWriteFontCollection> = None;
+    if dwrite.GetSystemFontCollection(&mut coll, false).is_ok() {
+        if let Some(coll) = coll {
+            let mut idx = 0u32;
+            let mut exists = BOOL::default();
+            if coll
+                .FindFamilyName(&HSTRING::from(candidate), &mut idx, &mut exists)
+                .is_ok()
+                && exists.as_bool()
+            {
+                return candidate;
+            }
+        }
+    }
+    lang.font_family()
+}
+
 unsafe fn make_font(
     dwrite: &IDWriteFactory,
+    family_name: &str,
     size: f32,
     weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT,
     wrap: bool,
     lang: Lang,
 ) -> Result<IDWriteTextFormat> {
-    let family = HSTRING::from(lang.font_family());
+    let family = HSTRING::from(family_name);
     let locale = HSTRING::from(lang.locale_tag());
     let fmt = dwrite.CreateTextFormat(
         &family,

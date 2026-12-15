@@ -181,7 +181,7 @@ impl VideoDecoder {
                 .reader
                 .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
                 .ok()?;
-            let raw = &(*val.as_raw()).Anonymous.Anonymous;
+            let raw = &val.as_raw().Anonymous.Anonymous;
             let hns = match raw.vt {
                 20 => raw.Anonymous.hVal,        // VT_I8
                 21 => raw.Anonymous.uhVal as i64, // VT_UI8
@@ -235,12 +235,14 @@ impl VideoDecoder {
             if let Err(e) = read_res {
                 // If hardware MFT rejected an out-of-spec bitstream (and the GPU device itself is healthy),
                 // transparently switch to software MFT decode so playback works across all machines!
-                if self.using_hw_manager && !sw_retried && !gpu.is_device_lost() {
-                    if self.fallback_to_software().is_ok() {
-                        sw_retried = true;
-                        format_changed = true;
-                        continue;
-                    }
+                if self.using_hw_manager
+                    && !sw_retried
+                    && !gpu.is_device_lost()
+                    && self.fallback_to_software().is_ok()
+                {
+                    sw_retried = true;
+                    format_changed = true;
+                    continue;
                 }
                 return Err(e);
             }

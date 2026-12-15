@@ -125,6 +125,7 @@ impl GpuContext {
                 D3D_FEATURE_LEVEL_10_0,
             ];
 
+            #[allow(clippy::type_complexity)]
             let mut created: Option<(
                 ID3D11Device,
                 ID3D11DeviceContext,

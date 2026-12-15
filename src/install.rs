@@ -3,13 +3,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use windows::core::{w, Interface, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{GlobalFree, HANDLE};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Registry::{
@@ -182,6 +182,7 @@ pub fn uninstall_self_with_owner(
         );
     }
     crate::desktop::static_wall::cleanup_fallback_bmps();
+    crate::ui::thumbnails::cleanup_thumbnail_cache();
 
     let _ = set_autostart_enabled(false);
     remove_start_menu_shortcuts();
@@ -304,6 +305,34 @@ pub fn copy_text_to_clipboard(text: &str) -> bool {
         }
         let _ = CloseClipboard();
         ok
+    }
+}
+
+/// Reads plain Unicode text (`CF_UNICODETEXT`) from the Windows clipboard, capped safely at 256 UTF-16 code units.
+pub fn read_text_from_clipboard() -> Option<String> {
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let result = (|| {
+            let h = GetClipboardData(CF_UNICODETEXT).ok()?;
+            let hmem = HGLOBAL(h.0);
+            let ptr = GlobalLock(hmem) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while len < 256 && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let text = String::from_utf16_lossy(slice);
+            let _ = GlobalUnlock(hmem);
+            Some(text)
+        })();
+        let _ = CloseClipboard();
+        result
     }
 }
 

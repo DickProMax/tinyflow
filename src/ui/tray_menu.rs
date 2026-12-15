@@ -22,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::config::UiThemeStyle;
+use crate::config::{CustomThemeSpec, UiThemeStyle};
 use crate::i18n::{tr, Lang};
 use crate::install::APP_VERSION;
 use crate::tray::{
@@ -31,6 +31,7 @@ use crate::tray::{
     CMD_TRIM_VRAM,
 };
 
+use super::metrics::{R_CTRL, R_OVERLAY};
 use super::renderer::D2DRenderer;
 use super::theme::{rgba, ThemePalette};
 use super::{estimate_text_width_dip, popover_bg_color, rect};
@@ -41,8 +42,8 @@ const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const PAD_X: f32 = 6.0;
 const PAD_Y: f32 = 6.0;
 const HEADER_H: f32 = 28.0;
-const ROW_H: f32 = 29.0;
-const SUB_ROW_H: f32 = 25.0;
+const ROW_H: f32 = 31.0;
+const SUB_ROW_H: f32 = 26.0;
 const SEP_H: f32 = 9.0;
 const SHADOW_PAD: f32 = 6.0;
 
@@ -361,27 +362,36 @@ impl TrayMenuState {
         );
 
         // Main themed surface (matches TinyFlow card context menu & info popover WCAG AA contrast)
+        let card_r = if p.ambient_waves { 10.0 } else { R_OVERLAY };
         self.renderer
-            .fill_round_rect(card, 10.0, popover_bg_color(&p));
+            .fill_round_rect(card, card_r, popover_bg_color(&p));
         self.renderer.stroke_round_rect(
             card,
-            10.0,
-            if p.dark {
+            card_r,
+            if !p.ambient_waves {
+                if p.dark {
+                    rgba(255, 255, 255, 0.09)
+                } else {
+                    rgba(0, 0, 0, 0.08)
+                }
+            } else if p.dark {
                 rgba(255, 255, 255, 0.14)
             } else {
                 p.card_border
             },
-            1.05,
+            1.0,
         );
 
-        // Signature top 3-stop theme accent bar
-        self.renderer.fill_round_rect_gradient(
-            rect(card.left + 12.0, card.top, card.right - 12.0, card.top + 2.5),
-            1.25,
-            p.accent_start,
-            p.accent_mid,
-            p.accent_end,
-        );
+        // Signature top 3-stop theme accent bar (Warm / Ocean themes only)
+        if p.ambient_waves {
+            self.renderer.fill_round_rect_gradient(
+                rect(card.left + 12.0, card.top, card.right - 12.0, card.top + 2.5),
+                1.25,
+                p.accent_start,
+                p.accent_mid,
+                p.accent_end,
+            );
+        }
 
         // Compact branded header row
         let hy = card.top + PAD_Y;
@@ -423,7 +433,11 @@ impl TrayMenuState {
                 hy + HEADER_H,
             ),
             &self.renderer.font_caption,
-            p.text_secondary,
+            if p.ambient_waves {
+                p.text_secondary
+            } else {
+                p.text_tertiary
+            },
             false,
             true,
             true,
@@ -467,26 +481,32 @@ impl TrayMenuState {
             self.row_rects.push(rrc);
 
             let hov = self.hovered == Some(idx);
+            let row_r = if p.ambient_waves { 6.0 } else { R_CTRL };
             let text_color = if row.danger {
                 if hov {
                     self.renderer.fill_round_rect(
                         rrc,
-                        6.0,
+                        row_r,
                         rgba(220, 38, 38, if p.dark { 0.24 } else { 0.13 }),
                     );
                     self.renderer
-                        .stroke_round_rect(rrc, 6.0, rgba(220, 38, 38, 0.45), 0.9);
+                        .stroke_round_rect(rrc, row_r, rgba(220, 38, 38, 0.45), 0.9);
                 }
                 p.danger
             } else if hov {
-                self.renderer.fill_round_rect_gradient(
-                    rrc,
-                    6.0,
-                    p.accent_start,
-                    p.accent_mid,
-                    p.accent_end,
-                );
-                p.accent_text
+                if p.ambient_waves {
+                    self.renderer.fill_round_rect_gradient(
+                        rrc,
+                        row_r,
+                        p.accent_start,
+                        p.accent_mid,
+                        p.accent_end,
+                    );
+                    p.accent_text
+                } else {
+                    self.renderer.fill_round_rect(rrc, row_r, p.nav_hover);
+                    p.text_primary
+                }
             } else if row.is_sub {
                 if row.checked {
                     p.accent
@@ -500,7 +520,11 @@ impl TrayMenuState {
             let left_pad = if row.is_sub { 22.0 } else { 10.0 };
             if row.checked {
                 let dot_x = rrc.left + if row.is_sub { 12.0 } else { 7.0 };
-                let dot_col = if hov { p.accent_text } else { p.accent };
+                let dot_col = if hov && p.ambient_waves {
+                    p.accent_text
+                } else {
+                    p.accent
+                };
                 self.renderer
                     .fill_circle(dot_x, (rrc.top + rrc.bottom) * 0.5, 2.8, dot_col);
             }
@@ -537,7 +561,11 @@ impl TrayMenuState {
                     chev,
                     rect(rrc.right - 22.0, rrc.top, rrc.right - 6.0, rrc.bottom),
                     &self.renderer.font_caption,
-                    if hov { p.accent_text } else { p.text_secondary },
+                    if hov && p.ambient_waves {
+                        p.accent_text
+                    } else {
+                        p.text_secondary
+                    },
                     true,
                     false,
                     true,
@@ -625,6 +653,7 @@ pub fn show_themed_tray_menu(
     owner_hwnd: HWND,
     lang: Lang,
     ui_theme: UiThemeStyle,
+    custom_theme: CustomThemeSpec,
     is_paused: bool,
     library: &[String],
     active_video: &str,
@@ -717,7 +746,7 @@ pub fn show_themed_tray_menu(
             return;
         };
 
-        let palette = ThemePalette::from_system_with_style(ui_theme);
+        let palette = ThemePalette::from_config(ui_theme, custom_theme);
         let mut state = TrayMenuState {
             hwnd,
             owner_hwnd,

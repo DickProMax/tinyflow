@@ -78,7 +78,7 @@ try {
     Write-Host ""
     Write-Host "✓ TinyFlow $tag 安装完成！" -ForegroundColor Green
     Write-Host "  · 安装路径：$InstalledExe" -ForegroundColor Gray
-    Write-Host "  · 开始菜单：TinyFlow / TinyFlow 设置" -ForegroundColor Gray
+    Write-Host "  · 开始菜单：TinyFlow" -ForegroundColor Gray
     Write-Host "  · 卸载方式：Windows 设置 → 应用 → 安装的应用 → TinyFlow" -ForegroundColor Gray
     Write-Host ""
 } finally {

@@ -124,6 +124,7 @@ struct WorkerControl {
     video_path: String,
     scale_mode: ScaleMode,
     cover_offset_x: u8,
+    cover_offset_y: u8,
     dim_percent: u8,
     desired_state: PlaybackState,
     fps_cap: u32,
@@ -132,6 +133,7 @@ struct WorkerControl {
     dst_h: u32,
     notify_eof: bool,
     screensaver_hwnd: isize,
+    screensaver_show_clock: bool,
     screensaver_fade_out: bool,
     stop: bool,
 }
@@ -158,6 +160,7 @@ impl MonitorPlayer {
         video_path: String,
         scale_mode: ScaleMode,
         cover_offset_x: u8,
+        cover_offset_y: u8,
         dim_percent: u8,
         initial_state: PlaybackState,
         fps_cap: u32,
@@ -169,6 +172,7 @@ impl MonitorPlayer {
                 video_path: video_path.clone(),
                 scale_mode,
                 cover_offset_x: cover_offset_x.min(100),
+                cover_offset_y: cover_offset_y.min(100),
                 dim_percent,
                 desired_state: initial_state,
                 fps_cap,
@@ -177,6 +181,7 @@ impl MonitorPlayer {
                 dst_h: dst_h.max(2),
                 notify_eof,
                 screensaver_hwnd: 0,
+                screensaver_show_clock: false,
                 screensaver_fade_out: false,
                 stop: false,
             }),
@@ -238,6 +243,7 @@ impl MonitorPlayer {
         video_path: String,
         scale_mode: ScaleMode,
         cover_offset_x: u8,
+        cover_offset_y: u8,
         dim_percent: u8,
         fps_cap: u32,
         speed_percent: u32,
@@ -247,12 +253,14 @@ impl MonitorPlayer {
         let (lock, cvar) = &*self.control;
         if let Ok(mut guard) = lock.lock() {
             let new_speed = speed_percent.clamp(25, 200);
-            let new_offset = cover_offset_x.min(100);
+            let new_offset_x = cover_offset_x.min(100);
+            let new_offset_y = cover_offset_y.min(100);
             let new_w = dst_w.max(2);
             let new_h = dst_h.max(2);
             let changed = guard.video_path != video_path
                 || guard.scale_mode != scale_mode
-                || guard.cover_offset_x != new_offset
+                || guard.cover_offset_x != new_offset_x
+                || guard.cover_offset_y != new_offset_y
                 || guard.dim_percent != dim_percent
                 || guard.fps_cap != fps_cap
                 || guard.speed_percent != new_speed
@@ -261,7 +269,8 @@ impl MonitorPlayer {
             if changed {
                 guard.video_path = video_path;
                 guard.scale_mode = scale_mode;
-                guard.cover_offset_x = new_offset;
+                guard.cover_offset_x = new_offset_x;
+                guard.cover_offset_y = new_offset_y;
                 guard.dim_percent = dim_percent;
                 guard.fps_cap = fps_cap;
                 guard.speed_percent = new_speed;
@@ -287,12 +296,16 @@ impl MonitorPlayer {
         }
     }
 
-    pub fn set_screensaver_hwnd(&self, ss_hwnd: Option<HWND>) {
+    pub fn set_screensaver_hwnd(&self, ss_hwnd: Option<HWND>, show_clock: bool) {
         let (lock, cvar) = &*self.control;
         if let Ok(mut guard) = lock.lock() {
             let raw = ss_hwnd.map(|h| h.0 as isize).unwrap_or(0);
-            if guard.screensaver_hwnd != raw || guard.screensaver_fade_out {
+            if guard.screensaver_hwnd != raw
+                || guard.screensaver_show_clock != show_clock
+                || guard.screensaver_fade_out
+            {
                 guard.screensaver_hwnd = raw;
+                guard.screensaver_show_clock = show_clock;
                 guard.screensaver_fade_out = false;
                 cvar.notify_all();
                 if let Some(ref p) = self.pacer {
@@ -369,14 +382,22 @@ fn run_worker_loop(
     pacer: Option<Arc<HighResPacer>>,
     telemetry: Arc<RwLock<WorkerTelemetry>>,
 ) {
-    let (init_w, init_h, init_scale, init_offset_x, init_dim) = {
+    let (init_w, init_h, init_scale, init_offset_x, init_offset_y, init_dim) = {
         let g = control.0.lock().unwrap();
-        (g.dst_w, g.dst_h, g.scale_mode, g.cover_offset_x, g.dim_percent)
+        (
+            g.dst_w,
+            g.dst_h,
+            g.scale_mode,
+            g.cover_offset_x,
+            g.cover_offset_y,
+            g.dim_percent,
+        )
     };
 
     let mut presenter = match DirectCompPresenter::new(&gpu, hwnd, init_w, init_h, init_scale) {
         Ok(mut p) => {
             p.set_cover_offset_x(init_offset_x);
+            p.set_cover_offset_y(init_offset_y);
             p.set_dim_percent(&gpu, init_dim);
             p
         }
@@ -407,6 +428,7 @@ fn run_worker_loop(
     let mut dwm_poll_counter = 0u32;
     let mut cached_dwm_timing: Option<(i64, i64, i64)> = None; // (qpc_freq, qpc_vblank, refresh_period)
     let mut attached_ss_hwnd: isize = 0;
+    let mut attached_ss_clock = false;
     let mut ss_fade_started = false;
 
     loop {
@@ -415,12 +437,18 @@ fn run_worker_loop(
             let mut guard = lock.lock().unwrap();
             loop {
                 // Keep same-timeline DirectComposition screensaver binding synced even while paused/idle.
-                if guard.screensaver_hwnd != attached_ss_hwnd {
+                if guard.screensaver_hwnd != attached_ss_hwnd
+                    || (guard.screensaver_hwnd != 0 && guard.screensaver_show_clock != attached_ss_clock)
+                {
                     attached_ss_hwnd = guard.screensaver_hwnd;
+                    attached_ss_clock = guard.screensaver_show_clock;
                     ss_fade_started = false;
                     if attached_ss_hwnd != 0 {
-                        let _ = presenter
-                            .attach_screensaver(&gpu, HWND(attached_ss_hwnd as *mut _));
+                        let _ = presenter.attach_screensaver(
+                            &gpu,
+                            HWND(attached_ss_hwnd as *mut _),
+                            attached_ss_clock,
+                        );
                     } else {
                         presenter.detach_screensaver(&gpu);
                     }
@@ -551,10 +579,32 @@ fn run_worker_loop(
 
         presenter.set_scale_mode(cfg.scale_mode);
         presenter.set_cover_offset_x(cfg.cover_offset_x);
+        presenter.set_cover_offset_y(cfg.cover_offset_y);
         presenter.resize(&gpu, cfg.dst_w, cfg.dst_h);
         presenter.set_dim_percent(&gpu, cfg.dim_percent);
 
         if decoder.is_none() || opened_path != cfg.video_path {
+            let resume_same_paused = pause_evicted_pts
+                .take()
+                .filter(|(p, _)| p == &cfg.video_path)
+                .map(|(_, pts)| pts);
+
+            // Capture the frozen last frame onto the DComp crossfade underlay BEFORE dropping
+            // the old decoder so two DPBs never coexist and switching wallpapers never flashes.
+            let is_video_switch = resume_same_paused.is_none()
+                && !cfg.video_path.is_empty()
+                && (!opened_path.is_empty() || presenter.active_path() != RenderPath::Idle);
+            if is_video_switch {
+                let freeze_frame = if presenter.is_holding_dpb() {
+                    decoder
+                        .as_mut()
+                        .and_then(|d| d.read_next_frame(&gpu).ok().flatten())
+                } else {
+                    None
+                };
+                presenter.capture_transition_underlay(&gpu, freeze_frame.as_ref());
+            }
+
             let had_prev_decoder = decoder.is_some();
             decoder = None;
             opened_path.clear();
@@ -567,11 +617,6 @@ fn run_worker_loop(
             if had_prev_decoder {
                 gpu.trim_caches();
             }
-
-            let resume_same_paused = pause_evicted_pts
-                .take()
-                .filter(|(p, _)| p == &cfg.video_path)
-                .map(|(_, pts)| pts);
 
             match VideoDecoder::open(&cfg.video_path, &gpu) {
                 Ok(mut dec) => {
@@ -595,6 +640,7 @@ fn run_worker_loop(
                     fps_frames = 0;
                 }
                 Err(e) => {
+                    presenter.clear_underlay(&gpu);
                     failed_path = cfg.video_path.clone();
                     update_telemetry(
                         &telemetry,
@@ -818,12 +864,19 @@ fn run_worker_loop(
                         drop(staged);
                         continue;
                     }
-                    if guard.screensaver_hwnd != attached_ss_hwnd {
+                    if guard.screensaver_hwnd != attached_ss_hwnd
+                        || (guard.screensaver_hwnd != 0
+                            && guard.screensaver_show_clock != attached_ss_clock)
+                    {
                         attached_ss_hwnd = guard.screensaver_hwnd;
+                        attached_ss_clock = guard.screensaver_show_clock;
                         ss_fade_started = false;
                         if attached_ss_hwnd != 0 {
-                            let _ = presenter
-                                .attach_screensaver(&gpu, HWND(attached_ss_hwnd as *mut _));
+                            let _ = presenter.attach_screensaver(
+                                &gpu,
+                                HWND(attached_ss_hwnd as *mut _),
+                                attached_ss_clock,
+                            );
                         } else {
                             presenter.detach_screensaver(&gpu);
                         }
@@ -847,12 +900,19 @@ fn run_worker_loop(
                         drop(staged);
                         continue;
                     }
-                    if guard.screensaver_hwnd != attached_ss_hwnd {
+                    if guard.screensaver_hwnd != attached_ss_hwnd
+                        || (guard.screensaver_hwnd != 0
+                            && guard.screensaver_show_clock != attached_ss_clock)
+                    {
                         attached_ss_hwnd = guard.screensaver_hwnd;
+                        attached_ss_clock = guard.screensaver_show_clock;
                         ss_fade_started = false;
                         if attached_ss_hwnd != 0 {
-                            let _ = presenter
-                                .attach_screensaver(&gpu, HWND(attached_ss_hwnd as *mut _));
+                            let _ = presenter.attach_screensaver(
+                                &gpu,
+                                HWND(attached_ss_hwnd as *mut _),
+                                attached_ss_clock,
+                            );
                         } else {
                             presenter.detach_screensaver(&gpu);
                         }

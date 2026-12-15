@@ -76,6 +76,7 @@ float4 ps_main(VSOut i) : SV_Target {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=app.manifest");
     println!("cargo:rerun-if-changed=assets/tinyflow.ico");
 
@@ -88,11 +89,18 @@ fn main() {
 
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-        let manifest_path = manifest_dir.join("app.manifest");
+        let manifest_src = manifest_dir.join("app.manifest");
+        let manifest_out = out_dir.join("tinyflow.manifest");
+        let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.0.0".to_string());
+        let quad_ver = normalize_win32_quad_version(&pkg_ver);
+        let raw_manifest = fs::read_to_string(&manifest_src).expect("failed to read app.manifest");
+        let synced_manifest = sync_manifest_version(&raw_manifest, &quad_ver);
+        fs::write(&manifest_out, synced_manifest).expect("failed to write synced manifest");
+
         println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
         println!(
             "cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}",
-            manifest_path.display()
+            manifest_out.display()
         );
 
         let ico_path = manifest_dir.join("assets").join("tinyflow.ico");
@@ -103,6 +111,35 @@ fn main() {
             println!("cargo:rustc-link-arg-bins={}", res_path.display());
         }
     }
+}
+
+fn normalize_win32_quad_version(semver: &str) -> String {
+    let base = semver.split('-').next().unwrap_or("1.0.0");
+    let mut parts: Vec<u16> = base
+        .split('.')
+        .take(4)
+        .map(|p| p.parse::<u16>().unwrap_or(0))
+        .collect();
+    while parts.len() < 4 {
+        parts.push(0);
+    }
+    format!("{}.{}.{}.{}", parts[0], parts[1], parts[2], parts[3])
+}
+
+fn sync_manifest_version(raw: &str, quad_ver: &str) -> String {
+    if let Some(id_pos) = raw.find("<assemblyIdentity") {
+        if let Some(ver_rel) = raw[id_pos..].find("version=\"") {
+            let val_start = id_pos + ver_rel + "version=\"".len();
+            if let Some(end_rel) = raw[val_start..].find('"') {
+                let mut out = String::with_capacity(raw.len() + 8);
+                out.push_str(&raw[..val_start]);
+                out.push_str(quad_ver);
+                out.push_str(&raw[val_start + end_rel..]);
+                return out;
+            }
+        }
+    }
+    raw.to_string()
 }
 
 #[cfg(windows)]
@@ -144,11 +181,11 @@ fn precompile_universal_yuv_dxbc(out_dir: &Path) -> Result<(), String> {
     ) -> i32;
 
     unsafe {
-        let dll = LoadLibraryA(b"d3dcompiler_47.dll\0".as_ptr());
+        let dll = LoadLibraryA(c"d3dcompiler_47.dll".as_ptr() as *const u8);
         if dll.is_null() {
             return Err("LoadLibraryA(d3dcompiler_47.dll) failed".into());
         }
-        let proc = GetProcAddress(dll, b"D3DCompile\0".as_ptr());
+        let proc = GetProcAddress(dll, c"D3DCompile".as_ptr() as *const u8);
         if proc.is_null() {
             return Err("GetProcAddress(D3DCompile) failed".into());
         }

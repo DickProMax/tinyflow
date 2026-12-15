@@ -95,17 +95,15 @@ unsafe extern "system" fn win_event_proc(
         && OCCLUSION_DIRTY_QUEUED
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
-    {
-        if PostMessageW(
+        && PostMessageW(
             HWND(target as *mut _),
             WM_OCCLUSION_DIRTY,
             WPARAM(0),
             LPARAM(0),
         )
         .is_err()
-        {
-            OCCLUSION_DIRTY_QUEUED.store(false, Ordering::Release);
-        }
+    {
+        OCCLUSION_DIRTY_QUEUED.store(false, Ordering::Release);
     }
 }
 
@@ -213,8 +211,10 @@ mod tests {
 
     #[test]
     fn occlusion_transitions_pause_then_hibernate() {
-        let mut cfg = AppConfig::default();
-        cfg.hibernate_delay_secs = 15;
+        let cfg = AppConfig {
+            hibernate_delay_secs: 15,
+            ..Default::default()
+        };
         let t0 = Instant::now();
         let occ = OcclusionResult {
             occluded: true,

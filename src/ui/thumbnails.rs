@@ -1,6 +1,9 @@
 use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::core::{HSTRING, Interface};
 use windows::Win32::Foundation::{HWND, LPARAM, SIZE, WPARAM};
@@ -35,6 +38,127 @@ const SHELL_MIN_COVER_H: u32 = 202;
 /// Request a 640x640 square bucket from Windows Shell so both landscape and portrait/ultrawide
 /// videos pull from Explorer's high-resolution cache tier instead of the 256px/96px tiers.
 const SHELL_REQUEST_SIDE: i32 = 640;
+const THUMB_CACHE_MAGIC: &[u8; 8] = b"TFLWTHM1";
+const MAX_THUMB_CACHE_FILES: usize = 128;
+const MAX_THUMB_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Removes TinyFlow's persistent thumbnail disk cache directory (used during uninstall).
+pub fn cleanup_thumbnail_cache() {
+    let dir = thumb_cache_dir();
+    if dir.exists() {
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+fn thumb_cache_dir() -> PathBuf {
+    crate::config::AppConfig::config_dir().join("thumbs")
+}
+
+fn compute_thumb_cache_key(path: &str, file_len: u64, mtime_secs: u64) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+    mix(&mut h, b"tf_thumb_v1|");
+    mix(&mut h, path.to_ascii_lowercase().as_bytes());
+    mix(&mut h, &file_len.to_le_bytes());
+    mix(&mut h, &mtime_secs.to_le_bytes());
+    mix(&mut h, &THUMB_TARGET_W.to_le_bytes());
+    mix(&mut h, &THUMB_TARGET_H.to_le_bytes());
+    h
+}
+
+fn thumb_cache_path_for(video_path: &str) -> Option<PathBuf> {
+    let meta = fs::metadata(video_path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let key = compute_thumb_cache_key(video_path, meta.len(), mtime);
+    Some(thumb_cache_dir().join(format!("thumb_{key:016x}.tfth")))
+}
+
+fn load_cached_thumbnail_from(cache_path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    let raw = fs::read(cache_path).ok()?;
+    if raw.len() < 16 || &raw[..8] != THUMB_CACHE_MAGIC {
+        return None;
+    }
+    let w = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+    let h = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
+    if !(2..=640).contains(&w) || !(2..=360).contains(&h) {
+        return None;
+    }
+    let expected_bgr = (w as usize).checked_mul(h as usize)?.checked_mul(3)?;
+    if raw.len() != 16 + expected_bgr {
+        return None;
+    }
+    let mut bgra = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    for px in raw[16..].as_chunks::<3>().0 {
+        bgra.push(px[0]);
+        bgra.push(px[1]);
+        bgra.push(px[2]);
+        bgra.push(255);
+    }
+    Some((w, h, bgra))
+}
+
+fn save_cached_thumbnail_to(cache_path: &Path, w: u32, h: u32, bgra: &[u8]) -> std::io::Result<()> {
+    let pixel_count = (w as usize) * (h as usize);
+    if bgra.len() != pixel_count * 4 || !(2..=640).contains(&w) || !(2..=360).contains(&h) {
+        return Ok(());
+    }
+    if let Some(parent) = cache_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut out = Vec::with_capacity(16 + pixel_count * 3);
+    out.extend_from_slice(THUMB_CACHE_MAGIC);
+    out.extend_from_slice(&w.to_le_bytes());
+    out.extend_from_slice(&h.to_le_bytes());
+    for px in bgra.as_chunks::<4>().0 {
+        out.push(px[0]);
+        out.push(px[1]);
+        out.push(px[2]);
+    }
+    let tmp = cache_path.with_extension(format!("tfth.{}.tmp", std::process::id()));
+    fs::write(&tmp, &out)?;
+    crate::config::atomic_replace_file(&tmp, cache_path)?;
+    Ok(())
+}
+
+fn prune_thumb_cache(dir: &Path, keep_path: &Path, max_files: usize, max_bytes: u64) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut items: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if !name.starts_with("thumb_") || !name.ends_with(".tfth") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+            items.push((p, meta.len(), mtime));
+        }
+    }
+    items.sort_by_key(|item| std::cmp::Reverse(item.2));
+    let mut kept_files = 0usize;
+    let mut kept_bytes = 0u64;
+    for (p, len, _) in items {
+        let is_keep = p == keep_path;
+        if is_keep || (kept_files < max_files && kept_bytes.saturating_add(len) <= max_bytes) {
+            kept_files += 1;
+            kept_bytes = kept_bytes.saturating_add(len);
+        } else {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
 
 pub struct ThumbnailImage {
     pub path: String,
@@ -138,12 +262,20 @@ impl ThumbnailLoader {
 }
 
 fn extract_sharp_thumbnail(path: &str, mf_started: &mut bool) -> Option<(u32, u32, Vec<u8>)> {
+    let cache_path = thumb_cache_path_for(path);
+    // 0. Instant persistent disk cache hit (<0.5ms, zero Shell/MF decode).
+    if let Some(ref cp) = cache_path {
+        if let Some(hit) = load_cached_thumbnail_from(cp) {
+            return Some(hit);
+        }
+    }
+
     // 1. Try Windows Shell high-res thumbnail first (instant when Explorer already cached 1024px).
     let shell_thumb = extract_shell_thumbnail(path, SHELL_REQUEST_SIDE, SHELL_REQUEST_SIDE);
     if let Some((sw, sh, ref s_bgra)) = shell_thumb {
         let (cw, ch) = cover_16_9_source_dims(sw, sh);
         if cw >= SHELL_MIN_COVER_W && ch >= SHELL_MIN_COVER_H {
-            return Some(resample_cover_16_9_bgra(
+            let res = resample_cover_16_9_bgra(
                 s_bgra,
                 sw,
                 sh,
@@ -151,13 +283,34 @@ fn extract_sharp_thumbnail(path: &str, mf_started: &mut bool) -> Option<(u32, u3
                 false,
                 THUMB_TARGET_W,
                 THUMB_TARGET_H,
-            ));
+            );
+            if let Some(ref cp) = cache_path {
+                if save_cached_thumbnail_to(cp, res.0, res.1, &res.2).is_ok() {
+                    prune_thumb_cache(
+                        &thumb_cache_dir(),
+                        cp,
+                        MAX_THUMB_CACHE_FILES,
+                        MAX_THUMB_CACHE_BYTES,
+                    );
+                }
+            }
+            return Some(res);
         }
     }
 
     // 2. Shell thumbnail was missing or came from a blurry low-res Explorer cache tier (96px/256px)
     //    or severely cropped portrait/ultrawide thumbnail -> decode a native frame directly via MF.
     if let Some(mf_thumb) = extract_mf_thumbnail(path, mf_started) {
+        if let Some(ref cp) = cache_path {
+            if save_cached_thumbnail_to(cp, mf_thumb.0, mf_thumb.1, &mf_thumb.2).is_ok() {
+                prune_thumb_cache(
+                    &thumb_cache_dir(),
+                    cp,
+                    MAX_THUMB_CACHE_FILES,
+                    MAX_THUMB_CACHE_BYTES,
+                );
+            }
+        }
         return Some(mf_thumb);
     }
 
@@ -241,14 +394,14 @@ unsafe fn hbitmap_to_bgra(hbmp: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
 
     // Ensure opaque alpha for video poster frames (Shell video thumbnails sometimes leave alpha = 0).
     let mut any_alpha = false;
-    for chunk in data.chunks_exact(4) {
+    for chunk in data.as_chunks::<4>().0 {
         if chunk[3] != 0 {
             any_alpha = true;
             break;
         }
     }
     if !any_alpha {
-        for chunk in data.chunks_exact_mut(4) {
+        for chunk in data.as_chunks_mut::<4>().0 {
             chunk[3] = 255;
         }
     }
@@ -678,6 +831,7 @@ unsafe fn resample_cover_16_9_from_ptr(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn resample_cover_16_9_impl(
     scan0: *const u8,
     src_w: u32,
@@ -795,7 +949,7 @@ mod tests {
         }
         let (dw, dh, out) = resample_cover_16_9_bgra(&src, 4, 2, 16, true, 2, 1);
         assert_eq!((dw, dh), (2, 1));
-        for px in out.chunks_exact(4) {
+        for px in out.as_chunks::<4>().0 {
             assert!((127..=128).contains(&px[0]), "expected ~128, got {}", px[0]);
             assert!((127..=128).contains(&px[1]), "expected ~128, got {}", px[1]);
             assert!((127..=128).contains(&px[2]), "expected ~128, got {}", px[2]);
@@ -959,5 +1113,41 @@ mod tests {
                 assert_eq!(neg_out, avx_out, "negative pitch must match top-down output");
             }
         }
+    }
+
+    #[test]
+    fn disk_thumbnail_cache_roundtrips_and_rejects_corrupt_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "tinyflow_thumb_cache_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let p = dir.join("thumb_0000000000000001.tfth");
+        let bgra: Vec<u8> = vec![
+            10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
+        ];
+        save_cached_thumbnail_to(&p, 2, 2, &bgra).unwrap();
+        let loaded = load_cached_thumbnail_from(&p).expect("cache hit");
+        assert_eq!(loaded, (2, 2, bgra));
+
+        // Corrupt magic must cleanly return None
+        fs::write(&p, b"BADMAGIC12345678").unwrap();
+        assert!(load_cached_thumbnail_from(&p).is_none());
+
+        // LRU pruning keeps newest entries + keep_path
+        let keep = dir.join("thumb_0000000000000004.tfth");
+        for i in 0..5u32 {
+            let tp = dir.join(format!("thumb_{i:016x}.tfth"));
+            fs::write(&tp, vec![0u8; 64]).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
+        prune_thumb_cache(&dir, &keep, 3, 1024 * 1024);
+        let remaining = fs::read_dir(&dir).unwrap().flatten().count();
+        assert_eq!(remaining, 3);
+        assert!(keep.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -11,7 +11,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 /// Resource ID of the embedded multi-resolution `assets/tinyflow.ico` compiled by `build.rs`.
-const APP_ICON_RES_ID: PCWSTR = PCWSTR(1 as *const u16);
+const APP_ICON_RES_ID: PCWSTR = PCWSTR(std::ptr::without_provenance(1));
 
 /// Loads the embedded high-DPI TinyFlow icon at an exact pixel dimension (e.g. 16..256px),
 /// falling back to a matching procedural Edge-style flowing-water icon if PE resources are absent.
@@ -112,7 +112,7 @@ unsafe fn rasterize_hicon_to_bgra(hicon: HICON, size: i32) -> Option<Vec<u8>> {
 
     // Ensure strict premultiplied BGRA invariant (channel <= alpha) for Direct2D.
     if let Some(buf) = out.as_mut() {
-        for px in buf.chunks_exact_mut(4) {
+        for px in buf.as_chunks_mut::<4>().0 {
             let a = px[3];
             if px[0] > a || px[1] > a || px[2] > a {
                 let af = a as u16;

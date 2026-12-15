@@ -15,8 +15,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+          components: clippy
       - name: Run unit tests
         run: cargo test --locked
+      - name: Run clippy lints
+        run: cargo clippy --all-targets --locked -- -D warnings
       - name: Build single-binary release & verify PE trailer packaging
         shell: pwsh
         run: |
