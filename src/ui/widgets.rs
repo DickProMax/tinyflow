@@ -64,6 +64,12 @@ pub(super) fn measure_segmented_width(labels: &[&str]) -> f32 {
     4.0 + widths.iter().sum::<f32>() + (n.saturating_sub(1) as f32) * 2.0
 }
 
+fn segmented_label_width(title: &str, has_icon: bool, has_sub: bool) -> f32 {
+    // Leave room for the whole summary even when the row title is very short.
+    let text = estimate_text_width_dip(title).max(if has_sub { 220.0 } else { 0.0 });
+    text + if has_icon { 28.0 } else { 0.0 }
+}
+
 pub(super) fn measure_settings_segmented_row_height(
     w: f32,
     title: &str,
@@ -73,7 +79,7 @@ pub(super) fn measure_settings_segmented_row_height(
     labels: &[&str],
 ) -> f32 {
     let seg_widths = compute_segmented_widths(labels);
-    let title_w = estimate_text_width_dip(title) + if has_icon { 28.0 } else { 0.0 };
+    let title_w = segmented_label_width(title, has_icon, has_sub);
     let mut layout = compute_segmented_row_layout(0.0, 0.0, w, title_w, has_info, &seg_widths);
     if has_sub {
         layout.row_h = if layout.two_tier { 88.0 } else { H_ROW_SUB };
@@ -330,7 +336,7 @@ impl SettingsApp {
                 y + 19.0
             };
             let info_cx =
-                (text_left + estimate_text_width_dip(title) + 12.0).min(max_right - 10.0);
+                (text_left + estimate_text_width_dip(title) + 18.0).min(max_right - 10.0);
             self.draw_info_button(info_cx, info_y, info);
         }
     }
@@ -477,8 +483,7 @@ impl SettingsApp {
     ) -> f32 {
         let labels: Vec<&str> = options.iter().map(|(l, _)| *l).collect();
         let seg_widths = compute_segmented_widths(&labels);
-        let title_w =
-            estimate_text_width_dip(title) + if icon.is_some() { 28.0 } else { 0.0 };
+        let title_w = segmented_label_width(title, icon.is_some(), !subtitle.is_empty());
         let mut layout =
             compute_segmented_row_layout(x, y, w, title_w, !info.is_empty(), &seg_widths);
         if !subtitle.is_empty() {
@@ -990,7 +995,7 @@ impl SettingsApp {
             let clean_label = strip_legacy_icon_prefix(label);
             let icon_w = 16.0;
             let gap = 6.0;
-            let label_w = estimate_text_width_dip(clean_label);
+            let label_w = estimate_text_width_dip(clean_label) * 1.08;
             let total_w = icon_w + gap + label_w;
             let bw = brc.right - brc.left;
             let start_x = brc.left + ((bw - total_w) * 0.5).max(8.0);

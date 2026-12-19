@@ -133,6 +133,8 @@ pub struct Strings {
     pub badge_missing: &'static str,
     pub btn_clean_missing: &'static str,
     pub loading_thumb: &'static str,
+    pub loading_file_info: &'static str,
+    pub no_video_dimensions: &'static str,
     pub lbl_library_count: &'static str,
 
     // Playback & Power tabs
@@ -146,6 +148,14 @@ pub struct Strings {
     pub lbl_cover_pos: &'static str,
     pub sub_cover_pos: &'static str,
     pub cover_pos_no_crop_hint: &'static str,
+    pub lbl_playback_mode: &'static str,
+    pub opt_mode_low: &'static str,
+    pub opt_mode_balanced: &'static str,
+    pub opt_mode_fidelity: &'static str,
+    pub mode_low_summary: &'static str,
+    pub mode_balanced_summary: &'static str,
+    pub mode_fidelity_summary: &'static str,
+    pub sub_playback_mode: &'static str,
     pub lbl_fps: &'static str,
     pub sub_fps: &'static str,
     pub opt_fps_rec: &'static str,
@@ -170,6 +180,7 @@ pub struct Strings {
     pub banner_oversize_prefix: &'static str,
     pub banner_oversize_suffix: &'static str,
     pub btn_make_compressed: &'static str,
+    pub ctx_adaptive: &'static str,
     pub ctx_remaster_orig: &'static str,
     pub ctx_compress_2k: &'static str,
     pub ctx_compress_1080: &'static str,
@@ -320,6 +331,9 @@ pub struct Strings {
 
     // Toasts & messages
     pub toast_saved: &'static str,
+    pub toast_save_failed: &'static str,
+    pub toast_video_busy: &'static str,
+    pub toast_import_partial: &'static str,
     pub toast_saved_offline: &'static str,
     pub toast_engine_started: &'static str,
     pub toast_group_added: &'static str,
@@ -336,6 +350,8 @@ pub struct Strings {
     pub toast_reattached: &'static str,
     pub toast_trimmed: &'static str,
     pub toast_optimizing: &'static str,
+    pub toast_adaptive_source: &'static str,
+    pub toast_adaptive_copy: &'static str,
     pub toast_optimized_ok: &'static str,
     pub toast_converting_mp4: &'static str,
     pub toast_converted_ok: &'static str,
@@ -409,6 +425,7 @@ mod tests {
             let hints = [
                 ("sub_scale", s.sub_scale),
                 ("sub_cover_pos", s.sub_cover_pos),
+                ("sub_playback_mode", s.sub_playback_mode),
                 ("sub_fps", s.sub_fps),
                 ("sub_speed", s.sub_speed),
                 ("sub_dim", s.sub_dim),

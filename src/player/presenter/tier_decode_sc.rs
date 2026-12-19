@@ -131,7 +131,7 @@ impl DirectCompPresenter {
                 ) {
                     mpo_cs |= MPO_YCBCR_BT709;
                 }
-                let _ = swapchain.SetColorSpace(DXGI_MULTIPLANE_OVERLAY_YCbCr_FLAGS(mpo_cs));
+                swapchain.SetColorSpace(DXGI_MULTIPLANE_OVERLAY_YCbCr_FLAGS(mpo_cs))?;
 
                 swapchain.SetSourceRect(&src_rect)?;
                 swapchain.SetTargetRect(&dst_rect)?;
@@ -148,6 +148,7 @@ impl DirectCompPresenter {
                 self.sync_fade_animation(gpu, false);
                 gpu.dcomp.Commit()?;
 
+                self.displayed_slice = frame.slice_lease.clone();
                 self.decode_sc = Some(DecodeSwapChainState {
                     surface_handle: surface_guard.into_raw(),
                     swapchain,
@@ -185,13 +186,14 @@ impl DirectCompPresenter {
                         target_offset_y,
                         true,
                     );
-                    let _ = st.swapchain.SetSourceRect(&src_rect);
+                    st.swapchain.SetSourceRect(&src_rect)?;
                     st.cover_offset_x = target_offset_x;
                     st.cover_offset_y = target_offset_y;
                 }
                 st.swapchain
                     .PresentBuffer(frame.subresource_index, 0, DXGI_PRESENT(0))
                     .ok()?;
+                self.displayed_slice = frame.slice_lease.clone();
             }
         }
         Ok(())

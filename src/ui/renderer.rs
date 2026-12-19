@@ -289,6 +289,7 @@ impl D2DRenderer {
     pub fn resize(&mut self, width_px: u32, height_px: u32, dpi: f32) -> Result<()> {
         let w = width_px.max(64);
         let h = height_px.max(64);
+        let dpi_changed = (dpi - self.dpi).abs() > 0.5;
         self.dpi = dpi;
         unsafe {
             self.dc.SetDpi(dpi, dpi);
@@ -311,6 +312,10 @@ impl D2DRenderer {
                 self.bind_backbuffer()?;
                 let _ = self.visual.SetContent(&self.swapchain);
                 let _ = self.dcomp.Commit();
+            } else if dpi_changed {
+                self.dc.SetTarget(None);
+                self.target_bmp = None;
+                self.bind_backbuffer()?;
             }
         }
         Ok(())
@@ -344,15 +349,15 @@ impl D2DRenderer {
         self.height_px as f32 * 96.0 / self.dpi
     }
 
-    pub fn upload_thumbnail(&mut self, path: &str, width: u32, height: u32, bgra: &[u8]) {
+    pub fn upload_thumbnail(&mut self, path: &str, width: u32, height: u32, bgra: &[u8]) -> bool {
         if width == 0 || height == 0 {
-            return;
+            return false;
         }
         let needed = (width as usize)
             .saturating_mul(height as usize)
             .saturating_mul(4);
         if bgra.len() < needed {
-            return;
+            return false;
         }
         unsafe {
             let props = D2D1_BITMAP_PROPERTIES1 {
@@ -371,8 +376,14 @@ impl D2DRenderer {
                 &props,
             ) {
                 self.bitmaps.insert(path.to_ascii_lowercase(), bmp);
+                return true;
             }
         }
+        false
+    }
+
+    pub fn evict_thumbnail(&mut self, key_lower: &str) {
+        self.bitmaps.remove(key_lower);
     }
 
     /// Releases GPU `ID2D1Bitmap1` textures for library videos that were removed or evicted.
@@ -1189,7 +1200,8 @@ unsafe fn make_font(
         delimiter: 0,
         delimiterCount: 0,
     };
-    let _ = fmt.SetTrimming(&trimming, None);
+    let ellipsis = dwrite.CreateEllipsisTrimmingSign(&fmt).ok();
+    let _ = fmt.SetTrimming(&trimming, ellipsis.as_ref());
     Ok(fmt)
 }
 

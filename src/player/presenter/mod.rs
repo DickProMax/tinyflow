@@ -55,7 +55,6 @@ use crate::config::ScaleMode;
 
 const COMPOSITIONOBJECT_ALL_ACCESS: u32 = 0x0003;
 
-use layout::compute_frame_layout;
 use tier_decode_sc::DecodeSwapChainState;
 use tier_nv12::Nv12DirectState;
 use tier_shader::UniversalShaderState;
@@ -99,12 +98,89 @@ impl Drop for SurfaceHandleGuard {
 }
 
 
+enum DimContent {
+    Swapchain(IDXGISwapChain1),
+    Surface(IDCompositionSurface),
+}
+
 struct DimOverlayState {
-    _surface: IDCompositionSurface,
-    _scale: IDCompositionScaleTransform,
-    dim_percent: u8,
-    dst_w: u32,
-    dst_h: u32,
+    content: DimContent,
+    scale: IDCompositionScaleTransform,
+}
+
+impl DimOverlayState {
+    // Even a 2x2 DirectComposition drawing surface can reserve a much
+    // larger backing atlas. A tiny flip chain keeps the tint self-contained.
+    unsafe fn swapchain(gpu: &GpuContext) -> Result<Self> {
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: 2,
+            Height: 2,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+            ..Default::default()
+        };
+        let chain = gpu.factory.CreateSwapChainForComposition(&gpu.device, &desc, None)?;
+        Ok(Self {
+            content: DimContent::Swapchain(chain),
+            scale: gpu.dcomp.CreateScaleTransform()?,
+        })
+    }
+
+    unsafe fn surface(gpu: &GpuContext) -> Result<Self> {
+        let surface = gpu.dcomp.CreateSurface(
+            2, 2, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED,
+        )?;
+        Ok(Self {
+            content: DimContent::Surface(surface),
+            scale: gpu.dcomp.CreateScaleTransform()?,
+        })
+    }
+
+    unsafe fn update(
+        &self,
+        gpu: &GpuContext,
+        visual: &IDCompositionVisual,
+        percent: u8,
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
+        let alpha = (u32::from(percent) * 255 + 50) / 100;
+        let pixels = [alpha << 24; 4];
+        match &self.content {
+            DimContent::Swapchain(chain) => {
+                let tex: ID3D11Texture2D = chain.GetBuffer(0)?;
+                gpu.context.UpdateSubresource(&tex, 0, None, pixels.as_ptr().cast(), 8, 0);
+                drop(tex);
+                chain.Present(0, DXGI_PRESENT(0)).ok()?;
+                visual.SetContent(chain)?;
+            }
+            DimContent::Surface(surface) => {
+                let mut offset = POINT::default();
+                let tex = surface.BeginDraw::<ID3D11Texture2D>(None, &mut offset)?;
+                let region = D3D11_BOX {
+                    left: offset.x as u32,
+                    top: offset.y as u32,
+                    front: 0,
+                    right: offset.x as u32 + 2,
+                    bottom: offset.y as u32 + 2,
+                    back: 1,
+                };
+                gpu.context.UpdateSubresource(&tex, 0, Some(&region), pixels.as_ptr().cast(), 8, 0);
+                drop(tex);
+                surface.EndDraw()?;
+                visual.SetContent(surface)?;
+            }
+        }
+        self.scale.SetScaleX2(width as f32 / 2.0)?;
+        self.scale.SetScaleY2(height as f32 / 2.0)?;
+        visual.SetTransform(&self.scale)?;
+        gpu.dcomp.Commit()
+    }
 }
 
 /// Holds the frozen last frame of the previous wallpaper on a standalone (non-DPB) swapchain
@@ -153,6 +229,8 @@ pub struct DirectCompPresenter {
     shader_state: Option<UniversalShaderState>,
     dim_state: Option<DimOverlayState>,
     active_content: Option<IUnknown>,
+    // Follow successful PresentBuffer calls, including when a staged frame is cancelled.
+    displayed_slice: Option<std::sync::Arc<()>>,
     active_scale: Option<IDCompositionScaleTransform>,
     active_offset: (f32, f32),
     ss_target: Option<IDCompositionTarget>,
@@ -215,6 +293,7 @@ impl DirectCompPresenter {
                 shader_state: None,
                 dim_state: None,
                 active_content: None,
+                displayed_slice: None,
                 active_scale: None,
                 active_offset: (0.0, 0.0),
                 ss_target: None,
@@ -304,38 +383,51 @@ impl DirectCompPresenter {
         gpu: &GpuContext,
         freeze_frame: Option<&DecodedFrame>,
     ) {
-        if self.decode_sc.is_none() {
-            return;
+        // A pause during a crossfade stops the regular per-frame cleanup.
+        // Retire the old swapchain once the compositor has finished fading.
+        self.retire_finished_fade(gpu, true);
+        if self.decode_sc.is_some() {
+            if let Some(frame) = freeze_frame {
+                self.freeze_decode_swapchain(gpu, frame);
+            }
         }
-        if let Some(frame) = freeze_frame {
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            unsafe {
-                frame.texture.GetDesc(&mut desc);
-            }
-            if self.can_use_nv12_direct(gpu, frame, &desc) {
-                if let Ok(done_on_rebuild) = self.stage_nv12_direct(gpu, frame, &desc) {
-                    if !done_on_rebuild {
-                        let _ = self.flip_active_swapchain();
-                    }
-                    self.active_path = RenderPath::Nv12DirectMpo;
-                    return;
-                }
-            }
-            if gpu.has_video_support {
-                if let Ok(done_on_rebuild) = self.stage_video_processor(gpu, frame, &desc) {
-                    if !done_on_rebuild {
-                        let _ = self.flip_active_swapchain();
-                    }
-                    self.active_path = RenderPath::VideoProcessorBlt;
-                    return;
-                }
-            }
-            if let Ok(done_on_rebuild) = self.stage_universal_shader(gpu, frame, &desc) {
+
+        // Path C's input views pin the decoder texture, including after a Path A freeze.
+        // The output swapchain alone keeps the frozen image visible.
+        if let Some(vp) = &mut self.vp_state {
+            vp.in_views.clear();
+            vp.cached_in_tex_ptr = 0;
+        }
+        if let Some(shader) = &mut self.shader_state {
+            shader.release_input();
+        }
+    }
+
+    fn freeze_decode_swapchain(&mut self, gpu: &GpuContext, frame: &DecodedFrame) {
+        let desc = &frame.texture_desc;
+        if self.can_use_nv12_direct(gpu, frame, desc) {
+            if let Ok(done_on_rebuild) = self.stage_nv12_direct(gpu, frame, desc) {
                 if !done_on_rebuild {
                     let _ = self.flip_active_swapchain();
                 }
-                self.active_path = RenderPath::UniversalShaderBlt;
+                self.active_path = RenderPath::Nv12DirectMpo;
+                return;
             }
+        }
+        if gpu.has_video_support {
+            if let Ok(done_on_rebuild) = self.stage_video_processor(gpu, frame, desc) {
+                if !done_on_rebuild {
+                    let _ = self.flip_active_swapchain();
+                }
+                self.active_path = RenderPath::VideoProcessorBlt;
+                return;
+            }
+        }
+        if let Ok(done_on_rebuild) = self.stage_universal_shader(gpu, frame, desc) {
+            if !done_on_rebuild {
+                let _ = self.flip_active_swapchain();
+            }
+            self.active_path = RenderPath::UniversalShaderBlt;
         }
     }
 
@@ -354,22 +446,17 @@ impl DirectCompPresenter {
         gpu: &GpuContext,
         freeze_frame: Option<&DecodedFrame>,
     ) {
-        // If active content hasn't been presented yet (e.g. rapid A -> B -> C switch), keep the
-        // existing underlay on screen rather than clearing it to black.
-        if self.active_content.is_none() {
+        self.detach_dpb_for_pause_freeze(gpu, freeze_frame);
+        if self.decode_sc.is_some() {
+            // Failed to copy off DPB; never pin old DPB across decoder switch.
+            self.decode_sc = None;
             return;
         }
-        if self.decode_sc.is_some() {
-            self.detach_dpb_for_pause_freeze(gpu, freeze_frame);
-            if self.decode_sc.is_some() {
-                // Failed to copy off DPB; never pin old DPB across decoder switch.
-                self.decode_sc = None;
-                return;
-            }
-        }
+        // Keep the existing underlay during rapid switches before the first new frame.
         let Some(content) = self.active_content.take() else {
             return;
         };
+        self.displayed_slice = None;
         let scale = self.active_scale.take();
         let offset = self.active_offset;
         self.active_offset = (0.0, 0.0);
@@ -639,6 +726,7 @@ impl DirectCompPresenter {
             }
         }
         self.active_content = Some(content.clone());
+        self.displayed_slice = None;
         self.active_scale = scale.cloned();
         self.active_offset = (offset_x, offset_y);
         Ok(())
@@ -649,6 +737,7 @@ impl DirectCompPresenter {
         self.detach_screensaver(gpu);
         self.underlay = None;
         self.active_content = None;
+        self.displayed_slice = None;
         self.active_scale = None;
         self.active_offset = (0.0, 0.0);
         self.decode_sc = None;
@@ -728,7 +817,13 @@ impl DirectCompPresenter {
                     self.clear_underlay(gpu);
                 }
             }
-        } else if let Some(started) = self.fade_started_at {
+        } else {
+            self.retire_finished_fade(gpu, commit_now);
+        }
+    }
+
+    fn retire_finished_fade(&mut self, gpu: &GpuContext, commit_now: bool) {
+        if let Some(started) = self.fade_started_at {
             let settle_ms = if self.fade_is_crossfade { 330 } else { 180 };
             if started.elapsed() >= Duration::from_millis(settle_ms) {
                 let had_underlay = self.underlay.is_some();
@@ -759,7 +854,7 @@ impl DirectCompPresenter {
         }
     }
 
-    /// Updates the 2x2 premultiplied-black DirectComposition tint visual (16 bytes VRAM, 0 shaders).
+    /// Update only when dimming or display dimensions change.
     fn update_dim_overlay(&mut self, gpu: &GpuContext) {
         if self.dim_percent == 0 {
             if self.dim_state.is_some() {
@@ -773,130 +868,17 @@ impl DirectCompPresenter {
             return;
         }
 
-        let needs_rebuild = match &self.dim_state {
-            None => true,
-            Some(st) => {
-                st.dim_percent != self.dim_percent
-                    || st.dst_w != self.dst_w
-                    || st.dst_h != self.dst_h
-            }
-        };
-        if !needs_rebuild {
-            return;
-        }
-
         unsafe {
-            let Ok(surface) = gpu.dcomp.CreateSurface(
-                2,
-                2,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-                DXGI_ALPHA_MODE_PREMULTIPLIED,
-            ) else {
-                return;
+            let current = self.dim_state.take().map_or_else(|| DimOverlayState::swapchain(gpu), Ok);
+            let draw = |state: DimOverlayState| {
+                state.update(gpu, &self.dim_visual, self.dim_percent, self.dst_w, self.dst_h)?;
+                Ok(state)
             };
-
-            let mut offset = POINT::default();
-            if let Ok(tex) = surface.BeginDraw::<ID3D11Texture2D>(None, &mut offset) {
-                let alpha = ((self.dim_percent as f32 / 100.0) * 255.0).round() as u8;
-                let px: [u8; 16] = [
-                    0, 0, 0, alpha, 0, 0, 0, alpha, 0, 0, 0, alpha, 0, 0, 0, alpha,
-                ];
-                let dst_box = D3D11_BOX {
-                    left: offset.x as u32,
-                    top: offset.y as u32,
-                    front: 0,
-                    right: offset.x as u32 + 2,
-                    bottom: offset.y as u32 + 2,
-                    back: 1,
-                };
-                gpu.context
-                    .UpdateSubresource(&tex, 0, Some(&dst_box), px.as_ptr() as *const _, 8, 0);
-                drop(tex);
-                let _ = surface.EndDraw();
-
-                if let Ok(scale) = gpu.dcomp.CreateScaleTransform() {
-                    let _ = scale.SetScaleX2(self.dst_w as f32 / 2.0);
-                    let _ = scale.SetScaleY2(self.dst_h as f32 / 2.0);
-                    let _ = self.dim_visual.SetTransform(&scale);
-                    let _ = self.dim_visual.SetContent(&surface);
-                    let _ = gpu.dcomp.Commit();
-                    self.dim_state = Some(DimOverlayState {
-                        _surface: surface,
-                        _scale: scale,
-                        dim_percent: self.dim_percent,
-                        dst_w: self.dst_w,
-                        dst_h: self.dst_h,
-                    });
-                }
-            }
+            self.dim_state = current
+                .and_then(draw)
+                .or_else(|_| DimOverlayState::surface(gpu).and_then(draw))
+                .ok();
         }
-    }
-
-    pub fn present(&mut self, gpu: &GpuContext, frame: &DecodedFrame) -> Result<()> {
-        if self.dim_percent > 0 && self.dim_state.is_none() {
-            self.update_dim_overlay(gpu);
-        }
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        unsafe {
-            frame.texture.GetDesc(&mut desc);
-        }
-
-        if self.can_try_decode_sc(frame, &desc) {
-            match self.present_decode_swapchain_now(gpu, frame, &desc) {
-                Ok(()) => {
-                    self.active_path = RenderPath::DecodeSwapChainMpo;
-                    self.sync_fade_animation(gpu, true);
-                    return Ok(());
-                }
-                Err(e) => {
-                    self.record_path_a_rejection(e, &desc);
-                }
-            }
-        }
-
-        if self.can_use_nv12_direct(gpu, frame, &desc) {
-            match self.stage_nv12_direct(gpu, frame, &desc) {
-                Ok(presented_on_rebuild) => {
-                    if !presented_on_rebuild {
-                        self.flip_active_swapchain()?;
-                    }
-                    self.active_path = RenderPath::Nv12DirectMpo;
-                    self.last_mpo_fallback_reason = None;
-                    self.sync_fade_animation(gpu, true);
-                    return Ok(());
-                }
-                Err(e) => {
-                    self.record_path_b_rejection(e, &desc);
-                }
-            }
-        }
-
-        if !self.vp_blocked && gpu.has_video_support {
-            match self.stage_video_processor(gpu, frame, &desc) {
-                Ok(presented_on_rebuild) => {
-                    if !presented_on_rebuild {
-                        self.flip_active_swapchain()?;
-                    }
-                    self.active_path = RenderPath::VideoProcessorBlt;
-                    self.sync_fade_animation(gpu, true);
-                    return Ok(());
-                }
-                Err(e) => {
-                    self.last_mpo_fallback_reason =
-                        Some(format!("Path C VideoProcessor rejected: {e}"));
-                    self.vp_state = None;
-                    self.vp_blocked = true;
-                }
-            }
-        }
-
-        let presented_on_rebuild = self.stage_universal_shader(gpu, frame, &desc)?;
-        if !presented_on_rebuild {
-            self.flip_active_swapchain()?;
-        }
-        self.active_path = RenderPath::UniversalShaderBlt;
-        self.sync_fade_animation(gpu, true);
-        Ok(())
     }
 
     /// Phase 1 of 4K low-VRAM playback: stages `frame` into the GPU presentation pipeline BEFORE
@@ -907,10 +889,7 @@ impl DirectCompPresenter {
             self.update_dim_overlay(gpu);
         }
 
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        unsafe {
-            frame.texture.GetDesc(&mut desc);
-        }
+        let desc = frame.texture_desc;
 
         // Tier 1 (Path A): Zero-copy NV12 DecodeSwapChain -> MPO (SDR BT.709/BT.601 DPB array).
         if self.can_try_decode_sc(&frame, &desc) {
@@ -985,55 +964,25 @@ impl DirectCompPresenter {
     /// Phase 2 of 4K low-VRAM playback: fires at the exact VBlank deadline (~0.02 ms pointer flip).
     pub fn commit_staged(&mut self, gpu: &GpuContext, staged: StagedPresent) -> Result<()> {
         match staged {
-            StagedPresent::AlreadyPresentedOnRebuild => {
-                self.sync_fade_animation(gpu, true);
-                Ok(())
-            }
-            StagedPresent::FlipBackbufferReady => {
-                self.flip_active_swapchain()?;
-                self.sync_fade_animation(gpu, true);
-                Ok(())
-            }
+            StagedPresent::AlreadyPresentedOnRebuild => {}
+            StagedPresent::FlipBackbufferReady => self.flip_active_swapchain()?,
             StagedPresent::DeferredZeroCopy(frame) => {
-                let target_offset_x = self.cover_offset_x;
-                let target_offset_y = self.cover_offset_y;
-                let dst_w = self.dst_w;
-                let dst_h = self.dst_h;
-                let scale_mode = self.scale_mode;
-                let res = if let Some(ref mut st) = self.decode_sc {
-                    unsafe {
-                        if st.cover_offset_x != target_offset_x
-                            || st.cover_offset_y != target_offset_y
-                        {
-                            let mut desc = D3D11_TEXTURE2D_DESC::default();
-                            frame.texture.GetDesc(&mut desc);
-                            let (src_rect, _) = compute_frame_layout(
-                                &frame,
-                                &desc,
-                                dst_w,
-                                dst_h,
-                                scale_mode,
-                                target_offset_x,
-                                target_offset_y,
-                                true,
-                            );
-                            let _ = st.swapchain.SetSourceRect(&src_rect);
-                            st.cover_offset_x = target_offset_x;
-                            st.cover_offset_y = target_offset_y;
-                        }
-                        st.swapchain
-                            .PresentBuffer(frame.subresource_index, 0, DXGI_PRESENT(0))
-                            .ok()
+                let desc = frame.texture_desc;
+                if let Err(e) = self.present_decode_swapchain_now(gpu, &frame, &desc) {
+                    if gpu.is_device_lost() {
+                        return Err(e);
                     }
-                } else {
-                    Ok(())
-                };
-                drop(frame);
-                res?;
-                self.sync_fade_animation(gpu, true);
-                Ok(())
+                    // Block the rejected path before staging this frame again.
+                    // The remaining paths either flip on rebuild or need one flip here.
+                    self.record_path_a_rejection(e, &desc);
+                    if matches!(self.stage_frame(gpu, frame)?, StagedPresent::FlipBackbufferReady) {
+                        self.flip_active_swapchain()?;
+                    }
+                }
             }
         }
+        self.sync_fade_animation(gpu, true);
+        Ok(())
     }
 
     fn flip_active_swapchain(&self) -> Result<()> {

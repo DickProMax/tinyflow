@@ -1,4 +1,5 @@
 mod actions;
+mod media_info;
 mod overlays;
 mod pages_playback;
 mod pages_power;
@@ -16,7 +17,7 @@ pub mod tray_menu;
 pub mod widgets;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -26,8 +27,9 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow,
-    ScreenToClient, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
+    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromRect,
+    MonitorFromWindow, ScreenToClient, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -37,7 +39,8 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
+    VK_BACK, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, SHFileOperationW, FOF_ALLOWUNDO,
@@ -49,14 +52,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HICON,
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
     HTTOPRIGHT, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IDC_IBEAM, MINMAXINFO, MSG,
-    NCCALCSIZE_PARAMS, SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WA_INACTIVE,
-    WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WINDOW_STYLE,
-    WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_ACCEPTFILES, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_THICKFRAME,
+    NCCALCSIZE_PARAMS, SHOW_WINDOW_CMD, SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST,
+    WM_NCLBUTTONDBLCLK, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SETTINGCHANGE,
+    WM_SIZE, WM_TIMER, WINDOW_STYLE, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_ACCEPTFILES,
+    WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_THICKFRAME,
 };
 
 /// Borderless resizable Win11 shell style WITHOUT `WS_CAPTION` / `WS_SYSMENU` so DWM never paints
@@ -69,7 +72,7 @@ const SETTINGS_WIN_STYLE: WINDOW_STYLE = WINDOW_STYLE(
 use crate::config::{
     format_hex_rgb, is_mp4_file, is_supported_video_file, parse_hex_rgb, set_autostart_enabled,
     AppConfig, BatteryPolicy, CustomThemeMode, CustomThemeSpec, ImportResolution, OcclusionMode,
-    PlaylistOrder, PlaylistScheduler, ScaleMode, UiLayout, UiThemeStyle, PLAYLIST_ON_BOOT,
+    PlaybackMode, PlaylistOrder, PlaylistScheduler, ScaleMode, UiLayout, UiThemeStyle, PLAYLIST_ON_BOOT,
     PLAYLIST_ON_VIDEO_END,
 };
 use crate::i18n::{localized_engine_state, tr, Lang, LanguageSetting};
@@ -86,7 +89,7 @@ use metrics::{
     CAPTION_BTN_W, CONTENT_MAX_W, DEFAULT_H_DIP, DEFAULT_W_DIP, H_CTRL, H_ROW, H_ROW_COMPACT,
     H_STATUS, H_TITLEBAR, MIN_H_DIP, MIN_W_DIP, NAV_COLLAPSE_BELOW, NAV_ITEM_H, NAV_W,
     NAV_W_COMPACT, PAGE_PAD_TOP, PAGE_PAD_X, R_CARD, R_CTRL, R_INNER, R_OVERLAY, SECTION_GAP, SP_1,
-    SP_2, SP_3, SP_4, SP_5,
+    SP_2, SP_3, SP_4, SP_5, WALLPAPERS_MAX_W,
 };
 use renderer::D2DRenderer;
 use theme::{apply_win11_mica, rgb_u32, rgba, ThemePalette};
@@ -101,6 +104,8 @@ const BRAND_ICON_KEY: &str = "__tinyflow_brand_icon__";
 const TIMER_TELEMETRY_POLL: usize = 101;
 const TIMER_WAVE_ANIM: usize = 102;
 const TIMER_UI_ANIM: usize = 103;
+const TIMER_TOAST: usize = 104;
+const TIMER_COVER_SAVE: usize = 105;
 const NAV_ANIM_MS: f32 = 167.0;
 const TOGGLE_ANIM_MS: f32 = 150.0;
 const TOGGLE_ID_TRANSCODE_CROP: u8 = 1;
@@ -116,6 +121,7 @@ const WM_OPTIMIZE_DONE: u32 = WM_APP + 41;
 const WM_TELEMETRY_READY: u32 = WM_APP + 43;
 const WM_INSTALL_DONE: u32 = WM_APP + 44;
 const WM_DELETE_DONE: u32 = WM_APP + 45;
+const WM_MEDIA_READY: u32 = WM_APP + 46;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const SCREENSAVER_IDLE_STEP_SECS: u32 = 30;
 const SCREENSAVER_IDLE_MAX_STEPS: u32 = 60; // 60 * 30s = 30m
@@ -157,6 +163,7 @@ pub(super) enum Action {
     SetScaleMode(ScaleMode),
     SetCoverOffsetX(u8),
     SetCoverOffsetY(u8),
+    SetPlaybackMode(PlaybackMode),
     SetFpsCap(u32),
     SetSpeedPercent(u32),
     SetDimPercent(u8),
@@ -226,7 +233,7 @@ pub(super) struct SettingsApp {
     pub(super) hits: Vec<HitRegion>,
     icon_big: Option<HICON>,
     icon_small: Option<HICON>,
-    copy_meta: HashMap<String, String>,
+    media: media_info::MediaCache,
     missing_paths: HashSet<String>,
     running_apps: Vec<String>,
     editing_group: bool,
@@ -241,11 +248,13 @@ pub(super) struct SettingsApp {
     anims: UiAnimState,
 }
 
-/// Modal dialogs and OS-blocking tasks MUST execute outside `SETTINGS_APP`'s `RefCell` borrow,
-/// because Win32 modal loops (`IFileOpenDialog::Show`, `MessageBoxW`) synchronously send
-/// `WM_ENABLE`, `WM_ACTIVATE`, `WM_PAINT`, `WM_TIMER`, etc. back into `settings_wnd_proc`.
+/// Modal dialogs, window-state transitions, and OS-blocking tasks MUST execute outside
+/// `SETTINGS_APP`'s `RefCell` borrow, because Win32 calls like `ShowWindow` and modal loops
+/// (`IFileOpenDialog::Show`, `MessageBoxW`) synchronously dispatch `WM_SIZE`, `WM_ENABLE`,
+/// `WM_ACTIVATE`, `WM_PAINT`, etc. back into `settings_wnd_proc`.
 #[allow(clippy::enum_variant_names)]
 enum DeferredUiTask {
+    ShowWindowCmd { hwnd: HWND, cmd: SHOW_WINDOW_CMD },
     PickVideo { hwnd: HWND, lang: Lang },
     PickBlacklistExe { hwnd: HWND, lang: Lang },
     PickWhitelistExe { hwnd: HWND, lang: Lang },
@@ -338,9 +347,11 @@ pub fn run_settings_window(auto_start_daemon: bool) {
 
         let mut config = AppConfig::load();
         let mut last_saved_config = config.clone();
-        if config.seed_builtin_default_wallpaper() {
-            let _ = config.save_diff_from(&mut last_saved_config);
-        }
+        let seed_error = if config.seed_builtin_default_wallpaper() {
+            config.save_diff_from(&mut last_saved_config).err()
+        } else {
+            None
+        };
         let lang = config.language.resolve();
 
         let palette = ThemePalette::from_config(config.ui_theme, config.custom_theme);
@@ -374,12 +385,10 @@ pub fn run_settings_window(auto_start_daemon: bool) {
             renderer.upload_thumbnail(BRAND_ICON_KEY, 64, 64, &bgra);
         }
 
-        let mut thumbs = ThumbnailLoader::new(hwnd);
+        let thumbs = ThumbnailLoader::new(hwnd);
         let mut missing_paths = HashSet::new();
         for path in &config.library {
-            if Path::new(path).exists() {
-                thumbs.request(path);
-            } else {
+            if !Path::new(path).exists() {
                 missing_paths.insert(path.clone());
             }
         }
@@ -405,7 +414,7 @@ pub fn run_settings_window(auto_start_daemon: bool) {
             hits: Vec::new(),
             icon_big,
             icon_small,
-            copy_meta: HashMap::new(),
+            media: media_info::MediaCache::new(hwnd),
             missing_paths,
             running_apps,
             editing_group: false,
@@ -423,6 +432,9 @@ pub fn run_settings_window(auto_start_daemon: bool) {
             jobs: AsyncJobsState::default(),
             anims: UiAnimState::default(),
         };
+        if let Some(err) = seed_error {
+            app.show_error(format!("{} · {err}", tr(app.lang).toast_save_failed));
+        }
         app.render();
         // Non-blocking startup sync: show window instantly and ensure daemon/telemetry asynchronously.
         if auto_start_daemon {
@@ -536,6 +548,23 @@ unsafe fn clamp_window_to_monitor(hwnd: HWND) {
 }
 
 impl SettingsApp {
+    fn show_error(&mut self, message: impl Into<String>) {
+        self.set_notice(message.into(), true);
+    }
+
+    fn show_toast(&mut self, message: impl Into<String>) {
+        self.set_notice(message.into(), false);
+    }
+
+    fn set_notice(&mut self, message: String, error: bool) {
+        self.overlays.toast = Some(message);
+        self.overlays.toast_error = error;
+        unsafe {
+            let _ = SetTimer(self.hwnd, TIMER_TOAST, if error { 8500 } else { 3200 }, None);
+        }
+        self.request_repaint();
+    }
+
     fn request_repaint(&self) {
         unsafe {
             let _ = InvalidateRect(self.hwnd, None, false);
@@ -543,57 +572,39 @@ impl SettingsApp {
     }
 
     fn request_async_telemetry(&mut self) {
-        if self.jobs.telemetry_in_flight {
-            return;
+        if self.jobs.telemetry_rx.is_none() {
+            self.send_ipc_async_and_refresh("STATUS", false);
         }
-        let (tx, rx) = mpsc::channel();
-        self.jobs.telemetry_rx = Some(rx);
-        self.jobs.telemetry_in_flight = true;
-        let hwnd_raw = self.hwnd.0 as isize;
-        std::thread::spawn(move || {
-            let fresh = ipc::query_telemetry();
-            let _ = tx.send(fresh);
-            unsafe {
-                let _ = PostMessageW(
-                    HWND(hwnd_raw as *mut _),
-                    WM_TELEMETRY_READY,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
-            }
-        });
     }
 
     fn send_ipc_async_and_refresh(&mut self, cmd: &'static str, auto_start_if_offline: bool) {
         let (tx, rx) = mpsc::channel();
         self.jobs.telemetry_rx = Some(rx);
-        self.jobs.telemetry_in_flight = true;
         let hwnd_raw = self.hwnd.0 as isize;
         std::thread::spawn(move || {
-            let sent = ipc::send_command(cmd).is_some();
-            if !sent && auto_start_if_offline {
+            let mut result = ipc::send_command(cmd);
+            if result.is_none() && auto_start_if_offline {
                 if let Ok(exe) = std::env::current_exe() {
                     if std::process::Command::new(exe).arg("--silent").spawn().is_ok() {
+                        // Retry the original command once the engine is listening,
+                        // including the first screensaver preview after startup.
                         for _ in 0..8 {
                             std::thread::sleep(std::time::Duration::from_millis(80));
-                            if let Some(tele) = ipc::query_telemetry() {
-                                let _ = tx.send(Some(tele));
-                                unsafe {
-                                    let _ = PostMessageW(
-                                        HWND(hwnd_raw as *mut _),
-                                        WM_TELEMETRY_READY,
-                                        WPARAM(0),
-                                        LPARAM(0),
-                                    );
-                                }
-                                return;
+                            result = ipc::send_command(cmd);
+                            if result.is_some() {
+                                break;
                             }
                         }
                     }
                 }
             }
-            let fresh = ipc::query_telemetry();
-            let _ = tx.send(fresh);
+            let accepted = result.as_deref().is_some_and(|text| text.trim() == "OK");
+            let telemetry = if cmd == "STATUS" {
+                result.as_deref().filter(|text| !text.is_empty()).map(DaemonTelemetry::deserialize)
+            } else {
+                ipc::query_telemetry()
+            };
+            let _ = tx.send(EngineReply { telemetry, command: cmd, accepted, auto_start: auto_start_if_offline });
             unsafe {
                 let _ = PostMessageW(
                     HWND(hwnd_raw as *mut _),
@@ -606,11 +617,35 @@ impl SettingsApp {
     }
 
     fn handle_telemetry_ready(&mut self) {
-        self.jobs.telemetry_in_flight = false;
-        let Some(rx) = self.jobs.telemetry_rx.take() else {
+        let Some(rx) = self.jobs.telemetry_rx.as_ref() else {
             return;
         };
-        if let Ok(fresh) = rx.try_recv() {
+        let response = rx.try_recv();
+        // An earlier request can post a completion while a newer command is in flight.
+        if matches!(response, Err(mpsc::TryRecvError::Empty)) {
+            return;
+        }
+        self.jobs.telemetry_rx = None;
+        if let Ok(reply) = response {
+            let fresh = reply.telemetry;
+            let s = tr(self.lang);
+            if !reply.accepted && reply.command != "STATUS" {
+                if reply.command != "RELOAD" || reply.auto_start {
+                    self.show_error(s.daemon_offline_short);
+                } else if self.overlays.toast.as_deref() == Some(s.toast_saved) {
+                    self.show_toast(s.toast_saved_offline);
+                }
+            } else {
+                match reply.command {
+                    "REATTACH" => self.show_toast(s.toast_reattached),
+                    "TRIM" => self.show_toast(s.toast_trimmed),
+                    "NEXT" => self.show_toast(s.toast_switched_next),
+                    "RELOAD" if reply.auto_start && self.overlays.toast.is_none() => {
+                        self.show_toast(s.toast_engine_started);
+                    }
+                    _ => {}
+                }
+            }
             let mut need_repaint = false;
             if let Some(ref tele) = fresh {
                 if tele.usage_seconds > self.config.usage_seconds {
@@ -645,31 +680,14 @@ impl SettingsApp {
                 Ok(_) => {
                     self.install_status = detect_install_status();
                     self.config.dismiss_install_banner = true;
-                    self.save_ui_config();
-                    self.overlays.toast = Some(tr(self.lang).toast_installed.to_string());
+                    if !self.save_ui_config() {
+                        return;
+                    }
+                    self.show_toast(tr(self.lang).toast_installed);
                     self.request_async_telemetry();
                 }
                 Err(e) => {
-                    self.overlays.toast = Some(e);
-                }
-            }
-            self.request_repaint();
-        }
-    }
-
-    fn handle_delete_done(&mut self) {
-        let Some(rx) = self.jobs.delete_rx.take() else {
-            return;
-        };
-        if let Ok(result) = rx.try_recv() {
-            let s = tr(self.lang);
-            match result {
-                Ok(_) => {
-                    self.overlays.toast = Some(s.toast_file_deleted.to_string());
-                    self.request_async_telemetry();
-                }
-                Err(_) => {
-                    self.overlays.toast = Some(s.toast_file_delete_failed.to_string());
+                    self.show_error(e);
                 }
             }
             self.request_repaint();
@@ -690,11 +708,6 @@ impl SettingsApp {
             }
             self.renderer = fresh;
             self.thumbs.prune(&[]);
-            for path in &self.config.library {
-                if !self.missing_paths.contains(path) {
-                    self.thumbs.request(path);
-                }
-            }
             self.request_repaint();
         }
     }
@@ -757,18 +770,39 @@ impl SettingsApp {
         Some(from + (to - from) * widgets::ease_out_cubic(raw))
     }
 
+    /// Keeps the DirectComposition swapchain and DPI strictly synced to the live HWND client rect
+    /// before every frame, acting as a self-healing guard against any missed or coalesced `WM_SIZE`.
+    fn sync_renderer_to_client_rect(&mut self) {
+        unsafe {
+            let mut cr = RECT::default();
+            if GetClientRect(self.hwnd, &mut cr).is_ok() {
+                let cw = (cr.right - cr.left).max(0) as u32;
+                let ch = (cr.bottom - cr.top).max(0) as u32;
+                let dpi = GetDpiForWindow(self.hwnd).max(96) as f32;
+                if cw > 0
+                    && ch > 0
+                    && (cw != self.renderer.width_px
+                        || ch != self.renderer.height_px
+                        || (dpi - self.renderer.dpi).abs() > 0.5)
+                {
+                    let _ = self.renderer.resize(cw, ch, dpi);
+                }
+            }
+        }
+    }
+
     fn render(&mut self) {
-        for img in self.thumbs.poll_ready() {
-            self.renderer
-                .upload_thumbnail(&img.path, img.width, img.height, &img.bgra);
+        self.sync_renderer_to_client_rect();
+        self.thumbs.begin_frame(|path, w, h, bgra| {
+            self.renderer.upload_thumbnail(path, w, h, bgra)
+        });
+        if let Some(drag) = &self.viewport.drag_wallpaper {
+            self.thumbs.request(&drag.path);
         }
 
         let w = self.renderer.width_dip();
         let h = self.renderer.height_dip();
-        let body_top = H_TITLEBAR;
-        let body_bottom = (h - H_STATUS).max(body_top + 80.0);
-        let body_h = body_bottom - body_top;
-        self.viewport.body_bounds = (body_top, body_bottom);
+        let body_bottom = (h - H_STATUS).max(H_TITLEBAR + 80.0);
         let nav_w = compute_nav_width(w);
 
         self.hits.clear();
@@ -785,15 +819,25 @@ impl SettingsApp {
             w,
             h,
             nav_w,
-            body_top,
+            H_TITLEBAR,
             body_bottom,
             &self.palette,
         );
 
         self.draw_titlebar(w);
-        self.draw_nav_rail(nav_w, body_top, body_bottom);
+        self.draw_nav_rail(nav_w, H_TITLEBAR, body_bottom);
         let shell_hit_count = self.hits.len();
 
+        // Pin progress above the scrolling content. Clip, hit testing, drag targets
+        // and the scrollbar all use the same remaining viewport.
+        let (content_x, content_w) = compute_content_area_for_tab(w, nav_w, self.tab);
+        let body_top = if self.jobs.optimizing && body_bottom - H_TITLEBAR >= 128.0 {
+            self.draw_flow_progress_card(content_x, H_TITLEBAR + SP_2, content_w)
+        } else {
+            H_TITLEBAR
+        };
+        let body_h = body_bottom - body_top;
+        self.viewport.body_bounds = (body_top, body_bottom);
         let clip = D2D_RECT_F {
             left: nav_w + 1.0,
             top: body_top,
@@ -807,13 +851,7 @@ impl SettingsApp {
             );
         }
 
-        let (content_x, content_w) = compute_content_area(w, nav_w);
-        let y_start = body_top + PAGE_PAD_TOP - self.viewport.scroll_y;
-        let y_body = if self.jobs.optimizing {
-            self.draw_flow_progress_card(content_x, y_start, content_w)
-        } else {
-            y_start
-        };
+        let y_body = body_top + PAGE_PAD_TOP - self.viewport.scroll_y;
         let s = tr(self.lang);
         let end_y = match self.tab {
             Tab::Wallpapers => {
@@ -867,6 +905,15 @@ impl SettingsApp {
             }
         };
 
+        // Keep the exact playing variant warm for the crop preview, even when its card
+        // uses a different source image or has scrolled offscreen.
+        if matches!(self.tab, Tab::Wallpapers | Tab::Playback)
+            && self.config.scale_mode == ScaleMode::Cover
+            && !self.missing_paths.contains(&self.config.video_path)
+        {
+            self.thumbs.request(&self.config.video_path);
+        }
+
         // Clip all scrolled-body hit regions strictly to `[nav_w + 1, body_top]..[w, body_bottom]`
         // so invisible controls scrolled under the nav rail or status bar never hijack shell clicks!
         clip_hit_regions_to_viewport(
@@ -878,7 +925,7 @@ impl SettingsApp {
             body_bottom,
         );
 
-        let total_h = (end_y - y_start) + 20.0;
+        let total_h = (end_y - y_body) + 20.0;
         self.viewport.max_scroll = (total_h - body_h).max(0.0);
         let mut scroll_clamped = false;
         if self.viewport.scroll_y > self.viewport.max_scroll {
@@ -938,6 +985,9 @@ impl SettingsApp {
         self.draw_card_context_menu(w, h);
         self.draw_star_prompt_modal(w, h);
         let device_lost = self.renderer.end_frame();
+        for key in self.thumbs.finish_frame() {
+            self.renderer.evict_thumbnail(&key);
+        }
         if device_lost {
             self.recover_renderer();
         } else if scroll_clamped {
@@ -946,46 +996,24 @@ impl SettingsApp {
         }
     }
 
-    fn commit_wallpaper_reorder(&mut self, from: usize, to: usize) {
-        let active = self.active_video_for_selected().to_string();
-        let families = crate::player::transcode::fold_library_families(&self.config.library, &active);
-        if !crate::player::transcode::reorder_library_family(
-            &mut self.config.library,
-            &families,
-            from,
-            to,
-        ) {
-            return;
+    fn commit_wallpaper_reorder(&mut self, from: usize, to: usize, path: &str) {
+        if reorder_wallpaper(&mut self.config, from, to, path) && self.save_ui_config() {
+            self.send_ipc_async_and_refresh("RELOAD", false);
         }
-        // If an active custom group is selected and contains any variant from the moved family,
-        // keep the active group's playback order synced with the new visual library order.
-        if let Some(moved_family) = families.get(from) {
-            if let Some(group) = self
-                .config
-                .groups
-                .iter_mut()
-                .find(|g| g.name == self.config.active_group)
-            {
-                if group.videos.iter().any(|v| moved_family.contains_path(v)) {
-                    let lib_order = &self.config.library;
-                    group.videos.sort_by_key(|v| {
-                        lib_order
-                            .iter()
-                            .position(|l| l.eq_ignore_ascii_case(v))
-                            .unwrap_or(usize::MAX)
-                    });
-                }
-            }
-        }
-        self.save_ui_config();
-        self.send_ipc_async_and_refresh("RELOAD", false);
     }
 
     fn draw_wallpaper_drag_ghost(&self, win_w: f32, win_h: f32) {
         let Some(ref drag) = self.viewport.drag_wallpaper else {
             return;
         };
-        if !drag.active {
+        if !drag.active
+            || !in_library_viewport(
+                &self.viewport.library_items,
+                self.viewport.body_bounds,
+                self.mouse_x,
+                self.mouse_y,
+            )
+        {
             return;
         }
         let p = self.palette;
@@ -1050,33 +1078,22 @@ impl SettingsApp {
 
     fn draw_flow_progress_card(&self, x: f32, y: f32, w: f32) -> f32 {
         let p = self.palette;
-        let card_h = 48.0;
+        let card_h = 36.0;
         let crc = rect(x, y, x + w, y + card_h);
         self.renderer.fill_glass(crc, 8.0, p.card_bg, p.glass_rim);
         self.renderer
             .stroke_round_rect(crc, 8.0, p.card_border, 1.0);
 
-        let (frac, idx, total) = self
-            .jobs.optimize_progress
-            .as_ref()
-            .map(|pr| {
-                (
-                    pr.fraction(),
-                    pr.file_idx.load(Ordering::Relaxed),
-                    pr.file_total.load(Ordering::Relaxed),
-                )
-            })
-            .unwrap_or((0.0, 1, 1));
-        let pct = (frac * 100.0).round().clamp(0.0, 100.0) as u32;
-
-        let title = if total > 1 {
-            format!("{}  ({}/{})", self.jobs.optimize_label, idx, total)
-        } else {
-            self.jobs.optimize_label.clone()
-        };
+        let (frac, idx) = self.jobs.optimize_progress.as_ref()
+            .map(|pr| (pr.fraction(), pr.file_idx.load(Ordering::Relaxed)))
+            .unwrap_or((0.0, 1));
+        let pct = (frac * 100.0).floor() as u32;
+        let title = self.jobs.optimize_labels.get(idx.saturating_sub(1) as usize)
+            .map(String::as_str)
+            .unwrap_or_default();
         self.renderer.draw_text(
-            &title,
-            rect(x + 12.0, y + 4.0, x + w - 58.0, y + 22.0),
+            title,
+            rect(x + SP_3, y + 2.0, x + w - 58.0, y + 20.0),
             &self.renderer.font_small,
             p.text_primary,
             false,
@@ -1085,7 +1102,7 @@ impl SettingsApp {
         );
         self.renderer.draw_text(
             &format!("{}%", pct),
-            rect(x + w - 56.0, y + 4.0, x + w - 12.0, y + 22.0),
+            rect(x + w - 56.0, y + 2.0, x + w - SP_3, y + 20.0),
             &self.renderer.font_body_semi,
             p.accent,
             false,
@@ -1093,30 +1110,16 @@ impl SettingsApp {
             true,
         );
 
-        let track = rect(x + 12.0, y + 24.0, x + w - 12.0, y + 40.0);
+        let track = rect(x + SP_3, y + 21.0, x + w - SP_3, y + 30.0);
         self.renderer
             .draw_flow_progress(track, frac, self.jobs.wave_phase, &p);
 
-        y + card_h + 8.0
+        y + card_h + SP_1
     }
 
     fn draw_titlebar(&mut self, w: f32) {
         let p = self.palette;
-        let logo_rc = rect(12.0, 8.0, 28.0, 24.0);
-        if !self.renderer.draw_bitmap_fit(BRAND_ICON_KEY, logo_rc) {
-            self.renderer.fill_circle(20.0, 16.0, 6.0, p.accent);
-        }
         let btn_total_w = CAPTION_BTN_W * 3.0;
-        self.renderer.draw_text(
-            "TinyFlow",
-            rect(34.0, 0.0, (w - btn_total_w - 8.0).max(60.0), H_TITLEBAR),
-            &self.renderer.font_small,
-            p.text_secondary,
-            false,
-            false,
-            true,
-        );
-
         let zoomed = unsafe { IsZoomed(self.hwnd).as_bool() };
         let btns = [
             ("\u{E921}", false, Action::WindowMinimize),
@@ -1353,10 +1356,11 @@ impl SettingsApp {
 
             if let Some(ref t) = self.telemetry {
                 let (st, res_fps) = if let Some(ref m) = t.primary {
-                    (
-                        m.state.as_str(),
-                        format!("{}×{} · {:.0}fps", m.width, m.height, m.fps),
-                    )
+                    let mut label = format!("{}×{}", m.width, m.height);
+                    if matches!(m.state.as_str(), "Active" | "EcoThrottled") && m.fps > 0.0 {
+                        label.push_str(&format!(" · {:.0} fps", m.fps));
+                    }
+                    (m.state.as_str(), label)
                 } else {
                     ("Idle", "—".to_string())
                 };
@@ -1489,10 +1493,24 @@ impl SettingsApp {
         let hdr_h = 40.0;
         let btn_w = primary
             .as_ref()
-            .map(|(_, lbl, _, _)| (estimate_text_width_dip(lbl) + 42.0).clamp(108.0, 190.0))
+            .map(|(_, lbl, _, _)| {
+                let label = strip_legacy_icon_prefix(lbl);
+                (estimate_text_width_dip(label) * 1.08 + 48.0).clamp(108.0, 200.0)
+            })
             .unwrap_or(0.0);
         let title_right = if btn_w > 0.0 {
-            x + w - btn_w - SP_3
+            let right = x + w - btn_w - SP_3;
+            let s = tr(self.lang);
+            let layouts = [(s.opt_layout_grid, UiLayout::Grid), (s.opt_layout_list, UiLayout::List)];
+            let width = measure_segmented_width(&[s.opt_layout_grid, s.opt_layout_list]);
+            if right - width - x > estimate_text_width_dip(title) * 2.0 + SP_4 {
+                self.draw_segmented(
+                    right, y + hdr_h * 0.5, &layouts, self.config.ui_layout, Action::SetUiLayout,
+                );
+                right - width - SP_3
+            } else {
+                right
+            }
         } else {
             x + w
         };
@@ -1620,6 +1638,42 @@ pub(super) fn compute_content_area(win_w: f32, nav_w: f32) -> (f32, f32) {
     (content_x, content_w)
 }
 
+pub(super) fn compute_content_area_for_tab(win_w: f32, nav_w: f32, tab: Tab) -> (f32, f32) {
+    if tab == Tab::Wallpapers {
+        let avail = (win_w - nav_w - PAGE_PAD_X * 2.0).max(260.0);
+        let content_w = avail.min(WALLPAPERS_MAX_W);
+        let content_x = nav_w + PAGE_PAD_X + ((avail - content_w) * 0.5).max(0.0);
+        (content_x, content_w)
+    } else {
+        compute_content_area(win_w, nav_w)
+    }
+}
+
+/// Computes `MINMAXINFO::{ptMaxPosition, ptMaxSize}` for our borderless `SETTINGS_WIN_STYLE`
+/// window so maximizing fits the monitor's work area (`rcWork`) cleanly without covering the taskbar.
+pub(super) fn compute_maximized_minmax_info(rc_work: RECT, rc_monitor: RECT) -> (POINT, POINT) {
+    let pos = POINT {
+        x: rc_work.left - rc_monitor.left,
+        y: rc_work.top - rc_monitor.top,
+    };
+    let size = POINT {
+        x: (rc_work.right - rc_work.left).max(480),
+        y: (rc_work.bottom - rc_work.top).max(360),
+    };
+    (pos, size)
+}
+
+/// Clamps a maximized window's proposed `WM_NCCALCSIZE` rect strictly to `rc_work` so there is
+/// neither off-screen overhang nor an inset border gap regardless of DWM frame inflation.
+pub(super) fn clamp_maximized_client_rect(proposed: RECT, rc_work: RECT) -> RECT {
+    RECT {
+        left: proposed.left.max(rc_work.left),
+        top: proposed.top.max(rc_work.top),
+        right: proposed.right.min(rc_work.right),
+        bottom: proposed.bottom.min(rc_work.bottom),
+    }
+}
+
 /// Clips scrolled-body hit regions (`start_idx..`) strictly to `[vp_left, vp_top]..[vp_right, vp_bottom]`
 /// and removes any region scrolled completely outside the viewport so hidden controls cannot hijack
 /// left nav rail or bottom status bar clicks.
@@ -1647,6 +1701,14 @@ fn clip_hit_regions_to_viewport(
 }
 
 unsafe fn run_deferred_ui_task(task: DeferredUiTask) {
+    // Instant window-state commands (maximize/restore/minimize) must run outside `SETTINGS_APP`'s
+    // `RefCell` borrow so synchronous `WM_SIZE` resizes the swapchain immediately, without blocking
+    // behind the modal-dialog guard.
+    if let DeferredUiTask::ShowWindowCmd { hwnd, cmd } = task {
+        let _ = ShowWindow(hwnd, cmd);
+        return;
+    }
+
     let already_open = SETTINGS_MODAL_OPEN.with(|flag| {
         if flag.get() {
             true
@@ -1667,6 +1729,7 @@ unsafe fn run_deferred_ui_task(task: DeferredUiTask) {
     let _guard = ModalResetGuard;
 
     match task {
+        DeferredUiTask::ShowWindowCmd { .. } => {}
         DeferredUiTask::PickVideo { hwnd, lang } => {
             let paths = pick_video_files(hwnd, lang);
             if !paths.is_empty() {
@@ -2262,31 +2325,68 @@ fn compute_cover_offset_y_from_drag(
     (frac * 100.0).round() as u8
 }
 
-#[cfg(test)]
-fn reorder_library_item(list: &mut Vec<String>, from: usize, to: usize) -> bool {
-    if from >= list.len() || to >= list.len() || from == to {
+fn reorder_wallpaper(config: &mut AppConfig, from: usize, to: usize, path: &str) -> bool {
+    let families = config.wallpaper_families();
+    // A background import may change the source index during the drag.
+    let Some(moved) = families.get(from).filter(|family| family.contains_path(path)) else {
+        return false;
+    };
+    if !crate::player::transcode::reorder_library_family(&mut config.library, &families, from, to) {
         return false;
     }
-    let item = list.remove(from);
-    list.insert(to, item);
+
+    let Some(group) = config.groups.iter_mut().find(|g| g.name == config.active_group) else {
+        return true;
+    };
+    let Some(member) = group.videos.iter().position(|video| moved.contains_path(video)) else {
+        return true;
+    };
+    // Move only this member past the last group entry crossed. Preserve custom check-in order
+    // when it already lies on the intended side of that entry.
+    let forward = from < to;
+    let anchor = if forward {
+        families[from + 1..=to].iter().rev().find_map(|family| {
+            group.videos.iter().rposition(|video| family.contains_path(video))
+        })
+    } else {
+        families[to..from].iter().find_map(|family| {
+            group.videos.iter().position(|video| family.contains_path(video))
+        })
+    };
+    if let Some(target) = anchor.filter(|&target| (member < target) == forward) {
+        let video = group.videos.remove(member);
+        group.videos.insert(target, video);
+    }
     true
+}
+
+fn in_library_viewport(
+    items: &[LibraryItemGeom],
+    (top, bottom): (f32, f32),
+    x: f32,
+    y: f32,
+) -> bool {
+    // Each visible row starts at the left edge. Gaps between columns are valid drop targets.
+    y >= top && y < bottom
+        && items.first().is_some_and(|item| x >= item.rect.left)
+        && items.iter().any(|item| x <= item.rect.right)
 }
 
 fn compute_drag_target_index(
     items: &[LibraryItemGeom],
+    body_bounds: (f32, f32),
     mx: f32,
     my: f32,
-    fallback: usize,
-) -> usize {
-    if items.is_empty() {
-        return fallback;
+) -> Option<usize> {
+    if !in_library_viewport(items, body_bounds, mx, my) {
+        return None;
     }
     for it in items {
         if pt_in_rect(mx, my, it.rect) {
-            return it.index;
+            return Some(it.index);
         }
     }
-    let mut best_idx = fallback;
+    let mut best_idx = None;
     let mut best_dist = f32::MAX;
     for it in items {
         let cx = (it.rect.left + it.rect.right) * 0.5;
@@ -2296,7 +2396,7 @@ fn compute_drag_target_index(
         let d2 = dx * dx + dy * dy;
         if d2 < best_dist {
             best_dist = d2;
-            best_idx = it.index;
+            best_idx = Some(it.index);
         }
     }
     best_idx
@@ -2385,6 +2485,40 @@ mod tests {
         let (cx, cw) = compute_content_area(1280.0, NAV_W);
         assert_eq!(cw, CONTENT_MAX_W);
         assert!((cx - 292.0).abs() < 0.01);
+
+        // Maximized 1920 DIP window expands Wallpapers gallery up to WALLPAPERS_MAX_W
+        // while keeping settings tabs centered at CONTENT_MAX_W.
+        let (wx, ww) = compute_content_area_for_tab(1920.0, NAV_W, Tab::Wallpapers);
+        assert_eq!(ww, WALLPAPERS_MAX_W);
+        assert!((wx - (NAV_W + PAGE_PAD_X + (1920.0 - NAV_W - PAGE_PAD_X * 2.0 - WALLPAPERS_MAX_W) * 0.5)).abs() < 0.01);
+        let (px, pw) = compute_content_area_for_tab(1920.0, NAV_W, Tab::Playback);
+        assert_eq!(pw, CONTENT_MAX_W);
+        assert!(px > wx);
+    }
+
+    #[test]
+    fn maximized_minmax_and_client_rect_respect_work_area_across_monitors() {
+        // Primary 2560x1440 monitor with 48px bottom taskbar
+        let mon = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let work = RECT { left: 0, top: 0, right: 2560, bottom: 1392 };
+        let (pos, size) = compute_maximized_minmax_info(work, mon);
+        assert_eq!((pos.x, pos.y), (0, 0));
+        assert_eq!((size.x, size.y), (2560, 1392));
+
+        // Secondary monitor to the left with top taskbar
+        let mon2 = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+        let work2 = RECT { left: -1920, top: 40, right: 0, bottom: 1080 };
+        let (pos2, size2) = compute_maximized_minmax_info(work2, mon2);
+        assert_eq!((pos2.x, pos2.y), (0, 40));
+        assert_eq!((size2.x, size2.y), (1920, 1040));
+
+        // WM_NCCALCSIZE clamp yields exact rcWork whether Windows passes rcWork directly
+        // or inflates it by +-8px resize frame overhang.
+        let exact = clamp_maximized_client_rect(work, work);
+        assert_eq!((exact.left, exact.top, exact.right, exact.bottom), (0, 0, 2560, 1392));
+        let inflated = RECT { left: -8, top: -8, right: 2568, bottom: 1400 };
+        let clamped = clamp_maximized_client_rect(inflated, work);
+        assert_eq!((clamped.left, clamped.top, clamped.right, clamped.bottom), (0, 0, 2560, 1392));
     }
 
     #[test]
@@ -2496,31 +2630,50 @@ mod tests {
     }
 
     #[test]
-    fn wallpaper_drag_reorder_and_target_hit_work_in_grid_and_list() {
-        let mut lib = vec![
-            "a.mp4".to_string(),
-            "b.mp4".to_string(),
-            "c.mp4".to_string(),
-            "d.mp4".to_string(),
-        ];
-        assert!(reorder_library_item(&mut lib, 0, 2));
-        assert_eq!(lib, vec!["b.mp4", "c.mp4", "a.mp4", "d.mp4"]);
-        assert!(reorder_library_item(&mut lib, 3, 1));
-        assert_eq!(lib, vec!["b.mp4", "d.mp4", "c.mp4", "a.mp4"]);
-        assert!(!reorder_library_item(&mut lib, 1, 1));
-        assert!(!reorder_library_item(&mut lib, 9, 0));
+    fn dragging_a_variant_moves_its_family_without_sorting_the_whole_group() {
+        let mut config = AppConfig {
+            library: vec![
+                "a.mp4".into(), "a_1080p.mp4".into(), "b.mp4".into(), "c.mp4".into(), "d.mp4".into(),
+            ],
+            ..AppConfig::default()
+        };
+        config.create_group("Playlist");
+        for path in ["d.mp4", "a.mp4", "c.mp4"] {
+            config.toggle_video_in_active_group(path);
+        }
+        assert!(reorder_wallpaper(&mut config, 0, 2, "a_1080p.mp4"));
+        assert_eq!(config.library, ["b.mp4", "c.mp4", "a.mp4", "a_1080p.mp4", "d.mp4"]);
+        assert_eq!(config.active_group_ref().unwrap().videos, ["d.mp4", "c.mp4", "a.mp4"]);
 
-        // 2x2 Grid layout hit & nearest-center fallback
+        // An ungrouped item and already-correct relative order must not disturb the playlist.
+        assert!(reorder_wallpaper(&mut config, 0, 1, "b.mp4"));
+        assert!(reorder_wallpaper(&mut config, 2, 3, "a.mp4"));
+        assert_eq!(config.active_group_ref().unwrap().videos, ["d.mp4", "c.mp4", "a.mp4"]);
+        assert!(reorder_wallpaper(&mut config, 3, 0, "a.mp4"));
+        assert_eq!(config.active_group_ref().unwrap().videos, ["d.mp4", "a.mp4", "c.mp4"]);
+        assert!(!reorder_wallpaper(&mut config, 0, 2, "c.mp4"));
+        assert!(!reorder_wallpaper(&mut config, 1, 1, "c.mp4"));
+        assert!(!reorder_wallpaper(&mut config, 9, 0, "c.mp4"));
+    }
+
+    #[test]
+    fn wallpaper_drag_accepts_grid_gaps_and_cancels_outside_the_viewport() {
         let grid = vec![
             LibraryItemGeom { index: 0, path: "a".into(), rect: rect(10.0, 100.0, 190.0, 200.0) },
             LibraryItemGeom { index: 1, path: "b".into(), rect: rect(200.0, 100.0, 380.0, 200.0) },
             LibraryItemGeom { index: 2, path: "c".into(), rect: rect(10.0, 210.0, 190.0, 310.0) },
             LibraryItemGeom { index: 3, path: "d".into(), rect: rect(200.0, 210.0, 380.0, 310.0) },
         ];
-        assert_eq!(compute_drag_target_index(&grid, 250.0, 150.0, 0), 1);
-        assert_eq!(compute_drag_target_index(&grid, 50.0, 260.0, 0), 2);
-        // Pointer in gap between (0) and (2) picks closest center
-        assert_eq!(compute_drag_target_index(&grid, 100.0, 206.0, 0), 2);
+        let target = |x, y| compute_drag_target_index(&grid, (120.0, 290.0), x, y);
+        assert_eq!(target(250.0, 150.0), Some(1));
+        assert_eq!(target(50.0, 260.0), Some(2));
+        assert_eq!(target(100.0, 206.0), Some(2));
+        assert_eq!(target(196.0, 270.0), Some(3));
+        assert_eq!(target(9.0, 150.0), None);
+        assert_eq!(target(381.0, 150.0), None);
+        assert_eq!(target(250.0, 119.0), None);
+        assert_eq!(target(250.0, 290.0), None);
+        assert_eq!(target(-1.0, -1.0), None);
     }
 
     #[test]

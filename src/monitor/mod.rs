@@ -107,6 +107,28 @@ unsafe extern "system" fn win_event_proc(
     }
 }
 
+/// Desktop and screensaver share a timeline, including battery limits.
+pub fn visible_playback(
+    config: &AppConfig,
+    power: PowerSessionState,
+) -> Option<(PlaybackState, u32)> {
+    if power.display_off || power.session_locked || power.remote_session || power.system_suspended
+        || (power.battery_saver && config.pause_on_battery_saver)
+    {
+        return None;
+    }
+    if !power.on_battery {
+        return Some((PlaybackState::Active, config.fps_cap));
+    }
+    match config.battery_policy {
+        BatteryPolicy::Pause => None,
+        BatteryPolicy::Fps24 => Some((PlaybackState::EcoThrottled, 24)),
+        BatteryPolicy::Fps30 => Some((PlaybackState::EcoThrottled, 30)),
+        BatteryPolicy::Fps60 => Some((PlaybackState::EcoThrottled, 60)),
+        BatteryPolicy::Native => Some((PlaybackState::Active, 0)),
+    }
+}
+
 /// Evaluates the 4-stage eco state machine for a single monitor.
 /// Returns `(desired_state, target_fps_cap)`.
 pub fn evaluate_eco_state(
@@ -121,20 +143,10 @@ pub fn evaluate_eco_state(
         return (PlaybackState::NoVideo, 0);
     }
 
-    // Deepest power-saving triggers -> immediate Hibernate (0% CPU/GPU, ~0 MB VRAM).
-    if power.display_off || power.session_locked || power.remote_session || power.system_suspended {
+    let Some(visible) = visible_playback(config, power) else {
         return (PlaybackState::Hibernated, 0);
-    }
-    if occ.force_hibernate {
-        return (PlaybackState::Hibernated, 0);
-    }
-    if occ.any_fullscreen && config.hibernate_on_fullscreen {
-        return (PlaybackState::Hibernated, 0);
-    }
-    if power.battery_saver && config.pause_on_battery_saver {
-        return (PlaybackState::Hibernated, 0);
-    }
-    if power.on_battery && config.battery_policy == BatteryPolicy::Pause {
+    };
+    if occ.force_hibernate || (occ.any_fullscreen && config.hibernate_on_fullscreen) {
         return (PlaybackState::Hibernated, 0);
     }
 
@@ -154,18 +166,7 @@ pub fn evaluate_eco_state(
         return (PlaybackState::Paused, 0);
     }
 
-    // Desktop is visible: apply explicit battery FPS policy (same choices as AC: 24/30/60/Native).
-    if power.on_battery {
-        match config.battery_policy {
-            BatteryPolicy::Pause => return (PlaybackState::Hibernated, 0),
-            BatteryPolicy::Fps24 => return (PlaybackState::EcoThrottled, 24),
-            BatteryPolicy::Fps30 => return (PlaybackState::EcoThrottled, 30),
-            BatteryPolicy::Fps60 => return (PlaybackState::EcoThrottled, 60),
-            BatteryPolicy::Native => return (PlaybackState::Active, 0),
-        }
-    }
-
-    (PlaybackState::Active, config.fps_cap)
+    visible
 }
 
 #[cfg(test)]
@@ -245,7 +246,7 @@ mod tests {
     #[test]
     fn battery_throttles_fps() {
         let mut cfg = AppConfig::default();
-        assert_eq!(cfg.battery_policy, BatteryPolicy::Fps60);
+        assert_eq!(cfg.battery_policy, BatteryPolicy::Fps30);
         let on_bat = PowerSessionState {
             on_battery: true,
             ..Default::default()
@@ -257,6 +258,7 @@ mod tests {
         };
         let now = Instant::now();
 
+        cfg.battery_policy = BatteryPolicy::Fps60;
         assert_eq!(
             evaluate_eco_state(&cfg, true, on_bat, visible, None, now),
             (PlaybackState::EcoThrottled, 60)

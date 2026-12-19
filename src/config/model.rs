@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use crate::i18n::LanguageSetting;
 
@@ -85,6 +86,47 @@ impl BatteryPolicy {
             "fps60" | "60" => Self::Fps60,
             "native" | "normal" | "0" => Self::Native,
             _ => Self::Fps30,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PlaybackMode {
+    LowUsage,
+    #[default]
+    Balanced,
+    HighFidelity,
+}
+
+impl PlaybackMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LowUsage => "low_usage",
+            Self::Balanced => "balanced",
+            Self::HighFidelity => "high_fidelity",
+        }
+    }
+
+    pub fn from_str(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "low_usage" => Self::LowUsage,
+            "high_fidelity" => Self::HighFidelity,
+            _ => Self::Balanced,
+        }
+    }
+
+    pub fn fps_cap(self) -> u32 {
+        match self {
+            Self::LowUsage => 30,
+            Self::Balanced => 60,
+            Self::HighFidelity => 0,
+        }
+    }
+
+    pub fn battery_policy(self) -> BatteryPolicy {
+        match self {
+            Self::LowUsage | Self::Balanced => BatteryPolicy::Fps30,
+            Self::HighFidelity => BatteryPolicy::Native,
         }
     }
 }
@@ -289,6 +331,14 @@ pub struct VideoGroup {
     pub videos: Vec<String>,
 }
 
+/// The user's playback choices when an asynchronous import or compression started.
+#[derive(PartialEq, Eq)]
+pub struct PlaybackSelection {
+    mode: PlaybackMode,
+    path: String,
+    paused: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppConfig {
     /// UI & tray language (`Auto` detects system language on startup; user can switch manually anytime).
@@ -303,6 +353,8 @@ pub struct AppConfig {
     pub video_path: String,
     /// Saved local video wallpaper library paths.
     pub library: Vec<String>,
+    /// Last native-resolution choice for each wallpaper family and tested mode.
+    pub(crate) adaptive_choices: BTreeMap<String, BTreeMap<PlaybackMode, String>>,
     /// Aspect ratio scaling mode.
     pub scale_mode: ScaleMode,
     /// Per-wallpaper horizontal Cover framing offsets (`(video_path, 0..=100)`, default `50` = center;
@@ -312,6 +364,7 @@ pub struct AppConfig {
     /// Per-wallpaper vertical Cover framing offsets (`(video_path, 0..=100)`, default `50` = center;
     /// `0` = top, `100` = bottom) for portrait/tall videos.
     pub video_cover_offsets_y: Vec<(String, u8)>,
+    pub playback_mode: PlaybackMode,
     /// Active FPS cap (0 = follow native video FPS, 24, 30, 60).
     pub fps_cap: u32,
     /// Playback speed multiplier (50 = 0.5x, 75 = 0.75x, 100 = 1.0x, 125 = 1.25x).
@@ -391,10 +444,12 @@ impl Default for AppConfig {
             ui_layout: UiLayout::Grid,
             video_path: String::new(),
             library: Vec::new(),
+            adaptive_choices: BTreeMap::new(),
             scale_mode: ScaleMode::Cover,
             video_cover_offsets: Vec::new(),
             video_cover_offsets_y: Vec::new(),
-            fps_cap: 60,
+            playback_mode: PlaybackMode::default(),
+            fps_cap: PlaybackMode::default().fps_cap(),
             speed_percent: 100,
             dim_percent: 0,
             screensaver_idle_secs: 0,
@@ -402,7 +457,7 @@ impl Default for AppConfig {
             import_resolution: ImportResolution::P1440,
             transcode_crop_to_cover: false,
             transcode_bitrate_percent: 0,
-            battery_policy: BatteryPolicy::Fps60,
+            battery_policy: PlaybackMode::default().battery_policy(),
             occlusion_mode: OcclusionMode::SmartPerMonitor,
             hibernate_delay_secs: 15,
             hibernate_on_fullscreen: true,
@@ -435,6 +490,99 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// Selecting a preset applies its defaults once. Manual limits can then be tuned independently.
+    pub fn select_playback_mode(&mut self, mode: PlaybackMode) {
+        self.playback_mode = mode;
+        self.fps_cap = mode.fps_cap();
+        if self.battery_policy != BatteryPolicy::Pause {
+            self.battery_policy = mode.battery_policy();
+        }
+        // An explicit playlist contains exact paths chosen by the user.
+        if !self.video_path.is_empty() && self.active_group_video_order(&self.video_path).is_none() {
+            if let Some(path) = crate::player::transcode::preferred_sibling(self, &self.video_path) {
+                self.video_path = path;
+            }
+        }
+    }
+
+    /// A cached preferred copy may have been removed since the library was drawn.
+    pub fn available_variant(&self, selected: String) -> Option<String> {
+        if Path::new(&selected).is_file() {
+            Some(selected)
+        } else {
+            crate::player::transcode::preferred_sibling(self, &selected)
+        }
+    }
+
+    pub fn playback_selection(&self) -> PlaybackSelection {
+        PlaybackSelection {
+            mode: self.playback_mode,
+            path: self.video_path.clone(),
+            paused: self.manual_paused,
+        }
+    }
+
+    pub(super) fn remember_adaptive_choice(&mut self, mode: PlaybackMode, path: &str) {
+        let key = crate::player::transcode::wallpaper_family_key(Path::new(path));
+        self.adaptive_choices.entry(key).or_default().insert(mode, path.to_string());
+    }
+
+    pub fn finish_adaptive_job(
+        &mut self,
+        source: &str,
+        paths: &[PathBuf],
+        initial: &PlaybackSelection,
+    ) -> bool {
+        let [selected] = paths else { return false };
+        if !self.library.iter().any(|p| p.eq_ignore_ascii_case(source)) {
+            return false;
+        }
+        // A mode change during the job must not certify this copy for the new mode.
+        self.remember_adaptive_choice(initial.mode, &selected.to_string_lossy());
+        self.finish_video_job(paths, initial, true)
+    }
+
+    pub fn forget_adaptive_choices(&mut self, path: &Path) {
+        use crate::player::transcode::{classify_copy_variant, wallpaper_family_key, CopyVariantKind};
+        if matches!(classify_copy_variant(path), CopyVariantKind::Source | CopyVariantKind::OrigLowVram) {
+            self.adaptive_choices.remove(&wallpaper_family_key(path));
+        }
+    }
+
+    /// Always keep finished files. Only apply them or suggest compression while
+    /// the job still corresponds to the current playback selection.
+    pub fn finish_video_job(
+        &mut self,
+        paths: &[PathBuf],
+        initial: &PlaybackSelection,
+        apply_first: bool,
+    ) -> bool {
+        for path in paths {
+            self.add_to_library(&path.to_string_lossy());
+        }
+        if self.playback_selection() != *initial {
+            return false;
+        }
+        if apply_first {
+            let Some(first) = paths.first().filter(|path| path.is_file()) else {
+                return false;
+            };
+            self.video_path = first.to_string_lossy().into_owned();
+            self.manual_paused = false;
+        }
+        true
+    }
+
+    pub fn suggested_resolution(&self) -> Option<ImportResolution> {
+        use ImportResolution::*;
+        match (self.playback_mode, self.import_resolution) {
+            (PlaybackMode::HighFidelity, _) => None,
+            (_, P720) => Some(P720),
+            (PlaybackMode::LowUsage, _) | (_, P1080) => Some(P1080),
+            _ => Some(P1440),
+        }
+    }
+
     /// Returns true if cumulative active usage has reached the GitHub Star prompt threshold
     /// and the user has neither starred nor permanently dismissed the prompt.
     pub fn should_show_star_prompt(&self, live_usage_secs: u64) -> bool {
@@ -484,6 +632,7 @@ impl AppConfig {
             }
         }
         self.library = keep;
+        self.adaptive_choices.retain(|key, _| seen.contains(key));
     }
 
     /// Returns the horizontal Cover framing offset (`0..=100`, default `50`) for `path`,
@@ -577,7 +726,12 @@ impl AppConfig {
     }
 
     pub fn remove_from_library(&mut self, path: &str) {
+        self.forget_adaptive_choices(Path::new(path));
         self.library.retain(|x| !x.eq_ignore_ascii_case(path));
+        // Config merging always re-adds the active path to the library.
+        if self.video_path.eq_ignore_ascii_case(path) {
+            self.video_path = self.library.first().cloned().unwrap_or_default();
+        }
         self.video_cover_offsets
             .retain(|(p, _)| !p.eq_ignore_ascii_case(path));
         self.video_cover_offsets_y
@@ -589,7 +743,20 @@ impl AppConfig {
 
     pub fn prune_missing_library(&mut self) -> usize {
         let before = self.library.len();
-        self.library.retain(|p| Path::new(p).exists());
+        let mut missing = Vec::new();
+        self.library.retain(|p| {
+            let exists = Path::new(p).exists();
+            if !exists {
+                missing.push(p.clone());
+            }
+            exists
+        });
+        for path in missing {
+            self.forget_adaptive_choices(Path::new(&path));
+            if self.video_path.eq_ignore_ascii_case(&path) {
+                self.video_path = self.library.first().cloned().unwrap_or_default();
+            }
+        }
         self.video_cover_offsets
             .retain(|(p, _)| Path::new(p).exists());
         self.video_cover_offsets_y
@@ -694,7 +861,7 @@ impl AppConfig {
 
     /// Candidate pool for manual "Next Wallpaper" (tray / hotkey): uses the active group when
     /// selected, otherwise folds the library by wallpaper family so switching never repeats
-    /// sibling variants (`source` + `_2k`) or falls back onto a heavy raw copy.
+    /// sibling variants and respects the active playback mode.
     pub fn manual_next_pool(&self) -> Vec<String> {
         let group_pool = self.active_playlist_pool();
         if !group_pool.is_empty() {
@@ -711,7 +878,7 @@ impl AppConfig {
         } else {
             self.library.clone()
         };
-        crate::player::transcode::fold_library_families(&base, &self.video_path)
+        self.families_in(&base)
             .into_iter()
             .map(|f| f.active_path)
             .collect()

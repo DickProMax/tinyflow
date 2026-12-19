@@ -28,14 +28,182 @@ pub(super) struct UniversalShaderState {
     pub(super) sampler: ID3D11SamplerState,
     pub(super) cbuffer: ID3D11Buffer,
     pub(super) rtvs: Vec<(usize, ID3D11RenderTargetView)>,
-    pub(super) staging_tex: Option<ID3D11Texture2D>,
-    pub(super) staging_fmt: DXGI_FORMAT,
-    pub(super) staging_w: u32,
-    pub(super) staging_h: u32,
-    pub(super) srv_y: Option<ID3D11ShaderResourceView>,
-    pub(super) srv_uv: Option<ID3D11ShaderResourceView>,
+    input: Option<ShaderInput>,
+    full_copy_only: bool,
     pub(super) dst_w: u32,
     pub(super) dst_h: u32,
+}
+
+struct ShaderInput {
+    texture: ID3D11Texture2D,
+    views: [Option<ID3D11ShaderResourceView>; 2],
+    format: DXGI_FORMAT,
+    // An upload texture belongs to the decoder and must never be a copy destination.
+    staging_size: Option<(u32, u32)>,
+}
+
+impl ShaderInput {
+    fn new(
+        gpu: &GpuContext,
+        texture: ID3D11Texture2D,
+        format: DXGI_FORMAT,
+        staging_size: Option<(u32, u32)>,
+    ) -> Result<Self> {
+        let formats = if format == DXGI_FORMAT_P010 {
+            [DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM]
+        } else {
+            [DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM]
+        };
+        let mut views = [None, None];
+        for (view, plane) in views.iter_mut().zip(formats) {
+            let desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                Format: plane,
+                ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 1,
+                    },
+                },
+            };
+            unsafe {
+                gpu.device.CreateShaderResourceView(&texture, Some(&desc), Some(view))?;
+            }
+        }
+        Ok(Self {
+            texture,
+            views,
+            format,
+            staging_size,
+        })
+    }
+
+    fn staging(gpu: &GpuContext, format: DXGI_FORMAT, size: (u32, u32)) -> Result<Self> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: size.0,
+            Height: size.1,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            ..Default::default()
+        };
+        let mut texture = None;
+        unsafe {
+            gpu.device.CreateTexture2D(&desc, None, Some(&mut texture))?;
+        }
+        Self::new(gpu, texture.unwrap(), format, Some(size))
+    }
+}
+
+/// The bilinear UV filter needs one chroma texel (two luma pixels) on either
+/// side. Slide the whole window at texture edges instead of resizing it.
+fn staging_axis(start: i32, end: i32, display: u32, limit: u32, previous: u32) -> (u32, u32) {
+    let visible = (end - start) as u32;
+    // Decoder padding alone (e.g. 1080 rows in a 1088-row texture) is
+    // not a crop. Preserve the original sampling grid on that axis.
+    if visible >= display {
+        return (0, limit);
+    }
+    let minimum = (visible + 4).min(limit);
+    // An odd crop can gain or lose two pixels as an offset is aligned to 4:2:0.
+    let extent = if (minimum..=(minimum + 4).min(limit)).contains(&previous) {
+        previous
+    } else {
+        (minimum + 2).min(limit)
+    };
+    let origin = (start as u32).saturating_sub(2).min(limit - extent);
+    (origin, extent)
+}
+
+impl UniversalShaderState {
+    pub(super) fn release_input(&mut self) {
+        self.input = None;
+    }
+
+    fn prepare_input(
+        &mut self,
+        gpu: &GpuContext,
+        frame: &DecodedFrame,
+        src: RECT,
+    ) -> Result<D3D11_BOX> {
+        let desc = frame.texture_desc;
+        let full = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: desc.Width & !1,
+            bottom: desc.Height & !1,
+            back: 1,
+        };
+        // VideoDecoder's reusable software upload can be sampled in place.
+        // Never retain decoder arrays, shared surfaces, or a failed direct view.
+        if desc.BindFlags == D3D11_BIND_SHADER_RESOURCE.0 as u32
+            && desc.Usage == D3D11_USAGE_DEFAULT
+            && desc.MiscFlags == 0
+            && desc.ArraySize == 1
+            && desc.MipLevels == 1
+            && desc.SampleDesc.Count == 1
+            && frame.subresource_index == 0
+        {
+            if let Some(input) = &self.input {
+                if input.texture == frame.texture {
+                    return Ok(full);
+                }
+                // Rotating inputs use one staging texture to avoid per-frame SRV creation.
+            } else if let Ok(input) = ShaderInput::new(gpu, frame.texture.clone(), desc.Format, None) {
+                self.input = Some(input);
+                return Ok(full);
+            }
+        }
+
+        let cached = self.input
+            .as_ref()
+            .filter(|i| i.format == desc.Format)
+            .and_then(|i| i.staging_size);
+        let mut region = full;
+        // PQ tone mapping can magnify sub-texel rounding differences in the
+        // normalized coordinates. Keep the original sampling grid for HDR.
+        if !self.full_copy_only && !frame.color_space.is_hdr() {
+            let (w, h) = cached.unwrap_or_default();
+            let (left, width) = staging_axis(src.left, src.right, frame.display_width, full.right, w);
+            let (top, height) = staging_axis(src.top, src.bottom, frame.display_height, full.bottom, h);
+            region.left = left;
+            region.right = left + width;
+            region.top = top;
+            region.bottom = top + height;
+        }
+        let size = (region.right - region.left, region.bottom - region.top);
+        let full_size = (full.right, full.bottom);
+        if cached != Some(size) {
+            self.release_input();
+            self.input = Some(match ShaderInput::staging(gpu, desc.Format, size) {
+                Ok(input) => input,
+                Err(_) if size != full_size => {
+                    // Retain the original full-size path on restrictive drivers.
+                    region = full;
+                    self.full_copy_only = true;
+                    ShaderInput::staging(gpu, desc.Format, full_size)?
+                }
+                Err(e) => return Err(e),
+            });
+        }
+        unsafe {
+            gpu.context.CopySubresourceRegion(
+                &self.input.as_ref().unwrap().texture,
+                0,
+                0,
+                0,
+                0,
+                &frame.texture,
+                frame.subresource_index,
+                Some(&region),
+            );
+        }
+        Ok(region)
+    }
 }
 
 
@@ -125,12 +293,8 @@ impl DirectCompPresenter {
                     sampler: sampler.unwrap(),
                     cbuffer: cbuffer.unwrap(),
                     rtvs: Vec::with_capacity(2),
-                    staging_tex: None,
-                    staging_fmt: DXGI_FORMAT::default(),
-                    staging_w: 0,
-                    staging_h: 0,
-                    srv_y: None,
-                    srv_uv: None,
+                    input: None,
+                    full_copy_only: false,
                     dst_w: self.dst_w,
                     dst_h: self.dst_h,
                 });
@@ -150,92 +314,9 @@ impl DirectCompPresenter {
         );
 
         unsafe {
-            let tex_w = (desc.Width & !1).max(2);
-            let tex_h = (desc.Height & !1).max(2);
-            if st.staging_tex.is_none()
-                || st.staging_fmt != desc.Format
-                || st.staging_w != tex_w
-                || st.staging_h != tex_h
-            {
-                let srv_tex_desc = D3D11_TEXTURE2D_DESC {
-                    Width: tex_w,
-                    Height: tex_h,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: desc.Format,
-                    SampleDesc: DXGI_SAMPLE_DESC {
-                        Count: 1,
-                        Quality: 0,
-                    },
-                    Usage: D3D11_USAGE_DEFAULT,
-                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                    CPUAccessFlags: 0,
-                    MiscFlags: 0,
-                };
-                let mut new_tex = None;
-                gpu.device
-                    .CreateTexture2D(&srv_tex_desc, None, Some(&mut new_tex))?;
-                let tex = new_tex.unwrap();
-
-                let (fmt_y, fmt_uv) = if desc.Format == DXGI_FORMAT_P010 {
-                    (DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM)
-                } else {
-                    (DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM)
-                };
-                let srv_y_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
-                    Format: fmt_y,
-                    ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
-                    Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-                        Texture2D: D3D11_TEX2D_SRV {
-                            MostDetailedMip: 0,
-                            MipLevels: 1,
-                        },
-                    },
-                };
-                let srv_uv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
-                    Format: fmt_uv,
-                    ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
-                    Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-                        Texture2D: D3D11_TEX2D_SRV {
-                            MostDetailedMip: 0,
-                            MipLevels: 1,
-                        },
-                    },
-                };
-                let mut sy = None;
-                let mut suv = None;
-                gpu.device
-                    .CreateShaderResourceView(&tex, Some(&srv_y_desc), Some(&mut sy))?;
-                gpu.device
-                    .CreateShaderResourceView(&tex, Some(&srv_uv_desc), Some(&mut suv))?;
-
-                st.staging_tex = Some(tex);
-                st.staging_fmt = desc.Format;
-                st.staging_w = tex_w;
-                st.staging_h = tex_h;
-                st.srv_y = sy;
-                st.srv_uv = suv;
-            }
-
-            let srv_tex = st.staging_tex.as_ref().unwrap();
-            let copy_box = D3D11_BOX {
-                left: 0,
-                top: 0,
-                front: 0,
-                right: tex_w,
-                bottom: tex_h,
-                back: 1,
-            };
-            gpu.context.CopySubresourceRegion(
-                srv_tex,
-                0,
-                0,
-                0,
-                0,
-                &frame.texture,
-                frame.subresource_index,
-                Some(&copy_box),
-            );
+            let region = st.prepare_input(gpu, frame, src_rect)?;
+            let tex_w = region.right - region.left;
+            let tex_h = region.bottom - region.top;
 
             let backbuffer: ID3D11Texture2D = st.swapchain.GetBuffer(0)?;
             let bb_ptr = backbuffer.as_raw() as usize;
@@ -260,8 +341,8 @@ impl DirectCompPresenter {
 
             let params = YuvShaderParams {
                 uv_offset: [
-                    src_rect.left as f32 / tex_w as f32,
-                    src_rect.top as f32 / tex_h as f32,
+                    (src_rect.left as u32 - region.left) as f32 / tex_w as f32,
+                    (src_rect.top as u32 - region.top) as f32 / tex_h as f32,
                 ],
                 uv_scale: [
                     (src_rect.right - src_rect.left) as f32 / tex_w as f32,
@@ -309,10 +390,7 @@ impl DirectCompPresenter {
                 .PSSetConstantBuffers(0, Some(&[Some(st.cbuffer.clone())]));
             gpu.context
                 .PSSetSamplers(0, Some(&[Some(st.sampler.clone())]));
-            gpu.context.PSSetShaderResources(
-                0,
-                Some(&[st.srv_y.clone(), st.srv_uv.clone()]),
-            );
+            gpu.context.PSSetShaderResources(0, Some(&st.input.as_ref().unwrap().views));
             gpu.context.Draw(3, 0);
             // Unbind SRVs/RTV cleanly so D3D11 never hazards on subsequent CopySubresourceRegion/Present.
             gpu.context.PSSetShaderResources(0, Some(&[None, None]));
@@ -340,6 +418,37 @@ impl DirectCompPresenter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cover_pan_preserves_chroma_neighbors_with_one_allocation() {
+        use super::super::layout::compute_layout_rects_par;
+
+        // 2160 * 9 / 16 = 1215. Even alignment alternates between 1214 and
+        // 1216 visible rows as the user pans across the portrait source.
+        let mut previous = 0;
+        for offset in 0..=100 {
+            let (src, _) = compute_layout_rects_par(
+                0, 0, 2160, 3840, 1.0, 1920, 1080, ScaleMode::Cover, 50, offset, true,
+            );
+            let (origin, height) = staging_axis(src.top, src.bottom, 3840, 3840, previous);
+            assert_eq!((origin | height) & 1, 0);
+            assert!(origin <= (src.top as u32).saturating_sub(2));
+            assert!(origin + height >= (src.bottom as u32 + 2).min(3840));
+            assert!(origin + height <= 3840);
+            assert_eq!(height, 1220);
+            previous = height;
+        }
+    }
+
+    #[test]
+    fn staging_obeys_texture_edges_and_shrinks_after_a_layout_change() {
+        assert_eq!(staging_axis(0, 2, 2, 2, 0), (0, 2));
+        assert_eq!(staging_axis(0, 1080, 1080, 1088, 0), (0, 1088));
+        assert_eq!(staging_axis(0, 1920, 1920, 1920, 0), (0, 1920));
+        assert_eq!(staging_axis(0, 1920, 2560, 2560, 2560), (0, 1926));
+        assert_eq!(staging_axis(320, 2240, 2560, 2560, 1926), (318, 1926));
+        assert_eq!(staging_axis(640, 2560, 2560, 2560, 1926), (634, 1926));
+    }
 
     #[test]
     fn precompiled_universal_yuv_dxbc_has_valid_magic() {

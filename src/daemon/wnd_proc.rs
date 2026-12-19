@@ -61,18 +61,24 @@ fn run_deferred_daemon_task(task: DeferredDaemonTask) {
             let _guard = PickerResetGuard;
 
             if let Some(path) = pick_video_file(hwnd, lang) {
-                if crate::player::transcode::needs_mp4_conversion(&path) {
-                    // Always convert imported non-MP4 resources at Original resolution by default.
+                if !config::is_mp4_file(std::path::Path::new(&path)) {
+                    let settings = DAEMON.with(|cell| {
+                        let state = cell.try_borrow().ok()?;
+                        let state = state.as_ref()?;
+                        let cfg = &state.config;
+                        let jobs = crate::player::transcode::TranscodeOptions::for_batch(
+                            cfg, vec![path], None,
+                        );
+                        Some((jobs, cfg.prefer_igpu, state.gpu.clone(), cfg.playback_selection()))
+                    });
+                    let Some((jobs, prefer_igpu, gpu, initial)) = settings else { return };
                     std::thread::spawn(move || {
-                        if let Ok(out) = crate::player::transcode::transcode_to_mp4(
-                            &path,
-                            crate::config::ImportResolution::Original,
-                        ) {
-                            let out_str = out.to_string_lossy().to_string();
+                        let mut results = crate::player::transcode::import_videos(
+                            &jobs, prefer_igpu, gpu, None,
+                        );
+                        if let Some(Ok(out)) = results.pop() {
                             let _ = AppConfig::update_on_disk(|cfg| {
-                                cfg.video_path = out_str.clone();
-                                cfg.add_to_library(&out_str);
-                                cfg.manual_paused = false;
+                                cfg.finish_video_job(&[out], &initial, true);
                             });
                             let _ = crate::ipc::send_command("RELOAD");
                         }
@@ -142,12 +148,11 @@ pub(super) unsafe extern "system" fn ctrl_wnd_proc(
                 let id = wparam.0 & 0xFFFF;
                 if (CMD_RECENT_BASE..CMD_RECENT_BASE + CMD_RECENT_MAX).contains(&id) {
                     let idx = id - CMD_RECENT_BASE;
-                    let families = crate::player::transcode::fold_library_families(
-                        &state.config.library,
-                        &state.config.video_path,
-                    );
+                    let families = state.config.wallpaper_families();
                     if let Some(fam) = families.get(idx) {
-                        state.switch_global_video(fam.active_path.clone());
+                        if let Some(path) = state.config.available_variant(fam.active_path.clone()) {
+                            state.switch_global_video(path);
+                        }
                     }
                     return (true, None);
                 }
@@ -266,7 +271,10 @@ pub(super) unsafe extern "system" fn ctrl_wnd_proc(
                         state.evaluate_primary_monitor();
                         state.refresh_telemetry();
                     }
-                    TIMER_HIBERNATE_CHECK => {
+                    TIMER_HIBERNATE_CHECK if state.hibernate_deadline.is_some() => {
+                        // Win32 timers repeat. Disarm before rechecking visibility so
+                        // an early or stale notification can rearm the remaining delay.
+                        state.sync_hibernate_timer(None);
                         state.evaluate_primary_monitor();
                         state.refresh_telemetry();
                     }

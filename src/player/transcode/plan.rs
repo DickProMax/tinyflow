@@ -1,8 +1,8 @@
-use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-use crate::config::{is_mp4_file, ImportResolution};
+use crate::config::{AppConfig, ImportResolution, PlaybackMode, ScaleMode};
+use crate::player::decoder::FrameRate;
 
 /// H.264 Level 5.2 practical maximum frame dimensions (`4096x2304`).
 pub(super) const H264_MAX_LONG: u32 = 4096;
@@ -12,24 +12,25 @@ pub fn should_suggest_compression(
     w: u32,
     h: u32,
     size_bytes: u64,
-    cap_long: u32,
-    cap_short: u32,
+    preset: ImportResolution,
+    mode: PlaybackMode,
 ) -> bool {
+    let Some((cap_long, cap_short)) = preset.caps() else {
+        return false;
+    };
     let long = w.max(h);
     let short = w.min(h);
-    // Always flag streams exceeding standard 4K H.264 HW decode limits (>4096x2304, which fall back
-    // to CPU software decode and blow past the 256 MB budget) or very heavy files (>= 200 MB).
-    // Clean 4K MP4s under 80 MB hardware-decode well inside the 256 MB budget without nagging!
-    let exceeds_hw_4k = long > H264_MAX_LONG || short > H264_MAX_SHORT;
-    let heavy_file = size_bytes >= 200 * 1024 * 1024;
-    let exceeds_res = (long > cap_long || short > cap_short) && size_bytes >= 80 * 1024 * 1024;
-    exceeds_hw_4k || heavy_file || exceeds_res
-}
-
-/// Returns `true` if `input_path` is a non-`.mp4` resource that must be converted into H.264 MP4
-/// before entering TinyFlow's pure-MP4 wallpaper engine.
-pub fn needs_mp4_conversion(input_path: &str) -> bool {
-    !is_mp4_file(Path::new(input_path))
+    // A long recording can be large while having low per-frame costs.
+    if long <= cap_long && short <= cap_short {
+        return false;
+    }
+    match mode {
+        PlaybackMode::LowUsage => true,
+        PlaybackMode::Balanced => {
+            long > H264_MAX_LONG || short > H264_MAX_SHORT || size_bytes >= 80 * 1024 * 1024
+        }
+        PlaybackMode::HighFidelity => false,
+    }
 }
 
 /// Lock-free real-time transcode progress shared between the background GPU encoder thread
@@ -123,6 +124,39 @@ pub struct TranscodeOptions {
     pub bitrate_percent: u8,
 }
 
+impl TranscodeOptions {
+    /// Use the same explicit bitrate and crop settings for Settings and tray imports.
+    pub fn for_batch(
+        cfg: &AppConfig,
+        paths: Vec<String>,
+        display: Option<(u32, u32)>,
+    ) -> Vec<(String, Self)> {
+        let cover = if cfg.transcode_crop_to_cover && cfg.scale_mode == ScaleMode::Cover {
+            display.or_else(|| {
+                crate::desktop::primary_monitor()
+                    .map(|m| (m.width().max(2) as u32, m.height().max(2) as u32))
+            })
+        } else {
+            None
+        };
+        paths
+            .into_iter()
+            .map(|path| {
+                let crop = cover.map(|(monitor_w, monitor_h)| TranscodeCropSpec {
+                    monitor_w,
+                    monitor_h,
+                    cover_offset_x: cfg.cover_offset_for(&path),
+                    cover_offset_y: cfg.cover_offset_y_for(&path),
+                });
+                let options = Self {
+                    crop,
+                    bitrate_percent: cfg.transcode_bitrate_percent,
+                };
+                (path, options)
+            })
+            .collect()
+    }
+}
 
 /// Computes orientation-aware, even-aligned H.264 target dimensions & bitrate for an `ImportResolution`.
 pub fn compute_target_size_for_preset(
@@ -155,60 +189,68 @@ pub fn compute_target_size_for_preset(
     (dst_w, dst_h, bitrate)
 }
 
-/// Chooses `(max_ref_frames, b_picture_count)` maximizing H.264 visual compression efficiency
-/// while keeping hardware decode playback VRAM comfortably inside the 256 MB budget:
-/// - `<= 2K`: `3` reference frames + `2` B-frames (~85–115 MB VRAM, +30–40% visual efficiency)
-/// - `4K`: `2` reference frames + `1` B-frame (~165–220 MB VRAM, eliminates 0-B-frame pumping)
-pub fn choose_encoder_dpb_profile(dst_w: u32, dst_h: u32) -> (u32, u32) {
-    if dst_w.max(dst_h) > 2800 {
+/// Only the explicit low-VRAM remaster minimizes decoded picture buffering.
+/// Keep temporal prediction available for ordinary imports and smaller copies.
+pub fn choose_encoder_dpb_profile(dst_w: u32, dst_h: u32, low_vram: bool) -> (u32, u32) {
+    if low_vram {
+        (1, 0)
+    } else if dst_w.max(dst_h) > 2800 {
         (2, 1)
     } else {
         (3, 2)
     }
 }
 
-/// Chooses the output frame rate for offline MP4 transcoding:
-/// - `Original`: preserves source FPS up to 60fps.
-/// - `P1440` (2K) / `P1080`: preserves 60fps for high-FPS sources (>= 45fps) so 60/120fps wallpapers
-///   stay silky smooth and phase-lock cleanly on 60/120Hz displays; keeps 24fps/30fps otherwise.
-/// - `P720`: ultra-compact 24/30fps eco tier.
-pub fn choose_transcode_fps(src_fps: f64, preset: ImportResolution) -> u32 {
-    let clamped = src_fps.clamp(1.0, 240.0);
-    match preset {
-        ImportResolution::Original => (clamped.round() as u32).clamp(15, 60),
-        ImportResolution::P1440 | ImportResolution::P1080 => {
-            if clamped >= 45.0 {
-                60
-            } else if clamped <= 25.5 {
-                24
+pub fn choose_transcode_fps(source: FrameRate, preset: ImportResolution) -> FrameRate {
+    let limit = if preset == ImportResolution::P720 { 30 } else { 60 };
+    let fps = source.fps();
+    if fps <= f64::from(limit) {
+        return source;
+    }
+
+    // Prefer even cadence for 50 -> 25, 59.94 -> 29.97 and 120 -> 60.
+    let half = fps / 2.0;
+    if (0.8 * f64::from(limit)..=f64::from(limit)).contains(&half) {
+        return FrameRate::new(source.numerator, source.denominator * 2);
+    }
+    FrameRate::new(limit, 1)
+}
+
+/// Preserve positive presentation deltas. Some readers restart their clock
+/// midstream or report identical PTS for every sample. Re-anchor at the end
+/// of the preceding sample in those cases, before any rate conversion.
+#[derive(Default)]
+pub(super) struct SourceTimeline {
+    previous_pts: Option<i64>,
+    position: i64,
+    pub(super) end: i64,
+}
+
+impl SourceTimeline {
+    pub(super) fn advance(&mut self, pts: i64, duration: i64) -> i64 {
+        if let Some(prev) = self.previous_pts.replace(pts) {
+            self.position = if pts > prev {
+                self.position.saturating_add(pts.saturating_sub(prev))
             } else {
-                30
-            }
+                self.end
+            };
         }
-        ImportResolution::P720 => {
-            if clamped <= 25.5 {
-                24
-            } else {
-                30
-            }
-        }
+        self.end = self.position.saturating_add(duration);
+        self.position
     }
 }
 
-/// Drift-free nearest-timestamp frame selector for downsampling high-FPS sources (e.g. 120->60,
-/// 120->30, 144->60, 60->30) without duration stretching or slow-motion drift.
-pub fn should_keep_transcode_frame(
-    rel_src_ts_hns: i64,
-    src_fps: f64,
-    dst_fps: u32,
-    written_frames: i64,
-) -> bool {
-    if dst_fps == 0 || src_fps <= dst_fps as f64 + 0.5 {
-        return true;
+/// Map each source timestamp to a presentation slot. Keeping the first frame
+/// in each slot avoids duplicate frames and lets gaps in VFR footage stay gaps.
+pub fn transcode_timestamp(rel_hns: i64, source: FrameRate, target: FrameRate) -> i64 {
+    if source == target {
+        return rel_hns;
     }
-    let target_rel_hns = (written_frames * 10_000_000) / dst_fps as i64;
-    let half_src_step_hns = (5_000_000.0 / src_fps.max(1.0)).round() as i64;
-    rel_src_ts_hns.saturating_add(half_src_step_hns) >= target_rel_hns
+    let half_step = (5_000_000.0 / source.fps()).round() as i64;
+    let period = 10_000_000_i128 * i128::from(target.denominator);
+    let rate = i128::from(target.numerator);
+    let slot = i128::from(rel_hns.saturating_add(half_step)) * rate / period;
+    (slot * period / rate) as i64
 }
 
 /// Resolves `(mean_bitrate, max_bitrate, enc_quality)` strictly downward-only based on the

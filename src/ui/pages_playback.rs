@@ -1,11 +1,138 @@
 use super::*;
 
 impl SettingsApp {
+    fn draw_playback_modes(&mut self, x: f32, y: f32, w: f32) -> f32 {
+        let s = tr(self.lang);
+        let p = self.palette;
+        let modes = [
+            (PlaybackMode::LowUsage, "\u{E945}", s.opt_mode_low, s.mode_low_summary),
+            (PlaybackMode::Balanced, "\u{E9D9}", s.opt_mode_balanced, s.mode_balanced_summary),
+            (PlaybackMode::HighFidelity, "\u{E7F4}", s.opt_mode_fidelity, s.mode_fidelity_summary),
+        ];
+        let gap = 10.0;
+        let width = (w - 2.0 * gap) / 3.0;
+        let short_hint = matches!(self.lang, Lang::Zh | Lang::Ja) || width >= 210.0;
+        let height = if short_hint && width >= 170.0 { 82.0 } else { 96.0 };
+        for (i, (mode, icon, title, hint)) in modes.into_iter().enumerate() {
+            let left = x + i as f32 * (width + gap);
+            let bounds = rect(left, y, left + width, y + height);
+            let selected = self.config.playback_mode == mode;
+            let hovered = pt_in_rect(self.mouse_x, self.mouse_y, bounds);
+            self.draw_card(bounds);
+            if selected || hovered {
+                let alpha = match (selected, hovered, self.mouse_down) {
+                    (_, true, true) => 0.20,
+                    (true, true, _) => 0.16,
+                    (true, _, _) => 0.11,
+                    _ => 0.06,
+                };
+                self.renderer.fill_round_rect(bounds, R_CARD, D2D1_COLOR_F { a: alpha, ..p.accent });
+                self.renderer.stroke_round_rect(
+                    bounds, R_CARD,
+                    D2D1_COLOR_F { a: if selected { 1.0 } else { 0.55 }, ..p.accent },
+                    if selected { 1.5 } else { 1.0 },
+                );
+            }
+            let title_color = if selected { p.accent } else { p.text_primary };
+            self.renderer.draw_text(
+                icon, rect(left + 11.0, y + 9.0, left + 29.0, y + 33.0),
+                &self.renderer.font_icon, title_color, true, false, true,
+            );
+            self.renderer.draw_text(
+                title, rect(left + 36.0, y + 9.0, bounds.right - 29.0, y + 33.0),
+                &self.renderer.font_body_semi, title_color, false, false, true,
+            );
+            let cx = bounds.right - 18.0;
+            if selected {
+                self.renderer.fill_circle(cx, y + 21.0, 7.5, p.accent);
+                self.renderer.draw_text(
+                    "\u{E73E}", rect(cx - 7.0, y + 14.0, cx + 7.0, y + 28.0),
+                    &self.renderer.font_icon_caption, p.accent_text, true, false, true,
+                );
+            } else {
+                self.renderer.stroke_circle(cx, y + 21.0, 6.6, p.text_tertiary, 1.1);
+            }
+            self.renderer.draw_text(
+                hint, rect(left + SP_3, y + 37.0, bounds.right - SP_3, bounds.bottom - 5.0),
+                &self.renderer.font_tooltip, p.text_secondary, false, false, false,
+            );
+            self.hits.push(HitRegion { rect: bounds, action: Action::SetPlaybackMode(mode) });
+        }
+        y + height
+    }
+
     /// Display & Pacing settings (Spec 6.2).
     pub(super) fn draw_playback_page(&mut self, x: f32, mut y: f32, w: f32) -> f32 {
         let s = tr(self.lang);
 
-        // Section 1: Display & Framing
+        let mode_y = self.draw_section_label_v2(x, y, w, s.lbl_playback_mode);
+        self.draw_info_button(x + estimate_text_width_dip(s.lbl_playback_mode) + 20.0,
+            (y + mode_y) * 0.5, s.sub_playback_mode);
+        y = self.draw_playback_modes(x, mode_y, w) + SP_4;
+        y = self.draw_section_label_v2(x, y, w, s.sec_pacing);
+        let fps_opts = [
+            ("24", 24u32),
+            ("30", 30u32),
+            ("60", 60u32),
+            (s.opt_fps_native, 0u32),
+        ];
+        let fps_labels = ["24", "30", "60", s.opt_fps_native];
+        let speed_opts = [
+            ("0.5x", 50u32),
+            ("0.75x", 75u32),
+            ("1.0x", 100u32),
+            ("1.25x", 125u32),
+        ];
+        let speed_labels = ["0.5x", "0.75x", "1.0x", "1.25x"];
+
+        let h_fps = measure_settings_segmented_row_height(
+            w,
+            s.lbl_fps,
+            true,
+            false,
+            !s.sub_fps.is_empty(),
+            &fps_labels,
+        );
+        let h_speed = measure_settings_segmented_row_height(
+            w,
+            s.lbl_speed,
+            true,
+            false,
+            !s.sub_speed.is_empty(),
+            &speed_labels,
+        );
+        let card1_h = h_fps + h_speed;
+
+        self.draw_card(rect(x, y, x + w, y + card1_h));
+        let speed_y = self.draw_settings_segmented_row(
+            x,
+            y,
+            w,
+            Some("\u{EC4A}"),
+            s.lbl_fps,
+            "",
+            s.sub_fps,
+            &fps_opts,
+            self.config.fps_cap,
+            true,
+            Action::SetFpsCap,
+        );
+        let _ = self.draw_settings_segmented_row(
+            x,
+            speed_y,
+            w,
+            Some("\u{E768}"),
+            s.lbl_speed,
+            "",
+            s.sub_speed,
+            &speed_opts,
+            self.config.speed_percent,
+            false,
+            Action::SetSpeedPercent,
+        );
+        y += card1_h + SECTION_GAP;
+
+        // Section 2: Display & Framing
         y = self.draw_section_label_v2(x, y, w, s.sec_display);
         let scale_opts = [
             (s.opt_cover, ScaleMode::Cover),
@@ -30,7 +157,8 @@ impl SettingsApp {
             !s.sub_scale.is_empty(),
             &scale_labels,
         );
-        let show_cover_box = self.config.scale_mode == ScaleMode::Cover;
+        let show_cover_box = self.config.scale_mode == ScaleMode::Cover
+            && !self.config.video_path.is_empty();
         let cover_box_h = if show_cover_box { 92.0 } else { 0.0 };
         let h_dim = measure_settings_segmented_row_height(
             w,
@@ -40,9 +168,9 @@ impl SettingsApp {
             !s.sub_dim.is_empty(),
             &dim_labels,
         );
-        let card1_h = h_scale + cover_box_h + h_dim;
+        let card2_h = h_scale + cover_box_h + h_dim;
 
-        self.draw_card(rect(x, y, x + w, y + card1_h));
+        self.draw_card(rect(x, y, x + w, y + card2_h));
         let mut ry = self.draw_settings_segmented_row(
             x,
             y,
@@ -73,70 +201,6 @@ impl SettingsApp {
             self.config.dim_percent,
             false,
             Action::SetDimPercent,
-        );
-        y += card1_h + SECTION_GAP;
-
-        // Section 2: Playback Pacing
-        y = self.draw_section_label_v2(x, y, w, s.sec_pacing);
-        let fps_opts = [
-            ("24", 24u32),
-            (s.opt_fps_rec, 30u32),
-            ("60", 60u32),
-            (s.opt_fps_native, 0u32),
-        ];
-        let fps_labels = ["24", s.opt_fps_rec, "60", s.opt_fps_native];
-        let speed_opts = [
-            ("0.5x", 50u32),
-            ("0.75x", 75u32),
-            ("1.0x", 100u32),
-            ("1.25x", 125u32),
-        ];
-        let speed_labels = ["0.5x", "0.75x", "1.0x", "1.25x"];
-
-        let h_fps = measure_settings_segmented_row_height(
-            w,
-            s.lbl_fps,
-            true,
-            false,
-            !s.sub_fps.is_empty(),
-            &fps_labels,
-        );
-        let h_speed = measure_settings_segmented_row_height(
-            w,
-            s.lbl_speed,
-            true,
-            false,
-            !s.sub_speed.is_empty(),
-            &speed_labels,
-        );
-        let card2_h = h_fps + h_speed;
-
-        self.draw_card(rect(x, y, x + w, y + card2_h));
-        let ry2 = self.draw_settings_segmented_row(
-            x,
-            y,
-            w,
-            Some("\u{EC4A}"),
-            s.lbl_fps,
-            "",
-            s.sub_fps,
-            &fps_opts,
-            self.config.fps_cap,
-            true,
-            Action::SetFpsCap,
-        );
-        let _ = self.draw_settings_segmented_row(
-            x,
-            ry2,
-            w,
-            Some("\u{E768}"),
-            s.lbl_speed,
-            "",
-            s.sub_speed,
-            &speed_opts,
-            self.config.speed_percent,
-            false,
-            Action::SetSpeedPercent,
         );
         y += card2_h + SECTION_GAP;
 
@@ -201,7 +265,7 @@ impl SettingsApp {
             true,
             Action::ToggleScreensaverClock,
         );
-        let btn_w = (estimate_text_width_dip(s.btn_screensaver_preview) + 40.0).clamp(112.0, 200.0);
+        let btn_w = (estimate_text_width_dip(s.btn_screensaver_preview) * 1.1 + 48.0).clamp(120.0, 220.0);
         let btn_rc = rect(
             x + w - SP_4 - btn_w,
             ry3_prev + (H_ROW - H_CTRL) * 0.5,

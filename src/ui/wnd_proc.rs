@@ -1,5 +1,38 @@
 use super::*;
 
+const TIMER_LIBRARY_SCROLL: usize = 106;
+
+fn scroll_dragged_library(view: &mut ScrollDragState, x: f32, y: f32) -> bool {
+    let Some(drag) = view.drag_wallpaper.as_mut().filter(|drag| drag.active) else {
+        return false;
+    };
+    if !in_library_viewport(&view.library_items, view.body_bounds, x, y) {
+        return false;
+    }
+    let (top, bottom) = view.body_bounds;
+    let step = if y < top + 28.0 {
+        -16.0
+    } else if y > bottom - 28.0 {
+        16.0
+    } else {
+        return false;
+    };
+    let previous = view.scroll_y;
+    view.scroll_y = (previous + step).clamp(0.0, view.max_scroll);
+    let delta = view.scroll_y - previous;
+    if delta == 0.0 {
+        return false;
+    }
+    // The mouse can be released before the next paint rebuilds the visible rows.
+    for item in &mut view.library_items {
+        item.rect.top -= delta;
+        item.rect.bottom -= delta;
+    }
+    drag.target_idx = compute_drag_target_index(&view.library_items, view.body_bounds, x, y)
+        .unwrap_or(drag.source_idx);
+    true
+}
+
 pub(super) unsafe extern "system" fn settings_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -8,15 +41,32 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
 ) -> LRESULT {
     if msg == WM_NCCALCSIZE && wparam.0 != 0 && lparam.0 != 0 {
         let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
-        let dpi = GetDpiForWindow(hwnd).max(96);
-        let pad = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
-        let fx = GetSystemMetricsForDpi(SM_CXFRAME, dpi) + pad;
-        let fy = GetSystemMetricsForDpi(SM_CYFRAME, dpi) + pad;
-        params.rgrc[0].left += fx;
-        params.rgrc[0].right -= fx;
-        params.rgrc[0].bottom -= fy;
         if IsZoomed(hwnd).as_bool() {
+            let hmon = MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                params.rgrc[0] = clamp_maximized_client_rect(params.rgrc[0], mi.rcWork);
+                return LRESULT(0);
+            }
+            let dpi = GetDpiForWindow(hwnd).max(96);
+            let pad = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+            let fx = GetSystemMetricsForDpi(SM_CXFRAME, dpi) + pad;
+            let fy = GetSystemMetricsForDpi(SM_CYFRAME, dpi) + pad;
+            params.rgrc[0].left += fx;
+            params.rgrc[0].right -= fx;
             params.rgrc[0].top += fy;
+            params.rgrc[0].bottom -= fy;
+        } else {
+            let dpi = GetDpiForWindow(hwnd).max(96);
+            let pad = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+            let fx = GetSystemMetricsForDpi(SM_CXFRAME, dpi) + pad;
+            let fy = GetSystemMetricsForDpi(SM_CYFRAME, dpi) + pad;
+            params.rgrc[0].left += fx;
+            params.rgrc[0].right -= fx;
+            params.rgrc[0].bottom -= fy;
         }
         return LRESULT(0);
     }
@@ -70,11 +120,24 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
             ..Default::default()
         };
         if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            min_w = min_w.min((mi.rcWork.right - mi.rcWork.left - 24).max(480));
-            min_h = min_h.min((mi.rcWork.bottom - mi.rcWork.top - 24).max(360));
+            let (max_pos, max_size) = compute_maximized_minmax_info(mi.rcWork, mi.rcMonitor);
+            mmi.ptMaxPosition = max_pos;
+            mmi.ptMaxSize = max_size;
+            min_w = min_w.min((max_size.x - 24).max(480));
+            min_h = min_h.min((max_size.y - 24).max(360));
         }
         mmi.ptMinTrackSize.x = min_w;
         mmi.ptMinTrackSize.y = min_h;
+        return LRESULT(0);
+    }
+
+    if msg == WM_NCLBUTTONDBLCLK && (wparam.0 as u32) == HTCAPTION {
+        let cmd = if IsZoomed(hwnd).as_bool() {
+            SW_RESTORE
+        } else {
+            SW_MAXIMIZE
+        };
+        let _ = ShowWindow(hwnd, cmd);
         return LRESULT(0);
     }
 
@@ -109,14 +172,21 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let _ = BeginPaint(hwnd, &mut ps);
-                app.render();
+                if !IsIconic(hwnd).as_bool() {
+                    app.render();
+                }
                 let _ = EndPaint(hwnd, &ps);
                 true
             }
             WM_SIZE => {
                 let w = (lparam.0 & 0xFFFF) as u32;
                 let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
-                if w > 0 && h > 0 {
+                if IsIconic(hwnd).as_bool() {
+                    app.thumbs.prune(&[]);
+                    app.renderer.prune_thumbnails(&[], BRAND_ICON_KEY);
+                } else if w > 0 && h > 0 {
+                    // Reopening the settings window cancels a pending close.
+                    app.jobs.close_after_work = false;
                     let dpi = GetDpiForWindow(hwnd).max(96) as f32;
                     let _ = app.renderer.resize(w, h, dpi);
                     app.request_repaint();
@@ -209,6 +279,7 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
                 let px = (lparam.0 & 0xFFFF) as i16 as f32;
                 let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
                 let scale = 96.0 / app.renderer.dpi;
+                let moved = (app.mouse_x, app.mouse_y) != (px * scale, py * scale);
                 app.mouse_x = px * scale;
                 app.mouse_y = py * scale;
 
@@ -289,22 +360,18 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
                     if !drag.active && (dx * dx + dy * dy) >= 36.0 {
                         drag.active = true;
                         app.overlays.active_info = None;
+                        if app.viewport.max_scroll > 0.0 {
+                            let _ = SetTimer(hwnd, TIMER_LIBRARY_SCROLL, 32, None);
+                        }
                     }
                     if drag.active {
-                        let (vp_top, vp_bottom) = app.viewport.body_bounds;
-                        if app.viewport.max_scroll > 0.0 {
-                            if app.mouse_y < vp_top + 28.0 {
-                                app.viewport.scroll_y = (app.viewport.scroll_y - 16.0).max(0.0);
-                            } else if app.mouse_y > vp_bottom - 28.0 {
-                                app.viewport.scroll_y = (app.viewport.scroll_y + 16.0).min(app.viewport.max_scroll);
-                            }
-                        }
                         drag.target_idx = compute_drag_target_index(
                             &app.viewport.library_items,
+                            app.viewport.body_bounds,
                             app.mouse_x,
                             app.mouse_y,
-                            drag.source_idx,
-                        );
+                        )
+                        .unwrap_or(drag.source_idx);
                         app.request_repaint();
                     }
                     return (true, None);
@@ -320,6 +387,11 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
                 }
                 let star_open = app.overlays.star_prompt_open;
                 let menu_open = app.overlays.card_menu.is_some();
+                if let Some(menu) = &mut app.overlays.card_menu {
+                    if moved && menu.selected.take().is_some() {
+                        app.request_repaint();
+                    }
+                }
                 let sb_hov = !star_open
                     && !menu_open
                     && app
@@ -370,6 +442,9 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
             }
             WM_MOUSELEAVE_MSG => {
                 app.tracking_mouse_leave = false;
+                if let Some(drag) = &mut app.viewport.drag_wallpaper {
+                    drag.target_idx = drag.source_idx;
+                }
                 let had_state = app.last_hover_idx.is_some()
                     || app.mouse_down
                     || app.overlays.active_info.is_some()
@@ -391,6 +466,8 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
             WM_ACTIVATE => {
                 if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
                     app.commit_cover_input();
+                    app.commit_custom_color_input();
+                    app.push_cover_offset_live(true);
                     let had_state = app.overlays.active_info.is_some()
                         || app.mouse_down
                         || app.overlays.card_menu.is_some()
@@ -566,6 +643,7 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
                             && pt_in_rect(app.mouse_x, app.mouse_y, cp.vid_rect)
                         {
                             app.overlays.active_info = None;
+                            app.cover.initial_offset = app.active_cover_offset();
                             app.cover.dragging = true;
                             if cp.has_vert_crop {
                                 let crop_h = cp.crop_rect.bottom - cp.crop_rect.top;
@@ -606,7 +684,9 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
                                     app.push_cover_offset_live(false);
                                 }
                             }
-                            let _ = SetCapture(hwnd);
+                            if app.cover.dragging {
+                                let _ = SetCapture(hwnd);
+                            }
                             app.request_repaint();
                             return (true, None);
                         }
@@ -696,10 +776,23 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
                     }
                 } else if let Some(drag) = app.viewport.drag_wallpaper.take() {
                     let _ = ReleaseCapture();
+                    let _ = KillTimer(hwnd, TIMER_LIBRARY_SCROLL);
+                    let target = compute_drag_target_index(
+                        &app.viewport.library_items,
+                        app.viewport.body_bounds,
+                        app.mouse_x,
+                        app.mouse_y,
+                    );
                     if drag.active {
-                        app.commit_wallpaper_reorder(drag.source_idx, drag.target_idx);
+                        if let Some(to) = target {
+                            app.commit_wallpaper_reorder(drag.source_idx, to, &drag.path);
+                        }
                         app.request_repaint();
-                    } else {
+                    } else if target == Some(drag.source_idx)
+                        && app.viewport.library_items.iter().any(|item| {
+                            item.path == drag.path && pt_in_rect(app.mouse_x, app.mouse_y, item.rect)
+                        })
+                    {
                         deferred_task = app.handle_click();
                     }
                 } else if was_down {
@@ -709,6 +802,10 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
             }
             WM_RBUTTONUP => {
                 if app.overlays.star_prompt_open {
+                    return (true, None);
+                }
+                if app.overlays.card_menu.take().is_some() {
+                    app.request_repaint();
                     return (true, None);
                 }
                 let px = (lparam.0 & 0xFFFF) as i16 as f32;
@@ -729,22 +826,17 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
                         }
                     });
                     if let Some(path) = card_path {
-                        if !app.missing_paths.contains(&path) {
-                            app.open_card_context_menu(path, app.mouse_x, app.mouse_y);
-                        } else if app.overlays.card_menu.take().is_some() {
-                            app.request_repaint();
-                        }
-                    } else if app.overlays.card_menu.take().is_some() {
-                        app.request_repaint();
+                        app.open_card_context_menu(path, app.mouse_x, app.mouse_y);
                     }
-                } else if app.overlays.card_menu.take().is_some() {
-                    app.request_repaint();
                 }
                 true
             }
             WM_CAPTURECHANGED => {
                 let was_down = app.mouse_down;
                 app.mouse_down = false;
+                if app.cover.dragging {
+                    app.push_cover_offset_live(true);
+                }
                 if app.viewport.dragging_scrollbar
                     || app.cover.dragging
                     || app.sliders.active.is_some()
@@ -770,6 +862,9 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
                 true
             }
             WM_CHAR => {
+                if app.overlays.star_prompt_open || app.overlays.card_menu.is_some() {
+                    return (true, None);
+                }
                 if app.cover.input_focused {
                     let ch = (wparam.0 & 0xFFFF) as u32;
                     if let Some(c) = char::from_u32(ch) {
@@ -830,6 +925,16 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
                 let vk = wparam.0 as u16;
                 let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
                 let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                if app.overlays.star_prompt_open {
+                    if vk == VK_ESCAPE.0 {
+                        app.handle_star_modal_action(Action::StarPromptLater);
+                    }
+                    return (true, None);
+                }
+                if app.overlays.card_menu.is_some() {
+                    app.handle_menu_key(vk, lparam.0 & (1 << 30) != 0);
+                    return (true, None);
+                }
                 if let Some(field) = app.custom_theme.input_focused {
                     match vk {
                         x if x == VK_RETURN.0 => {
@@ -913,9 +1018,8 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
                 }
                 if vk == VK_ESCAPE.0 {
                     if app.cover.dragging {
-                        app.cover.dragging = false;
+                        app.cancel_cover_input();
                         let _ = ReleaseCapture();
-                        app.request_repaint();
                     } else if let Some(sid) = app.sliders.active.take() {
                         app.sliders.drag_frac = None;
                         app.restore_slider_raw_value(sid, app.sliders.drag_start_val);
@@ -924,56 +1028,82 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
                     } else if app.viewport.drag_wallpaper.take().is_some() {
                         let _ = ReleaseCapture();
                         app.request_repaint();
-                    } else if app.overlays.star_prompt_open {
-                        app.handle_star_modal_action(Action::StarPromptLater);
-                    } else if app.overlays.card_menu.take().is_some() {
-                        app.last_hover_idx = None;
+                    } else if app.viewport.dragging_scrollbar {
+                        app.viewport.dragging_scrollbar = false;
+                        let _ = ReleaseCapture();
                         app.request_repaint();
-                    } else {
+                    } else if app.overlays.active_info.take().is_some() {
+                        app.request_repaint();
+                    } else if lparam.0 & (1 << 30) == 0 {
                         let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                     }
                     true
+                } else if app.viewport.dragging_scrollbar || app.cover.dragging
+                    || app.sliders.active.is_some() || app.viewport.drag_wallpaper.is_some()
+                {
+                    true
                 } else if ctrl {
-                    let next_tab = match vk {
-                        0x31 => Some(Tab::Wallpapers),
-                        0x32 => Some(Tab::Playback),
-                        0x33 => Some(Tab::Power),
-                        0x34 => Some(Tab::System),
-                        _ => None,
+                    let tabs = [Tab::Wallpapers, Tab::Playback, Tab::Power, Tab::System];
+                    let index = match vk {
+                        0x31..=0x34 => (vk - 0x31) as usize,
+                        k if k == VK_TAB.0 => (app.tab as usize + if shift { 3 } else { 1 }) % tabs.len(),
+                        _ => return (false, None),
                     };
-                    if let Some(t) = next_tab {
-                        if app.tab != t {
-                            app.commit_cover_input();
-                            app.tab = t;
-                            app.viewport.scroll_y = 0.0;
-                            app.overlays.active_info = None;
-                            app.overlays.card_menu = None;
-                            app.overlays.toast = None;
-                            if t == Tab::Power {
-                                app.running_apps = enumerate_running_window_apps();
-                            }
-                            app.request_repaint();
-                        }
-                        true
-                    } else {
-                        false
-                    }
+                    app.commit_cover_input();
+                    app.commit_custom_color_input();
+                    deferred_task = app.execute_action(Action::SelectTab(tabs[index]));
+                    true
+                } else if !app.cover.input_focused && app.custom_theme.input_focused.is_none() {
+                    let (top, bottom) = app.viewport.body_bounds;
+                    let page = (bottom - top - H_ROW).max(H_ROW);
+                    let view = &mut app.viewport;
+                    view.scroll_y = match vk {
+                        k if k == VK_HOME.0 => 0.0,
+                        k if k == VK_END.0 => view.max_scroll,
+                        k if k == VK_PRIOR.0 => (view.scroll_y - page).max(0.0),
+                        k if k == VK_NEXT.0 => (view.scroll_y + page).min(view.max_scroll),
+                        _ => return (false, None),
+                    };
+                    app.overlays.active_info = None;
+                    app.last_hover_idx = None;
+                    app.request_repaint();
+                    true
                 } else {
                     false
                 }
             }
             WM_MOUSEWHEEL => {
-                if app.overlays.star_prompt_open {
+                if app.overlays.star_prompt_open || app.viewport.drag_wallpaper.is_some()
+                    || app.viewport.dragging_scrollbar || app.cover.dragging || app.sliders.active.is_some()
+                {
                     return (true, None);
                 }
                 let raw_delta = ((wparam.0 >> 16) as u16) as i16;
+                if let Some(menu) = &mut app.overlays.card_menu {
+                    menu.scroll_y = (menu.scroll_y - f32::from(raw_delta) * 0.5).clamp(0.0, menu.max_scroll);
+                    menu.selected = None;
+                    app.request_repaint();
+                    return (true, None);
+                }
+                let mut cursor = POINT {
+                    x: (lparam.0 & 0xFFFF) as i16 as i32,
+                    y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                };
+                if ScreenToClient(hwnd, &mut cursor).as_bool() {
+                    app.mouse_x = cursor.x as f32 * 96.0 / app.renderer.dpi;
+                    app.mouse_y = cursor.y as f32 * 96.0 / app.renderer.dpi;
+                }
+                let (top, bottom) = app.viewport.body_bounds;
+                if app.mouse_y < top || app.mouse_y >= bottom || raw_delta == 0 {
+                    return (true, None);
+                }
                 let over_cover_ctrl = app
                     .cover.input_rect
                     .is_some_and(|rc| pt_in_rect(app.mouse_x, app.mouse_y, rc))
                     || app
                         .cover.preview
                         .is_some_and(|cp| pt_in_rect(app.mouse_x, app.mouse_y, cp.vid_rect));
-                if over_cover_ctrl && app.overlays.card_menu.is_none() && !app.viewport.dragging_scrollbar {
+                if over_cover_ctrl {
                     let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
                     let step = if shift { 5 } else { 2 };
                     let delta = if raw_delta > 0 { step } else { -step };
@@ -981,25 +1111,21 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
                     return (true, None);
                 }
                 if let Some(sid) = app.slider_at(app.mouse_x, app.mouse_y) {
-                    if app.overlays.card_menu.is_none() && !app.viewport.dragging_scrollbar {
-                        if let Some(sl) = app.slider_geom(sid) {
-                            let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-                            let step_delta: i32 = match sid {
-                                SliderId::ScreensaverIdle => if shift { 10 } else { 1 },
-                                SliderId::TranscodeBitrate => if shift { 5 } else { 1 },
-                                SliderId::CustomColorR
-                                | SliderId::CustomColorG
-                                | SliderId::CustomColorB => if shift { 10 } else { 1 },
-                            };
-                            let delta = if raw_delta > 0 { step_delta } else { -step_delta };
-                            let cur = app.slider_step(sid) as i32;
-                            let next = (cur + delta).clamp(sl.min as i32, sl.max as i32) as u32;
-                            if app.apply_slider_step(sid, next) {
-                                let s = tr(app.lang);
-                                app.save_and_reload(s.toast_saved);
-                            }
-                            return (true, None);
+                    if let Some(sl) = app.slider_geom(sid) {
+                        let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                        let step = match (shift, sid) {
+                            (false, _) => 1,
+                            (true, SliderId::TranscodeBitrate) => 5,
+                            (true, _) => 10,
+                        };
+                        let delta = if raw_delta > 0 { step } else { -step };
+                        let cur = app.slider_step(sid) as i32;
+                        let next = (cur + delta).clamp(sl.min as i32, sl.max as i32) as u32;
+                        if app.apply_slider_step(sid, next) {
+                            let s = tr(app.lang);
+                            app.save_and_reload(s.toast_saved);
                         }
+                        return (true, None);
                     }
                 }
                 let delta = raw_delta as f32;
@@ -1011,6 +1137,14 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
             }
             WM_DROPFILES => {
                 let hdrop = HDROP(wparam.0 as *mut _);
+                if app.overlays.star_prompt_open {
+                    DragFinish(hdrop);
+                    return (true, None);
+                }
+                app.overlays.card_menu = None;
+                app.overlays.active_info = None;
+                app.commit_cover_input();
+                app.commit_custom_color_input();
                 let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
                 let mut paths = Vec::new();
                 for i in 0..count {
@@ -1031,6 +1165,10 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
                 app.request_repaint();
                 true
             }
+            WM_MEDIA_READY => {
+                app.handle_media_ready();
+                true
+            }
             WM_OPTIMIZE_DONE => {
                 app.handle_optimize_done();
                 true
@@ -1048,7 +1186,19 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
                 true
             }
             WM_TIMER => {
-                if wparam.0 == TIMER_WAVE_ANIM {
+                if wparam.0 == TIMER_TOAST {
+                    let _ = KillTimer(hwnd, TIMER_TOAST);
+                    app.overlays.toast = None;
+                    app.request_repaint();
+                } else if wparam.0 == TIMER_COVER_SAVE {
+                    app.push_cover_offset_live(true);
+                } else if wparam.0 == TIMER_LIBRARY_SCROLL {
+                    if !app.viewport.drag_wallpaper.as_ref().is_some_and(|drag| drag.active) {
+                        let _ = KillTimer(hwnd, TIMER_LIBRARY_SCROLL);
+                    } else if scroll_dragged_library(&mut app.viewport, app.mouse_x, app.mouse_y) {
+                        app.request_repaint();
+                    }
+                } else if wparam.0 == TIMER_WAVE_ANIM {
                     if app.jobs.optimizing
                         && IsWindowVisible(hwnd).as_bool()
                         && !IsIconic(hwnd).as_bool()
@@ -1071,7 +1221,24 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
                 }
                 true
             }
+            WM_CLOSE => {
+                app.commit_cover_input();
+                app.commit_custom_color_input();
+                app.push_cover_offset_live(true);
+                if app.jobs.writing_files() {
+                    // This window owns the worker threads. Exiting here would abandon their files.
+                    app.jobs.close_after_work = true;
+                    app.overlays.toast = None;
+                    deferred_task = Some(DeferredUiTask::ShowWindowCmd { hwnd, cmd: SW_MINIMIZE });
+                    true
+                } else {
+                    app.jobs.close_after_work && app.jobs.telemetry_rx.is_some()
+                }
+            }
             WM_DESTROY => {
+                let _ = KillTimer(hwnd, TIMER_LIBRARY_SCROLL);
+                let _ = KillTimer(hwnd, TIMER_COVER_SAVE);
+                let _ = KillTimer(hwnd, TIMER_TOAST);
                 let _ = KillTimer(hwnd, TIMER_WAVE_ANIM);
                 let _ = KillTimer(hwnd, TIMER_UI_ANIM);
                 app.anims.timer_active = false;
@@ -1080,6 +1247,17 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
             }
             _ => false,
         };
+        if app.jobs.close_after_work && matches!(
+            msg, WM_OPTIMIZE_DONE | WM_DELETE_DONE | WM_INSTALL_DONE | WM_TELEMETRY_READY
+        ) {
+            if app.overlays.toast_error && app.overlays.toast.is_some() {
+                app.jobs.close_after_work = false;
+                deferred_task = Some(DeferredUiTask::ShowWindowCmd { hwnd, cmd: SW_RESTORE });
+            } else if !app.jobs.writing_files() && app.jobs.telemetry_rx.is_none() {
+                // Flush the final engine reload before the settings process exits.
+                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
         (handled, deferred_task)
     });
 

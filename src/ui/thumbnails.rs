@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -160,12 +160,16 @@ fn prune_thumb_cache(dir: &Path, keep_path: &Path, max_files: usize, max_bytes: 
     }
 }
 
-pub struct ThumbnailImage {
-    pub path: String,
-    pub width: u32,
-    pub height: u32,
-    /// Premultiplied BGRA pixel bytes ready for ID2D1DeviceContext::CreateBitmap.
-    pub bgra: Vec<u8>,
+// Bound both queued decodes and BGRA results waiting for the UI, including when minimized.
+const MAX_THUMB_IN_FLIGHT: usize = 4;
+// Keep a small warm cache (~16 MiB at 480x270). Larger viewports must keep every visible
+// tile and its neighboring rows to avoid evicting and reloading the same images each frame.
+const WARM_THUMB_COUNT: usize = 32;
+type ThumbnailResult = (String, Option<(u32, u32, Vec<u8>)>);
+
+struct ThumbnailEntry {
+    needed: bool,
+    failed: bool,
 }
 
 /// Asynchronous sharp video thumbnail extractor:
@@ -175,14 +179,16 @@ pub struct ThumbnailImage {
 /// 3. Downscales with a true area-average (box) filter to crisp 16:9 480x270 BGRA.
 pub struct ThumbnailLoader {
     req_tx: Sender<String>,
-    res_rx: Receiver<ThumbnailImage>,
-    requested: HashSet<String>,
+    res_rx: Receiver<ThumbnailResult>,
+    entries: HashMap<String, ThumbnailEntry>,
+    // Pruning invalidates a result, but the worker still owns its slot until it replies.
+    in_flight: HashSet<String>,
 }
 
 impl ThumbnailLoader {
     pub fn new(notify_hwnd: HWND) -> Self {
         let (req_tx, req_rx) = mpsc::channel::<String>();
-        let (res_tx, res_rx) = mpsc::channel::<ThumbnailImage>();
+        let (res_tx, res_rx) = mpsc::channel::<ThumbnailResult>();
         let hwnd_raw = notify_hwnd.0 as isize;
 
         thread::Builder::new()
@@ -192,22 +198,19 @@ impl ThumbnailLoader {
                 let mut mf_started = false;
 
                 while let Ok(path) = req_rx.recv() {
-                    if let Some((w, h, bgra)) = extract_sharp_thumbnail(&path, &mut mf_started) {
-                        let _ = res_tx.send(ThumbnailImage {
-                            path,
-                            width: w,
-                            height: h,
-                            bgra,
-                        });
-                        if hwnd_raw != 0 {
-                            unsafe {
-                                let _ = PostMessageW(
-                                    HWND(hwnd_raw as *mut _),
-                                    WM_THUMBNAIL_READY,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                );
-                            }
+                    // Failure also releases a slot and lets a folded card try its fallback.
+                    let pixels = extract_sharp_thumbnail(&path, &mut mf_started);
+                    if res_tx.send((path, pixels)).is_err() {
+                        break;
+                    }
+                    if hwnd_raw != 0 {
+                        unsafe {
+                            let _ = PostMessageW(
+                                HWND(hwnd_raw as *mut _),
+                                WM_THUMBNAIL_READY,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
                         }
                     }
                 }
@@ -225,23 +228,41 @@ impl ThumbnailLoader {
             })
             .ok();
 
+        Self::with_channels(req_tx, res_rx)
+    }
+
+    fn with_channels(req_tx: Sender<String>, res_rx: Receiver<ThumbnailResult>) -> Self {
         Self {
             req_tx,
             res_rx,
-            requested: HashSet::new(),
+            entries: HashMap::new(),
+            in_flight: HashSet::new(),
         }
     }
 
-    pub fn request(&mut self, path: &str) {
+    pub fn failed(&self, path: &str) -> bool {
+        self.entries.get(&path.to_ascii_lowercase()).is_some_and(|entry| entry.failed)
+    }
+
+    /// Mark a path as needed by this frame. A full queue defers it to the next completion;
+    /// only a known failure should make the caller choose a different family member.
+    pub fn request(&mut self, path: &str) -> bool {
         if path.is_empty() {
-            return;
+            return false;
         }
         let key = path.to_ascii_lowercase();
-        if self.requested.contains(&key) {
-            return;
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.needed = true;
+            return !entry.failed;
         }
-        self.requested.insert(key);
-        let _ = self.req_tx.send(path.to_string());
+        if self.in_flight.len() < MAX_THUMB_IN_FLIGHT && !self.in_flight.contains(&key) {
+            if self.req_tx.send(path.to_owned()).is_err() {
+                return false;
+            }
+            self.in_flight.insert(key.clone());
+            self.entries.insert(key, ThumbnailEntry { needed: true, failed: false });
+        }
+        true
     }
 
     pub fn prune(&mut self, keep_paths: &[String]) {
@@ -249,15 +270,42 @@ impl ThumbnailLoader {
             .iter()
             .map(|p| p.to_ascii_lowercase())
             .collect();
-        self.requested.retain(|k| keep_lower.contains(k));
+        self.entries.retain(|k, _| keep_lower.contains(k));
     }
 
-    pub fn poll_ready(&mut self) -> Vec<ThumbnailImage> {
-        let mut ready = Vec::new();
-        while let Ok(img) = self.res_rx.try_recv() {
-            ready.push(img);
+    pub fn invalidate(&mut self, key_lower: &str) {
+        // A previous decode of this path still owns its in-flight slot.
+        self.entries.remove(key_lower);
+    }
+
+    pub fn begin_frame(&mut self, mut upload: impl FnMut(&str, u32, u32, &[u8]) -> bool) {
+        while let Ok((path, pixels)) = self.res_rx.try_recv() {
+            let key = path.to_ascii_lowercase();
+            self.in_flight.remove(&key);
+            // The user may have scrolled away, removed the video, or lost the GPU device.
+            let Some(entry) = self.entries.get_mut(&key) else {
+                continue;
+            };
+            if !entry.needed {
+                self.entries.remove(&key);
+                continue;
+            }
+            entry.failed = !pixels.is_some_and(|(w, h, bgra)| upload(&path, w, h, &bgra));
         }
-        ready
+        for entry in self.entries.values_mut() {
+            entry.needed = false;
+        }
+    }
+
+    /// When dropping cold entries, evict the matching Direct2D bitmaps in the same frame.
+    pub fn finish_frame(&mut self) -> Vec<String> {
+        if self.entries.len() <= WARM_THUMB_COUNT {
+            return Vec::new();
+        }
+        self.entries
+            .extract_if(|_, entry| !entry.needed)
+            .map(|(key, _)| key)
+            .collect()
     }
 }
 
@@ -915,6 +963,73 @@ unsafe fn resample_cover_16_9_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thumbnail_requests_are_bounded_and_failed_or_stale_work_releases_slots() {
+        let (req_tx, req_rx) = mpsc::channel();
+        let (res_tx, res_rx) = mpsc::channel();
+        let mut loader = ThumbnailLoader::with_channels(req_tx, res_rx);
+        for i in 0..256 {
+            assert!(loader.request(&format!("Video{i}.mp4")));
+            assert!(loader.request(&format!("video{i}.mp4")));
+        }
+        let pending: Vec<_> = req_rx.try_iter().collect();
+        assert_eq!(pending.len(), MAX_THUMB_IN_FLIGHT);
+        assert_eq!(pending[1], "Video1.mp4");
+
+        // The first video remains on screen. Discard all others on completion.
+        loader.begin_frame(|_, _, _, _| unreachable!());
+        loader.request("Video0.mp4");
+        for (i, path) in pending.into_iter().enumerate() {
+            let pixels = (i != 0).then(|| (1, 1, vec![255; 4]));
+            res_tx.send((path, pixels)).unwrap();
+        }
+        loader.begin_frame(|_, _, _, _| panic!("uploaded a stale image"));
+        assert!(!loader.request("video0.mp4"));
+        assert!(loader.request("Video0_720p.mp4"));
+        assert!(loader.request("Video1.mp4"));
+        assert_eq!(req_rx.try_recv().unwrap(), "Video0_720p.mp4");
+        assert_eq!(req_rx.try_recv().unwrap(), "Video1.mp4");
+
+        // A removed path must be requestable again after its old decode completes.
+        loader.prune(&[]);
+        res_tx.send(("Video1.mp4".into(), Some((1, 1, vec![1; 4])))).unwrap();
+        loader.begin_frame(|_, _, _, _| panic!("uploaded a removed video"));
+        assert!(loader.request("Video1.mp4"));
+        assert_eq!(req_rx.try_recv().unwrap(), "Video1.mp4");
+    }
+
+    #[test]
+    fn large_viewport_stays_resident_and_evicted_thumbnails_can_reload() {
+        let (req_tx, req_rx) = mpsc::channel();
+        let (res_tx, res_rx) = mpsc::channel();
+        let mut loader = ThumbnailLoader::with_channels(req_tx, res_rx);
+        let count = WARM_THUMB_COUNT + 5;
+        let mut uploads = 0;
+        for _ in 0..=count.div_ceil(MAX_THUMB_IN_FLIGHT) {
+            loader.begin_frame(|_, w, h, pixels| {
+                assert_eq!((w, h, pixels), (1, 1, &[1, 2, 3, 255][..]));
+                uploads += 1;
+                true
+            });
+            for i in 0..count {
+                loader.request(&format!("{i}.mp4"));
+            }
+            assert!(loader.finish_frame().is_empty());
+            for path in req_rx.try_iter() {
+                res_tx.send((path, Some((1, 1, vec![1, 2, 3, 255])))).unwrap();
+            }
+        }
+        assert_eq!(uploads, count);
+        assert!(loader.in_flight.is_empty());
+        loader.begin_frame(|_, _, _, _| unreachable!());
+        loader.request("1.mp4");
+        let evicted = loader.finish_frame();
+        assert_eq!(evicted.len(), count - 1);
+        assert!(!evicted.iter().any(|key| key == "1.mp4"));
+        loader.request("0.mp4");
+        assert_eq!(req_rx.try_recv().unwrap(), "0.mp4");
+    }
 
     #[test]
     fn shell_quality_gate_rejects_low_res_cache_and_portrait_crush() {

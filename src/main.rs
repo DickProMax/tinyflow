@@ -53,6 +53,15 @@ fn main() {
     if let Some(pos) = args.iter().position(|a| a == "--optimize") {
         if let Some(path) = args.get(pos + 1) {
             let cfg = AppConfig::load();
+            if args.get(pos + 2).is_some_and(|s| s.eq_ignore_ascii_case("auto")) {
+                match player::transcode::optimize_adaptive(
+                    path, cfg.playback_mode, cfg.prefer_igpu, None,
+                ) {
+                    Ok(out) => println!("OPTIMIZED: {}", out.display()),
+                    Err(e) => eprintln!("OPTIMIZE_ERR: {e}"),
+                }
+                return;
+            }
             let preset = args
                 .get(pos + 2)
                 .map(|s| config::ImportResolution::from_str(s))

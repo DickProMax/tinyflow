@@ -35,14 +35,15 @@ use crate::{config, i18n, ipc};
 use crate::desktop::host::{probe_desktop_anchor, DesktopTopology, HostHealth, WallpaperHostWindow};
 use crate::desktop::screensaver::ScreensaverWindow;
 use crate::desktop::static_wall::{
-    capture_original_wallpaper, restore_original_wallpaper, sync_first_frame_async,
+    capture_original_wallpaper, restore_original_wallpaper, sync_first_frame_async, FirstFrameRequest,
 };
 use crate::desktop::{primary_monitor, MonitorDescriptor};
 use crate::ipc::{DaemonTelemetry, FlightRecorder, IpcCommand, MonitorStatusSnapshot};
 use crate::monitor::occlusion::{compute_primary_occlusion, AppRules};
 use crate::monitor::power::{PowerEvent, PowerWatcher};
 use crate::monitor::{
-    acknowledge_occlusion_dirty, evaluate_eco_state, WinEventWatcher, WM_OCCLUSION_DIRTY,
+    acknowledge_occlusion_dirty, evaluate_eco_state, visible_playback, WinEventWatcher,
+    WM_OCCLUSION_DIRTY,
 };
 use crate::player::gpu::GpuContext;
 use crate::player::worker::MonitorPlayer;
@@ -110,7 +111,7 @@ struct DaemonState {
     last_telemetry_query: Option<Instant>,
     taskbar_created_msg: u32,
     debounce_armed: bool,
-    hibernate_timer_armed: bool,
+    hibernate_deadline: Option<Instant>,
     deep_sleep_timer_armed: bool,
     active_fs_guard_armed: bool,
     playlist_timer_mins: u32,
@@ -125,7 +126,7 @@ struct DaemonState {
     effective_eco_qos: bool,
     screensaver: Option<ScreensaverWindow>,
     screensaver_active: bool,
-    screensaver_idle_timer_armed: bool,
+    screensaver_idle_timer_secs: Option<u32>,
     screensaver_cooldown_until: Option<Instant>,
 }
 
@@ -293,7 +294,13 @@ pub fn run_daemon(silent: bool) {
             WM_IPC_WAKE,
         );
 
-        let (topology, slot) = build_primary_slot(&gpu, &config, ctrl_hwnd, init_state, config.fps_cap);
+        let mut last_static_synced = String::new();
+        let first_frame = DaemonState::request_static_wallpaper(
+            &mut config, Some(&gpu), &mut last_static_synced,
+        );
+        let (topology, slot) = build_primary_slot(
+            &gpu, &config, ctrl_hwnd, init_state, config.fps_cap, first_frame,
+        );
         let last_primary_desc = slot.as_ref().map(|s| s.desc.clone()).or_else(primary_monitor);
 
         let initial_eco_qos = config.eco_qos;
@@ -319,12 +326,12 @@ pub fn run_daemon(silent: bool) {
             last_telemetry_query: None,
             taskbar_created_msg,
             debounce_armed: false,
-            hibernate_timer_armed: false,
+            hibernate_deadline: None,
             deep_sleep_timer_armed: false,
             active_fs_guard_armed: false,
             playlist_timer_mins: 0,
             hotkeys_registered: false,
-            last_static_synced: String::new(),
+            last_static_synced,
             last_gpu_recovery: None,
             playlist_scheduler,
             last_eof_advance: None,
@@ -334,14 +341,13 @@ pub fn run_daemon(silent: bool) {
             effective_eco_qos: initial_eco_qos,
             screensaver: None,
             screensaver_active: false,
-            screensaver_idle_timer_armed: false,
+            screensaver_idle_timer_secs: None,
             screensaver_cooldown_until: None,
         };
         let need_boot_settle = silent || !state.tray.is_added();
         state.sync_hotkeys();
         state.sync_playlist_timer();
         state.sync_screensaver_idle_timer();
-        state.maybe_sync_static_wallpaper();
         state.evaluate_primary_monitor();
         state.refresh_telemetry();
 
@@ -418,6 +424,7 @@ fn build_primary_slot(
     ctrl_hwnd: HWND,
     initial_state: PlaybackState,
     initial_fps_cap: u32,
+    first_frame: Option<FirstFrameRequest>,
 ) -> (DesktopTopology, Option<PrimarySlot>) {
     let anchor = probe_desktop_anchor();
     let Some(desc) = primary_monitor() else {
@@ -446,7 +453,9 @@ fn build_primary_slot(
                 initial_state,
                 initial_fps_cap,
                 config.speed_percent,
+                config.playback_mode,
                 eof_enabled,
+                first_frame,
             );
             PrimarySlot { desc, host, player }
         });
@@ -508,44 +517,62 @@ impl DaemonState {
         }
     }
 
-    fn maybe_sync_static_wallpaper(&mut self) {
-        if !self.config.sync_static_wallpaper || self.config.video_path.is_empty() {
-            return;
+    fn maybe_sync_static_wallpaper(&mut self) -> Option<FirstFrameRequest> {
+        Self::request_static_wallpaper(
+            &mut self.config, self.gpu.as_ref(), &mut self.last_static_synced,
+        )
+    }
+
+    fn request_static_wallpaper(
+        config: &mut AppConfig,
+        gpu: Option<&Arc<GpuContext>>,
+        last_synced: &mut String,
+    ) -> Option<FirstFrameRequest> {
+        if !config.sync_static_wallpaper || config.video_path.is_empty() {
+            if !last_synced.is_empty() {
+                crate::desktop::static_wall::cancel_pending_sync();
+                last_synced.clear();
+            }
+            return None;
         }
-        let active_offset_x = self.config.active_cover_offset_x();
-        let active_offset_y = self.config.active_cover_offset_y();
-        let clamped_dim = self.config.dim_percent.min(60);
+        let active_offset_x = config.active_cover_offset_x();
+        let active_offset_y = config.active_cover_offset_y();
+        let clamped_dim = config.dim_percent.min(60);
+        let dimensions = primary_monitor().map(|m| (m.width(), m.height()));
         let sig = format!(
-            "{}|{}|{}|{}|{}",
-            self.config.scale_mode.as_str(),
+            "{}|{}|{}|{}|{:?}|{}",
+            config.scale_mode.as_str(),
             active_offset_x,
             active_offset_y,
             clamped_dim,
-            self.config.video_path
+            dimensions,
+            config.video_path
         );
-        if !self.last_static_synced.eq_ignore_ascii_case(&sig) {
-            if self.config.original_static_wallpaper.is_empty() {
-                if let Some((orig_path, orig_pos)) = capture_original_wallpaper() {
-                    self.config.original_static_wallpaper = orig_path.clone();
-                    self.config.original_static_position = orig_pos;
-                    let _ = AppConfig::update_on_disk(|disk| {
-                        if disk.original_static_wallpaper.is_empty() {
-                            disk.original_static_wallpaper = orig_path.clone();
-                            disk.original_static_position = orig_pos;
-                        }
-                    });
-                }
-            }
-            self.last_static_synced = sig;
-            sync_first_frame_async(
-                self.config.video_path.clone(),
-                self.config.scale_mode,
-                active_offset_x,
-                active_offset_y,
-                clamped_dim,
-                self.gpu.clone(),
-            );
+        if last_synced.eq_ignore_ascii_case(&sig) {
+            return None;
         }
+        if config.original_static_wallpaper.is_empty() {
+            if let Some((orig_path, orig_pos)) = capture_original_wallpaper() {
+                config.original_static_wallpaper = orig_path.clone();
+                config.original_static_position = orig_pos;
+                let _ = AppConfig::update_on_disk(|disk| {
+                    if disk.original_static_wallpaper.is_empty() {
+                        disk.original_static_wallpaper = orig_path.clone();
+                        disk.original_static_position = orig_pos;
+                    }
+                });
+            }
+        }
+        let request = sync_first_frame_async(
+            config.video_path.clone(),
+            config.scale_mode,
+            active_offset_x,
+            active_offset_y,
+            clamped_dim,
+            gpu.cloned(),
+        )?;
+        *last_synced = sig;
+        Some(request)
     }
 
     fn live_usage_seconds(&self) -> u64 {

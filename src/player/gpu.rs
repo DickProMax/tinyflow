@@ -252,6 +252,13 @@ impl GpuContext {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn is_intel_adapter(&self) -> bool {
+        self.adapter3.as_ref()
+            .and_then(|adapter| unsafe { adapter.GetDesc1().ok() })
+            .is_some_and(|desc| desc.VendorId == 0x8086)
+    }
+
     pub fn is_hdr_display(&self) -> bool {
         self.is_hdr_display.load(Ordering::Relaxed)
     }
@@ -288,6 +295,30 @@ impl GpuContext {
     /// Returns true if the D3D11 device has been removed/reset (driver TDR, Modern Standby, dock swap).
     pub fn is_device_lost(&self) -> bool {
         unsafe { self.device.GetDeviceRemovedReason().is_err() }
+    }
+
+    /// Give queued preroll work a chance to complete before submitting another batch.
+    /// Older drivers may not expose a completion event. Continue decoding in that case.
+    pub(super) fn wait_for_preroll(&self, timeout_ms: u32) -> bool {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::Graphics::Dxgi::IDXGIDevice2;
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+        let Ok(device) = self.device.cast::<IDXGIDevice2>() else {
+            return false;
+        };
+        unsafe {
+            let Ok(done) = CreateEventW(None, false, false, None) else {
+                return false;
+            };
+            let queued = device.EnqueueSetEvent(done).is_ok();
+            if queued {
+                // A timeout still consumes part of the caller's total wait budget.
+                let _ = WaitForSingleObject(done, timeout_ms);
+            }
+            let _ = CloseHandle(done);
+            queued
+        }
     }
 
     /// Reclaims unreferenced DXGI/D3D11VA driver caches and trims process working set

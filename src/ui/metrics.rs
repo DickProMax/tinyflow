@@ -26,6 +26,7 @@ pub const NAV_W_COMPACT: f32 = 56.0;
 pub const NAV_COLLAPSE_BELOW: f32 = 720.0;
 pub const NAV_ITEM_H: f32 = 36.0;
 pub const CONTENT_MAX_W: f32 = 880.0;
+pub const WALLPAPERS_MAX_W: f32 = 1480.0;
 pub const PAGE_PAD_X: f32 = 24.0;
 pub const PAGE_PAD_TOP: f32 = 20.0;
 pub const SECTION_GAP: f32 = 26.0;

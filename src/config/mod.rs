@@ -10,7 +10,8 @@ pub use autostart::{
 pub use model::{
     format_hex_rgb, is_mp4_file, is_supported_video_file, parse_hex_rgb, AppConfig,
     BatteryPolicy, CustomThemeMode, CustomThemeSpec, ImportResolution, OcclusionMode,
-    PlaylistOrder, ScaleMode, UiLayout, UiThemeStyle, PLAYLIST_ON_BOOT, PLAYLIST_ON_VIDEO_END,
+    PlaybackMode, PlaybackSelection, PlaylistOrder, ScaleMode, UiLayout, UiThemeStyle,
+    PLAYLIST_ON_BOOT, PLAYLIST_ON_VIDEO_END,
 };
 pub use playlist::PlaylistScheduler;
 pub use store::atomic_replace_file;
@@ -28,6 +29,160 @@ mod tests {
     use super::store::config_backup_path;
     use super::trailer::{extract_trailer_to_file, TRAILER_FOOTER_LEN};
     use std::collections::HashSet;
+
+    #[test]
+    fn finishing_a_video_job_respects_newer_playback_choices() {
+        let paths = [std::env::current_exe().unwrap()];
+        let mut cfg = AppConfig::default();
+        let initial = cfg.playback_selection();
+        cfg.select_playback_mode(PlaybackMode::HighFidelity);
+        assert!(!cfg.finish_video_job(&paths, &initial, true));
+        assert_eq!(cfg.library, [paths[0].to_string_lossy()]);
+        let current = cfg.playback_selection();
+        cfg.manual_paused = true;
+        assert!(!cfg.finish_video_job(&paths, &current, true));
+        assert!(cfg.manual_paused);
+        cfg.manual_paused = false;
+        cfg.video_path = "new.mp4".to_string();
+        assert!(!cfg.finish_video_job(&paths, &current, true));
+        assert_eq!(cfg.video_path, "new.mp4");
+        let latest = cfg.playback_selection();
+        assert!(cfg.finish_video_job(&paths, &latest, true));
+        assert_eq!(cfg.video_path, paths[0].to_string_lossy());
+    }
+
+    #[test]
+    fn mode_defaults_keep_manual_limits_across_reloads_and_legacy_configs() {
+        let path = std::env::temp_dir().join(format!("tinyflow_modes_{}.ini", std::process::id()));
+        fs::write(&path, "fps_cap=24\nbattery_policy=fps60\n").unwrap();
+        let mut cfg = AppConfig::load_from_path(&path);
+        assert_eq!(cfg.playback_mode, PlaybackMode::Balanced);
+        assert_eq!((cfg.fps_cap, cfg.battery_policy), (24, BatteryPolicy::Fps60));
+
+        for (mode, fps, battery, target) in [
+            (PlaybackMode::LowUsage, 30, BatteryPolicy::Fps30, Some(ImportResolution::P1080)),
+            (PlaybackMode::HighFidelity, 0, BatteryPolicy::Native, None),
+            (PlaybackMode::Balanced, 60, BatteryPolicy::Fps30, Some(ImportResolution::P1440)),
+        ] {
+            cfg.select_playback_mode(mode);
+            assert_eq!((cfg.fps_cap, cfg.battery_policy), (fps, battery));
+            assert_eq!(cfg.suggested_resolution(), target);
+            cfg.fps_cap = 24;
+            cfg.battery_policy = BatteryPolicy::Fps60;
+            cfg.save_to_path(&path).unwrap();
+            cfg = AppConfig::load_from_path(&path);
+            assert_eq!(cfg.playback_mode, mode);
+            assert_eq!((cfg.fps_cap, cfg.battery_policy), (24, BatteryPolicy::Fps60));
+        }
+        cfg.battery_policy = BatteryPolicy::Pause;
+        cfg.select_playback_mode(PlaybackMode::HighFidelity);
+        assert_eq!(cfg.battery_policy, BatteryPolicy::Pause);
+        fs::remove_file(config_backup_path(&path)).unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn mode_selects_existing_copies_and_preserves_explicit_group_members() {
+        let dir = std::env::temp_dir().join(format!("tinyflow_variants_{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let source = dir.join(DEFAULT_WALLPAPER_FILENAME);
+        let copy = |preset| crate::player::transcode::family::compute_output_path(&source, preset);
+        let files = [source.clone(), copy(ImportResolution::Original), copy(ImportResolution::P1080)];
+        let [raw, full, hd] = files.each_ref().map(|p| p.to_string_lossy().into_owned());
+        let mut cfg = AppConfig { video_path: raw.clone(), ..Default::default() };
+        for file in &files {
+            fs::write(file, b"test").unwrap();
+            cfg.add_to_library(&file.to_string_lossy());
+        }
+        for (mode, path) in [
+            (PlaybackMode::LowUsage, &hd),
+            (PlaybackMode::Balanced, &full),
+            (PlaybackMode::HighFidelity, &raw),
+        ] {
+            cfg.select_playback_mode(mode);
+            assert_eq!(&cfg.video_path, path);
+            assert_eq!(cfg.manual_next_pool(), vec![path.clone()]);
+        }
+        cfg.create_group("test");
+        cfg.toggle_video_in_active_group(&raw);
+        cfg.select_playback_mode(PlaybackMode::LowUsage);
+        assert_eq!(cfg.video_path, raw);
+        fs::remove_file(&hd).unwrap();
+        assert_eq!(cfg.available_variant(hd), Some(full.clone()));
+        fs::remove_file(full).unwrap();
+        fs::remove_file(raw).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn adaptive_choices_survive_reload_and_do_not_cross_quality_modes() {
+        use PlaybackMode::{Balanced, HighFidelity, LowUsage};
+
+        let dir = std::env::temp_dir().join(format!("tinyflow_choices_{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let ini = dir.join("config.ini");
+        let source = dir.join("海浪=1.mp4");
+        let copy = dir.join("海浪=1_orig.mp4");
+        let raw = source.to_string_lossy().into_owned();
+        let full = copy.to_string_lossy().into_owned();
+        fs::write(&source, b"source").unwrap();
+        fs::write(&copy, b"copy").unwrap();
+        let mut cfg = AppConfig { video_path: raw.clone(), ..Default::default() };
+        cfg.add_to_library(&raw);
+        cfg.select_playback_mode(LowUsage);
+        let low = cfg.playback_selection();
+        cfg.select_playback_mode(Balanced);
+        assert!(!cfg.finish_adaptive_job(&raw, std::slice::from_ref(&copy), &low));
+        cfg.select_playback_mode(HighFidelity);
+        cfg.select_playback_mode(Balanced);
+        assert_eq!(cfg.video_path, raw);
+
+        let balanced = cfg.playback_selection();
+        assert!(cfg.finish_adaptive_job(&raw, std::slice::from_ref(&source), &balanced));
+        cfg.video_path.clear();
+        cfg.save_to_path(&ini).unwrap();
+        let mut cfg = AppConfig::load_from_path(&ini);
+        let cards = cfg.wallpaper_families();
+        assert_eq!(cards[0].active_path, raw);
+        assert!(cards[0].contains_path(&full));
+        assert_eq!(cfg.manual_next_pool(), std::slice::from_ref(&raw));
+        cfg.video_path = full.clone(); // explicit manual switch
+        assert_eq!(cfg.wallpaper_families()[0].active_path, full);
+        cfg.select_playback_mode(Balanced);
+        assert_eq!(cfg.video_path, raw);
+        cfg.select_playback_mode(LowUsage);
+        assert_eq!(cfg.video_path, full);
+        cfg.select_playback_mode(Balanced);
+        let balanced = cfg.playback_selection();
+        assert!(cfg.finish_adaptive_job(&raw, std::slice::from_ref(&copy), &balanced));
+        cfg.select_playback_mode(HighFidelity);
+        cfg.select_playback_mode(Balanced);
+        assert_eq!(cfg.video_path, full);
+
+        fs::remove_file(copy).unwrap();
+        assert_eq!(cfg.available_variant(full), Some(raw.clone()));
+        assert_eq!(cfg.prune_missing_library(), 1);
+        assert!(cfg.adaptive_choices.is_empty());
+        fs::remove_file(source).unwrap();
+        fs::remove_file(ini).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn removed_wallpaper_cannot_be_restored_by_an_adaptive_result() {
+        let mut cfg = AppConfig { video_path: "wall.mp4".into(), ..Default::default() };
+        cfg.add_to_library("wall.mp4");
+        cfg.remember_adaptive_choice(PlaybackMode::Balanced, "wall.mp4");
+        let initial = cfg.playback_selection();
+        let mut disk = cfg.clone();
+        let base = cfg.clone();
+        cfg.remove_from_library("wall.mp4");
+        cfg.merge_diff_onto(&base, &mut disk);
+        assert!(!disk.finish_adaptive_job("wall.mp4", &["wall_orig.mp4".into()], &initial));
+        assert!(disk.adaptive_choices.is_empty());
+        assert!(disk.library.is_empty());
+        assert!(disk.video_path.is_empty());
+    }
 
     #[test]
     fn named_video_groups_preserve_exact_check_order_and_cascade_removal() {

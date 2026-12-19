@@ -1,17 +1,58 @@
 use super::*;
 
+// One drop may include immediately available MP4s and files that need probing.
+#[derive(Default)]
+struct VideoBatch {
+    pending: Vec<String>,
+    ready_count: usize,
+    errors: Vec<String>,
+}
+
+impl VideoBatch {
+    fn single(path: String) -> Self {
+        Self { pending: vec![path], ..Self::default() }
+    }
+}
+
+fn video_error(path: &str, reason: &str) -> String {
+    let file = Path::new(path).file_name().and_then(|f| f.to_str()).unwrap_or(path);
+    format!("{file} · {reason}")
+}
+
 impl SettingsApp {
+    pub(super) fn video_job_busy(&self) -> bool {
+        self.jobs.optimizing || self.jobs.delete_rx.is_some()
+    }
+
+    pub(super) fn card_command_busy(&self, cmd: CardMenuCmd) -> bool {
+        self.video_job_busy() && matches!(
+            cmd,
+            CardMenuCmd::OptimizeAdaptive | CardMenuCmd::Compress(_)
+                | CardMenuCmd::CleanDerivedCopies | CardMenuCmd::DeleteFile
+        )
+    }
+
+    fn adaptive_label(&self) -> String {
+        let s = tr(self.lang);
+        let mode = match self.config.playback_mode {
+            PlaybackMode::LowUsage => s.opt_mode_low,
+            PlaybackMode::Balanced => s.opt_mode_balanced,
+            PlaybackMode::HighFidelity => s.opt_mode_fidelity,
+        };
+        format!("{} · {}", s.ctx_adaptive, mode)
+    }
+
     pub(super) fn open_card_context_menu(&mut self, path: String, anchor_x: f32, anchor_y: f32) {
         use crate::player::transcode::{
-            classify_copy_variant, existing_copy_for_preset, fold_library_families,
-            lower_compression_presets, probe_video_dimensions, CopyVariantKind,
+            classify_copy_variant, existing_copy_for_preset,
+            lower_compression_presets, CopyVariantKind,
         };
         let s = tr(self.lang);
         let mut items = Vec::new();
         let mut variant_paths: Vec<String> = Vec::new();
 
         let active_video = self.active_video_for_selected().to_string();
-        let families = fold_library_families(&self.config.library, &active_video);
+        let families = self.config.wallpaper_families();
         let family = families
             .into_iter()
             .find(|f| f.contains_path(&path));
@@ -38,6 +79,16 @@ impl SettingsApp {
                 (src, vec![path.clone()], Vec::new(), Some(path.clone()))
             };
 
+        // Refresh only this card at the point of interaction. Painting uses the
+        // same cached availability to choose the target without disk I/O.
+        for member in &family_members {
+            if Path::new(member).is_file() {
+                self.missing_paths.remove(member);
+            } else {
+                self.missing_paths.insert(member.clone());
+            }
+        }
+        let source_opt = source_opt.filter(|source| !self.missing_paths.contains(source));
         let push_variant_switch =
             |items: &mut Vec<CardMenuItem>,
              variant_paths: &mut Vec<String>,
@@ -64,9 +115,16 @@ impl SettingsApp {
             };
 
         let mut added_variant_section = false;
+        let mut loading = false;
         // 1. Original source option (if source exists in this family)
         if let Some(ref src_path) = source_opt {
-            let meta = self.get_copy_hover_meta(src_path);
+            let (meta, w, h) = match self.media.request(src_path) {
+                Some(details) => (details.label.as_str(), details.info.width, details.info.height),
+                None => {
+                    loading = true;
+                    ("", 0, 0)
+                }
+            };
             push_variant_switch(
                 &mut items,
                 &mut variant_paths,
@@ -74,6 +132,12 @@ impl SettingsApp {
                 src_path.clone(),
             );
             added_variant_section = true;
+            items.push(CardMenuItem {
+                label: self.adaptive_label(),
+                cmd: Some(CardMenuCmd::OptimizeAdaptive),
+                disabled: false,
+                danger: false,
+            });
 
             // 2. Derived performance presets: instant switch if copy already exists (in library or on disk),
             // or one-click Media Foundation transcode if not yet generated.
@@ -83,14 +147,13 @@ impl SettingsApp {
                 .and_then(|st| st.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if !stem_lower.ends_with("_orig") {
+            if !is_mp4_file(Path::new(src_path)) || !stem_lower.ends_with("_orig") {
                 presets_to_check.push((
                     ImportResolution::Original,
                     s.ctx_remaster_orig,
                     s.ctx_variant_orig,
                 ));
             }
-            let (w, h) = probe_video_dimensions(src_path).unwrap_or((0, 0));
             for preset in lower_compression_presets(w, h) {
                 match preset {
                     ImportResolution::P1440 => presets_to_check.push((preset, s.ctx_compress_2k, "2K")),
@@ -111,7 +174,7 @@ impl SettingsApp {
                         };
                         fam.members
                             .iter()
-                            .find(|(k, _)| *k == want)
+                            .find(|(k, p)| *k == want && !self.missing_paths.contains(p))
                             .map(|(_, p)| p.clone())
                     })
                     .or_else(|| {
@@ -119,17 +182,16 @@ impl SettingsApp {
                             .map(|p| p.to_string_lossy().to_string())
                     });
                 if let Some(copy_path) = existing {
-                    if !cleanable_copies
-                        .iter()
-                        .any(|c| c.eq_ignore_ascii_case(&copy_path))
-                    {
-                        cleanable_copies.push(copy_path.clone());
-                    }
-                    let meta = self.get_copy_hover_meta(&copy_path);
+                    // A matching filename on disk permits a manual switch.
+                    // Only registered family members qualify for cleanup.
+                    let Some(details) = self.media.request(&copy_path) else {
+                        loading = true;
+                        continue;
+                    };
                     push_variant_switch(
                         &mut items,
                         &mut variant_paths,
-                        format!("{} ({})", switch_tag, meta),
+                        format!("{} ({})", switch_tag, details.label),
                         copy_path,
                     );
                 } else {
@@ -144,15 +206,21 @@ impl SettingsApp {
         } else if let Some(ref fam) = family {
             // Only derived copies exist (source removed): still allow instant switching between them!
             for (kind, mpath) in &fam.members {
+                if self.missing_paths.contains(mpath) {
+                    continue;
+                }
                 let tag = match kind {
                     CopyVariantKind::OrigLowVram => s.ctx_variant_orig,
                     _ => kind.short_tag(),
                 };
-                let meta = self.get_copy_hover_meta(mpath);
+                let Some(details) = self.media.request(mpath) else {
+                    loading = true;
+                    continue;
+                };
                 push_variant_switch(
                     &mut items,
                     &mut variant_paths,
-                    format!("{} ({})", tag, meta),
+                    format!("{} ({})", tag, details.label),
                     mpath.clone(),
                 );
                 added_variant_section = true;
@@ -168,22 +236,22 @@ impl SettingsApp {
             });
         }
 
-        let target_apply_path = family
+        let target_path = family
             .as_ref()
-            .map(|f| f.active_path.clone())
-            .unwrap_or_else(|| path.clone());
-        let menu_primary_path = source_opt.unwrap_or_else(|| target_apply_path.clone());
+            .map(|f| self.card_selection(f).path.clone())
+            .unwrap_or(path);
+        let missing = self.missing_paths.contains(&target_path);
 
         items.push(CardMenuItem {
             label: s.ctx_apply_wall.to_string(),
             cmd: Some(CardMenuCmd::Apply),
-            disabled: false,
+            disabled: missing,
             danger: false,
         });
         items.push(CardMenuItem {
             label: s.ctx_reveal_file.to_string(),
             cmd: Some(CardMenuCmd::Reveal),
-            disabled: false,
+            disabled: missing,
             danger: false,
         });
         items.push(CardMenuItem {
@@ -192,6 +260,14 @@ impl SettingsApp {
             disabled: true,
             danger: false,
         });
+        // A moved source can still be listed. Keep one registered file.
+        cleanable_copies.retain(|copy| !self.missing_paths.contains(copy));
+        let surviving_fallback = surviving_fallback
+            .filter(|path| !self.missing_paths.contains(path))
+            .or_else(|| cleanable_copies.first().cloned());
+        if let Some(keep) = &surviving_fallback {
+            cleanable_copies.retain(|copy| !copy.eq_ignore_ascii_case(keep));
+        }
         if !cleanable_copies.is_empty() {
             items.push(CardMenuItem {
                 label: format!("{} ({})", s.ctx_clean_derived, cleanable_copies.len()),
@@ -209,14 +285,25 @@ impl SettingsApp {
         items.push(CardMenuItem {
             label: s.ctx_delete_file.to_string(),
             cmd: Some(CardMenuCmd::DeleteFile),
-            disabled: false,
+            disabled: missing,
             danger: true,
         });
 
+        // Don't shift a destructive command under the pointer as variants arrive.
+        if loading {
+            items.clear();
+            items.push(CardMenuItem {
+                label: s.loading_file_info.into(),
+                cmd: None,
+                disabled: true,
+                danger: false,
+            });
+        }
         self.overlays.active_info = None;
         self.overlays.card_menu = Some(CardContextMenu {
-            path: menu_primary_path,
-            apply_path: target_apply_path,
+            loading,
+            source_path: source_opt,
+            target_path,
             variant_paths,
             family_members,
             cleanable_copies,
@@ -226,6 +313,9 @@ impl SettingsApp {
             rect: rect(0.0, 0.0, 0.0, 0.0),
             items,
             confirm_cmd: None,
+            selected: None,
+            scroll_y: 0.0,
+            max_scroll: 0.0,
         });
         self.request_repaint();
     }
@@ -248,8 +338,9 @@ impl SettingsApp {
         ];
         self.overlays.active_info = None;
         self.overlays.card_menu = Some(CardContextMenu {
-            path: String::new(),
-            apply_path: String::new(),
+            loading: false,
+            source_path: None,
+            target_path: String::new(),
             variant_paths: Vec::new(),
             family_members: Vec::new(),
             cleanable_copies: Vec::new(),
@@ -259,11 +350,20 @@ impl SettingsApp {
             rect: rect(0.0, 0.0, 0.0, 0.0),
             items,
             confirm_cmd: None,
+            selected: None,
+            scroll_y: 0.0,
+            max_scroll: 0.0,
         });
         self.request_repaint();
     }
 
     pub(super) fn handle_card_menu_cmd(&mut self, cmd: CardMenuCmd) {
+        // A drop can start a background job while the menu is already open.
+        if self.card_command_busy(cmd) {
+            self.overlays.card_menu = None;
+            self.show_error(tr(self.lang).toast_video_busy);
+            return;
+        }
         if matches!(
             cmd,
             CardMenuCmd::DeleteFile | CardMenuCmd::DeleteGroup | CardMenuCmd::CleanDerivedCopies
@@ -284,36 +384,53 @@ impl SettingsApp {
         let Some(menu) = self.overlays.card_menu.take() else {
             return;
         };
-        let path = menu.path;
+        let path = menu.target_path;
         let s = tr(self.lang);
 
+        if matches!(cmd, CardMenuCmd::Reveal | CardMenuCmd::DeleteFile)
+            && !Path::new(&path).is_file()
+        {
+            self.refresh_missing_paths();
+            self.show_error(s.toast_missing_file);
+            return;
+        }
         match cmd {
-            CardMenuCmd::Compress(preset) => {
-                self.start_mp4_convert_batch(vec![path], preset, true, false);
+            CardMenuCmd::OptimizeAdaptive | CardMenuCmd::Compress(_) => {
+                let Some(source) = menu.source_path.filter(|p| Path::new(p).is_file()) else {
+                    self.refresh_missing_paths();
+                    self.show_error(s.toast_missing_file);
+                    return;
+                };
+                let kind = match cmd {
+                    CardMenuCmd::Compress(preset) => VideoJob::Export(preset),
+                    _ => VideoJob::Adaptive,
+                };
+                self.start_video_job(VideoBatch::single(source), kind, true);
             }
             CardMenuCmd::ApplyVariant(idx) => {
                 if let Some(target) = menu.variant_paths.get(idx).cloned() {
-                    self.config.add_to_library(&target);
-                    self.thumbs.request(&target);
                     self.apply_video_to_target(target);
                 }
             }
             CardMenuCmd::Apply => {
-                let target = if menu.apply_path.is_empty() {
-                    path
-                } else {
-                    menu.apply_path
-                };
-                self.apply_video_to_target(target);
+                self.apply_family_video(path);
             }
             CardMenuCmd::Reveal => {
-                let _ = std::process::Command::new("explorer.exe")
+                if let Err(err) = std::process::Command::new("explorer.exe")
                     .arg(format!("/select,{}", path))
-                    .spawn();
+                    .spawn()
+                {
+                    self.show_error(err.to_string());
+                }
                 self.request_repaint();
             }
             CardMenuCmd::CleanDerivedCopies => {
-                self.clean_derived_copies_async(menu.cleanable_copies, menu.surviving_fallback);
+                let Some(keep) = menu.surviving_fallback.filter(|path| Path::new(path).is_file()) else {
+                    self.refresh_missing_paths();
+                    self.show_error(s.toast_missing_file);
+                    return;
+                };
+                self.recycle_wallpapers(menu.cleanable_copies, Some(keep));
             }
             CardMenuCmd::RemoveFromLibrary => {
                 let members = if menu.family_members.is_empty() {
@@ -323,7 +440,7 @@ impl SettingsApp {
                 };
                 for m in &members {
                     self.config.remove_from_library(m);
-                    self.copy_meta.remove(&m.to_ascii_lowercase());
+                    self.media.invalidate(m);
                     self.missing_paths.retain(|x| !x.eq_ignore_ascii_case(m));
                 }
                 self.renderer
@@ -332,7 +449,7 @@ impl SettingsApp {
                 self.save_and_reload(s.toast_saved);
             }
             CardMenuCmd::DeleteFile => {
-                self.delete_wallpaper_file_async(path);
+                self.recycle_wallpapers(vec![path], None);
             }
             CardMenuCmd::ClearGroup => {
                 let _ = self.execute_action(Action::ClearActiveGroup);
@@ -343,136 +460,55 @@ impl SettingsApp {
         }
     }
 
-    /// Moves all cleanable derived copies of a wallpaper family to the Windows Recycle Bin while
-    /// preserving the surviving playable source/variant (automatically switching playback if needed).
-    pub(super) fn clean_derived_copies_async(
-        &mut self,
-        copies: Vec<String>,
-        surviving_fallback: Option<String>,
-    ) {
-        if copies.is_empty() {
+    fn recycle_wallpapers(&mut self, paths: Vec<String>, keep: Option<String>) {
+        if paths.is_empty() {
             return;
         }
-        let s = tr(self.lang);
-        let preserved_offset = surviving_fallback
-            .as_deref()
-            .map(|surv| self.config.cover_offset_for(surv))
-            .unwrap_or(50);
-        let active_was_cleaned = copies
-            .iter()
-            .any(|c| self.config.video_path.eq_ignore_ascii_case(c));
-        for c in &copies {
-            self.config.remove_from_library(c);
-            self.copy_meta.remove(&c.to_ascii_lowercase());
-            self.missing_paths.retain(|x| !x.eq_ignore_ascii_case(c));
+        let mut result = RecycleResult {
+            cleanup: keep.is_some(),
+            ..RecycleResult::default()
+        };
+        // Release the decoder's file handle without removing any library or group entries.
+        let active = self.config.video_path.clone();
+        if paths.iter().any(|p| p.eq_ignore_ascii_case(&active)) {
+            let fallback = keep.unwrap_or_else(|| {
+                let mut remaining = self.config.clone();
+                remaining.remove_from_library(&active);
+                crate::player::transcode::preferred_sibling(&remaining, &active)
+                    .unwrap_or(remaining.video_path)
+            });
+            result.playback_switch = Some((active, fallback.clone()));
+            self.config.video_path = fallback;
         }
-        if let Some(ref surv) = surviving_fallback {
-            if preserved_offset != 50 {
-                self.config.set_cover_offset_for(surv, preserved_offset);
-            }
+        if !self.save_ui_config() {
+            return;
         }
-        if active_was_cleaned {
-            self.config.video_path = surviving_fallback
-                .or_else(|| self.config.library.first().cloned())
-                .unwrap_or_default();
-        }
-        self.save_ui_config();
-        self.renderer
-            .prune_thumbnails(&self.config.library, BRAND_ICON_KEY);
-        self.thumbs.prune(&self.config.library);
-        self.overlays.toast = Some(s.toast_cleaned_derived.to_string());
-        self.request_repaint();
-
         let (tx, rx) = mpsc::channel();
         self.jobs.delete_rx = Some(rx);
+        self.request_repaint();
         let hwnd_raw = self.hwnd.0 as isize;
         std::thread::spawn(move || {
-            let _ = ipc::send_command("RELOAD");
-            let mut all_ok = true;
-            let mut last_err = String::new();
-            for copy_path in copies {
-                if !Path::new(&copy_path).exists() {
-                    continue;
-                }
-                let mut ok = false;
+            if result.playback_switch.is_some() {
+                let _ = ipc::send_command("RELOAD");
+            }
+            for path in paths {
+                let mut recycled = false;
                 for attempt in 0..6 {
                     if attempt > 0 {
                         std::thread::sleep(std::time::Duration::from_millis(120));
                     }
-                    match move_file_to_recycle_bin(&copy_path) {
-                        Ok(()) => {
-                            ok = true;
-                            break;
-                        }
-                        Err(e) => last_err = e,
-                    }
-                }
-                if !ok {
-                    all_ok = false;
-                }
-            }
-            let _ = tx.send(if all_ok {
-                Ok(String::new())
-            } else {
-                Err(last_err)
-            });
-            unsafe {
-                let _ = PostMessageW(
-                    HWND(hwnd_raw as *mut _),
-                    WM_DELETE_DONE,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
-            }
-        });
-    }
-
-    pub(super) fn delete_wallpaper_file_async(&mut self, path: String) {
-        // Detach from library, groups, and active playback immediately so the daemon releases
-        // its Media Foundation file lock before we move the file to the Windows Recycle Bin.
-        self.config.remove_from_library(&path);
-        self.copy_meta.remove(&path.to_ascii_lowercase());
-        self.missing_paths.retain(|m| !m.eq_ignore_ascii_case(&path));
-        if self
-            .overlays.oversize_prompt
-            .as_ref()
-            .is_some_and(|pr| pr.path.eq_ignore_ascii_case(&path))
-        {
-            self.overlays.oversize_prompt = None;
-        }
-        let fallback = self.config.library.first().cloned().unwrap_or_default();
-        if self.config.video_path.eq_ignore_ascii_case(&path) {
-            self.config.video_path = fallback;
-        }
-        self.save_ui_config();
-        self.renderer
-            .prune_thumbnails(&self.config.library, BRAND_ICON_KEY);
-        self.thumbs.prune(&self.config.library);
-        self.request_repaint();
-
-        let (tx, rx) = mpsc::channel();
-        self.jobs.delete_rx = Some(rx);
-        let hwnd_raw = self.hwnd.0 as isize;
-        std::thread::spawn(move || {
-            // Ask daemon to reload first so it drops any open handle on `path`.
-            let _ = ipc::send_command("RELOAD");
-            let mut last_err = String::new();
-            let mut ok = false;
-            for attempt in 0..6 {
-                if attempt > 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(120));
-                }
-                match move_file_to_recycle_bin(&path) {
-                    Ok(()) => {
-                        ok = true;
+                    if move_file_to_recycle_bin(&path).is_ok() {
+                        recycled = true;
                         break;
                     }
-                    Err(e) => {
-                        last_err = e;
-                    }
+                }
+                if recycled {
+                    result.removed.push(path);
+                } else {
+                    result.failed.push(path);
                 }
             }
-            let _ = tx.send(if ok { Ok(path) } else { Err(last_err) });
+            let _ = tx.send(result);
             unsafe {
                 let _ = PostMessageW(
                     HWND(hwnd_raw as *mut _),
@@ -484,26 +520,104 @@ impl SettingsApp {
         });
     }
 
-    pub(super) fn save_ui_config(&mut self) {
-        let _ = self.config.save_diff_from(&mut self.last_saved_config);
+    pub(super) fn handle_delete_done(&mut self) {
+        let Some(rx) = self.jobs.delete_rx.as_ref() else { return };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.jobs.delete_rx = None;
+                self.show_error(tr(self.lang).toast_file_delete_failed);
+                return;
+            }
+        };
+        self.jobs.delete_rx = None;
+        // A tray action or another edit may have changed the selection while the shell was busy.
+        let saved = AppConfig::update_on_disk(|disk| result.apply_to(disk));
+        match saved {
+            Ok(disk) => self.adopt_job_config(disk),
+            Err(err) => {
+                self.refresh_missing_paths();
+                self.report_save_error(err);
+                return;
+            }
+        }
+        for path in &result.removed {
+            self.media.invalidate(path);
+            self.missing_paths.retain(|p| !p.eq_ignore_ascii_case(path));
+            if self.overlays.oversize_prompt.as_ref().is_some_and(|p| p.path.eq_ignore_ascii_case(path)) {
+                self.overlays.oversize_prompt = None;
+            }
+        }
+        self.renderer.prune_thumbnails(&self.config.library, BRAND_ICON_KEY);
+        self.thumbs.prune(&self.config.library);
+        self.send_ipc_async_and_refresh("RELOAD", false);
+        let s = tr(self.lang);
+        if let Some(path) = result.failed.first() {
+            self.show_error(video_error(path, s.toast_file_delete_failed));
+        } else {
+            self.show_toast(if result.cleanup { s.toast_cleaned_derived } else { s.toast_file_deleted });
+        }
     }
 
-    pub(super) fn save_and_reload(&mut self, toast_msg: &str) {
-        self.save_ui_config();
-        self.overlays.toast = Some(if self.telemetry.is_some() {
-            toast_msg.to_string()
+    fn adopt_job_config(&mut self, disk: AppConfig) {
+        // A file job may finish while a slider or color value is still being edited.
+        let mut current = disk.clone();
+        self.config.merge_diff_onto(&self.last_saved_config, &mut current);
+        self.last_saved_config = disk;
+        self.config = current;
+    }
+
+    fn report_save_error(&mut self, err: std::io::Error) {
+        self.show_error(format!("{} · {err}", tr(self.lang).toast_save_failed));
+    }
+
+    pub(super) fn save_ui_config(&mut self) -> bool {
+        if let Err(err) = self.config.save_diff_from(&mut self.last_saved_config) {
+            // A failed diff must not be retried by an unrelated edit or
+            // trigger a reload, wallpaper change or file deletion.
+            let library_changed = self.config.library != self.last_saved_config.library;
+            let autostart_changed = self.config.autostart != self.last_saved_config.autostart;
+            if self.config.active_group != self.last_saved_config.active_group {
+                self.editing_group = false;
+            }
+            self.config.clone_from(&self.last_saved_config);
+            if autostart_changed {
+                // Windows stores this independently of config.ini.
+                self.config.autostart = crate::config::is_autostart_enabled();
+            }
+            if library_changed {
+                self.refresh_missing_paths();
+            }
+            self.anims.toggles.clear();
+            let lang = self.config.language.resolve();
+            if self.lang != lang {
+                self.lang = lang;
+                self.renderer.set_language(lang);
+            }
+            self.apply_theme_live();
+            self.report_save_error(err);
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn save_and_reload(&mut self, toast_msg: &str) -> bool {
+        if !self.save_ui_config() {
+            return false;
+        }
+        self.reload_after_save(toast_msg);
+        true
+    }
+
+    fn reload_after_save(&mut self, toast_msg: &str) {
+        self.show_toast(if self.telemetry.is_some() {
+            toast_msg
         } else {
-            tr(self.lang).toast_saved_offline.to_string()
+            tr(self.lang).toast_saved_offline
         });
         self.send_ipc_async_and_refresh("RELOAD", false);
         self.request_repaint();
-    }
-
-    /// Launches the background `tinyflow.exe` wallpaper daemon asynchronously so the UI thread
-    /// never blocks or sleeps waiting for startup.
-    pub(super) fn ensure_daemon_running(&mut self) -> bool {
-        self.send_ipc_async_and_refresh("RELOAD", true);
-        true
     }
 
     pub(super) fn apply_language(&mut self, setting: LanguageSetting) {
@@ -517,72 +631,99 @@ impl SettingsApp {
         self.save_and_reload(msg);
     }
 
+    fn check_imported_wallpaper(&mut self) {
+        self.overlays.oversize_prompt = None;
+        if self.jobs.close_after_work {
+            return;
+        }
+        if let Some(preset) = self.config.suggested_resolution() {
+            self.media.check_import(&self.config.video_path, preset, self.config.playback_mode);
+        }
+    }
+
+    fn refresh_imported_path(&mut self, path: &str) {
+        let key = path.to_ascii_lowercase();
+        self.thumbs.invalidate(&key);
+        self.renderer.evict_thumbnail(&key);
+        self.media.invalidate(path);
+        self.missing_paths.retain(|m| !m.eq_ignore_ascii_case(path));
+    }
+
+    pub(super) fn handle_media_ready(&mut self) {
+        if let Some(prompt) = self.media.collect() {
+            if prompt.applies_to(&self.config) && !self.editing_group {
+                self.overlays.oversize_prompt = Some(prompt);
+            }
+        }
+        if let Some(menu) = self.overlays.card_menu.as_ref().filter(|menu| menu.loading) {
+            self.open_card_context_menu(menu.target_path.clone(), menu.anchor_x, menu.anchor_y);
+        }
+        self.request_repaint();
+    }
+
     pub(super) fn import_paths(&mut self, paths: Vec<String>) {
         let mut ready_mp4s = Vec::new();
-        let mut to_convert = Vec::new();
+        let mut batch = VideoBatch::default();
+        let s = tr(self.lang);
         for p in paths {
             if !is_supported_video_file(Path::new(&p)) {
-                continue;
-            }
-            if crate::player::transcode::needs_mp4_conversion(&p) {
-                to_convert.push(p);
-            } else {
-                self.missing_paths.retain(|m| !m.eq_ignore_ascii_case(&p));
-                self.config.add_to_library(&p);
-                self.thumbs.request(&p);
+                batch.errors.push(video_error(&p, s.toast_unsupported));
+            } else if !Path::new(&p).is_file() {
+                batch.errors.push(video_error(&p, s.toast_missing_file));
+            } else if is_mp4_file(Path::new(&p)) {
                 ready_mp4s.push(p);
+            } else {
+                batch.pending.push(p);
             }
+        }
+        // Reject a busy mixed drop as a unit, before applying any MP4.
+        if self.jobs.delete_rx.is_some() || (self.jobs.optimizing && !batch.pending.is_empty()) {
+            self.show_error(s.toast_video_busy);
+            return;
+        }
+        batch.ready_count = ready_mp4s.len();
+        for path in &ready_mp4s {
+            self.refresh_imported_path(path);
+            self.config.add_to_library(path);
         }
         self.renderer
             .prune_thumbnails(&self.config.library, BRAND_ICON_KEY);
         self.thumbs.prune(&self.config.library);
-        if ready_mp4s.is_empty() && to_convert.is_empty() {
-            self.overlays.toast = Some(tr(self.lang).toast_unsupported.to_string());
-            self.request_repaint();
-            return;
-        }
 
         let in_group_edit = self.editing_group && !self.config.active_group.is_empty();
         if !ready_mp4s.is_empty() {
-            // Only prompt to create a compressed copy when the loaded MP4 is oversized enough to
-            // risk high GPU/RAM usage and compressing at the target cap (default 2K) gives a real benefit.
-            let check_preset = if self.config.import_resolution == ImportResolution::Original {
-                ImportResolution::P1440
-            } else {
-                self.config.import_resolution
-            };
-            let prompt_candidate = ready_mp4s.iter().find_map(|p| {
-                if crate::player::transcode::existing_copy_for_preset(Path::new(p), check_preset)
-                    .is_some()
-                {
-                    return None;
-                }
-                crate::player::transcode::inspect_mp4_oversize(p, check_preset)
-                    .map(|info| OversizePrompt {
-                        path: p.clone(),
-                        info,
-                    })
-            });
             if in_group_edit {
                 let msg = tr(self.lang).toast_saved;
-                self.save_and_reload(msg);
+                if !self.save_and_reload(msg) {
+                    return;
+                }
             } else if let Some(first) = ready_mp4s.first().cloned() {
-                self.apply_video_to_target(first);
+                if !self.apply_video_to_target(first) {
+                    return;
+                }
+                self.check_imported_wallpaper();
             }
-            self.overlays.oversize_prompt = prompt_candidate;
             self.request_repaint();
         }
 
-        if !to_convert.is_empty() {
-            // Any imported non-MP4 format always converts at Original resolution by default
-            // (and does NOT count as a compressed copy).
+        if batch.pending.is_empty() {
+            self.report_video_errors(batch.ready_count, &batch.errors);
+        } else {
+            // Probe source playback in the existing background job before considering conversion.
             let apply_first = ready_mp4s.is_empty() && !in_group_edit;
-            self.start_mp4_convert_batch(
-                to_convert,
-                ImportResolution::Original,
-                apply_first,
-                true,
-            );
+            self.start_video_job(batch, VideoJob::Import, apply_first);
+        }
+    }
+
+    fn report_video_errors(&mut self, success: usize, errors: &[String]) {
+        let Some(first) = errors.first() else { return };
+        if success == 0 && errors.len() == 1 {
+            self.show_error(first.as_str());
+        } else {
+            let summary = tr(self.lang).toast_import_partial
+                .replace("{ok}", &success.to_string())
+                .replace("{failed}", &errors.len().to_string());
+            self.show_error(format!("{summary} · {first}"));
         }
     }
 
@@ -595,55 +736,57 @@ impl SettingsApp {
         }
     }
 
-    pub(super) fn apply_video_to_target(&mut self, path: String) {
+    fn apply_family_video(&mut self, path: String) {
+        if let Some(available) = self.config.available_variant(path.clone()) {
+            self.apply_video_to_target(available);
+        } else {
+            self.missing_paths.insert(path);
+            self.show_error(tr(self.lang).toast_missing_file);
+        }
+    }
+
+    pub(super) fn apply_video_to_target(&mut self, path: String) -> bool {
         if !Path::new(&path).exists() {
             self.missing_paths.insert(path);
-            self.overlays.toast = Some(tr(self.lang).toast_missing_file.to_string());
-            self.request_repaint();
-            return;
+            self.show_error(tr(self.lang).toast_missing_file);
+            return false;
         }
-        // Keep the live playback engine strictly MP4-focused: convert any legacy non-MP4 entry
-        // at Original resolution first.
-        if !is_mp4_file(Path::new(&path)) {
-            self.start_mp4_convert_batch(vec![path], ImportResolution::Original, true, true);
-            return;
+        // A source selected from the library already passed the import probe.
+        self.config.add_to_library(&path);
+        self.config.manual_paused = false;
+        self.config.video_path = path;
+        if !self.save_ui_config() {
+            return false;
         }
         if self
             .overlays.oversize_prompt
             .as_ref()
-            .is_some_and(|pr| !pr.path.eq_ignore_ascii_case(&path))
+            .is_some_and(|pr| !pr.path.eq_ignore_ascii_case(&self.config.video_path))
         {
             self.overlays.oversize_prompt = None;
         }
-        self.missing_paths.remove(&path);
-        self.config.add_to_library(&path);
-        self.thumbs.request(&path);
-        self.config.manual_paused = false;
-        self.config.video_path = path;
-        self.save_ui_config();
+        self.missing_paths.remove(&self.config.video_path);
+        self.notify_video_applied();
+        true
+    }
+
+    fn notify_video_applied(&mut self) {
         if self.telemetry.is_some() {
-            self.overlays.toast = Some(tr(self.lang).toast_saved.to_string());
+            self.show_toast(tr(self.lang).toast_saved);
             self.send_ipc_async_and_refresh("RELOAD", false);
         } else {
-            self.overlays.toast = Some(tr(self.lang).toast_engine_started.to_string());
             self.send_ipc_async_and_refresh("RELOAD", true);
         }
         self.request_repaint();
     }
 
-    pub(super) fn start_mp4_convert_batch(
-        &mut self,
-        paths: Vec<String>,
-        preset: ImportResolution,
-        apply_first: bool,
-        was_import: bool,
-    ) {
+    fn start_video_job(&mut self, batch: VideoBatch, kind: VideoJob, apply_first: bool) {
+        let VideoBatch { pending: paths, ready_count, mut errors } = batch;
         if paths.is_empty() {
             return;
         }
-        if self.jobs.optimizing {
-            self.overlays.toast = Some(tr(self.lang).toast_converting_mp4.to_string());
-            self.request_repaint();
+        if self.video_job_busy() {
+            self.show_error(tr(self.lang).toast_video_busy);
             return;
         }
 
@@ -651,6 +794,11 @@ impl SettingsApp {
         let mut reused = Vec::new();
         let mut pending = Vec::new();
         for p in paths {
+            // Imports and adaptive jobs evaluate the source before deciding whether to reuse a copy.
+            let VideoJob::Export(preset) = kind else {
+                pending.push(p);
+                continue;
+            };
             if let Some(existing) =
                 crate::player::transcode::existing_copy_for_preset(Path::new(&p), preset)
             {
@@ -666,7 +814,6 @@ impl SettingsApp {
                 self.missing_paths
                     .retain(|m| !m.eq_ignore_ascii_case(&ex_str));
                 self.config.add_to_library(&ex_str);
-                self.thumbs.request(&ex_str);
                 if first_reused.is_none() {
                     first_reused = Some(ex_str);
                 }
@@ -675,9 +822,10 @@ impl SettingsApp {
                 let msg = tr(self.lang).toast_copy_exists;
                 if apply_first {
                     if let Some(first) = first_reused {
-                        self.apply_video_to_target(first);
-                        self.overlays.toast = Some(msg.to_string());
-                        self.request_repaint();
+                        if self.apply_video_to_target(first) {
+                            self.show_toast(msg);
+                            self.request_repaint();
+                        }
                     }
                 } else {
                     self.save_and_reload(msg);
@@ -688,87 +836,108 @@ impl SettingsApp {
         let paths = pending;
         let (tx, rx) = mpsc::channel();
         let progress = crate::player::transcode::TranscodeProgress::new(paths.len() as u32);
-        let first_name = paths
-            .first()
-            .and_then(|p| Path::new(p).file_name())
-            .and_then(|n| n.to_str())
-            .unwrap_or("video")
-            .to_string();
-        let tag = preset.file_tag().to_ascii_uppercase();
+        // Keep the index at the front so a long filename cannot hide batch progress.
+        let labels = paths
+            .iter()
+            .enumerate()
+            .map(|(idx, path)| {
+                let name = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
+                let label = match kind {
+                    VideoJob::Import => name.to_owned(),
+                    VideoJob::Export(preset) => {
+                        format!("{name} → {} MP4", preset.file_tag().to_ascii_uppercase())
+                    }
+                    VideoJob::Adaptive => format!("{} · {name}", self.adaptive_label()),
+                };
+                if paths.len() > 1 {
+                    format!("{}/{} · {label}", idx + 1, paths.len())
+                } else {
+                    label
+                }
+            })
+            .collect();
+        let s = tr(self.lang);
+        let toast = match kind {
+            VideoJob::Import => (self.config.transcode_bitrate_percent > 0)
+                .then(|| s.toast_converting_mp4.to_string()),
+            VideoJob::Export(preset) => {
+                let tag = preset.file_tag().to_ascii_uppercase();
+                Some(format!("{} ({})", s.toast_optimizing, tag))
+            }
+            VideoJob::Adaptive => None,
+        };
         self.jobs.optimize_rx = Some(rx);
         self.jobs.optimize_progress = Some(Arc::clone(&progress));
-        self.jobs.optimize_label = format!("{} → {} MP4", first_name, tag);
+        self.jobs.optimize_labels = labels;
         self.jobs.wave_phase = 0.0;
         self.jobs.optimizing = true;
         unsafe {
             let _ = SetTimer(self.hwnd, TIMER_WAVE_ANIM, 50, None);
         }
-        let s = tr(self.lang);
-        self.overlays.toast = Some(if was_import {
-            format!("{} ({})", s.toast_converting_mp4, tag)
-        } else {
-            format!("{} ({})", s.toast_optimizing, tag)
-        });
+        if let Some(message) = toast {
+            self.show_toast(message);
+        }
         self.request_repaint();
 
-        // Apply Cover-mode viewport crop ONLY when the user explicitly opted into
-        // `transcode_crop_to_cover` (default false) while Cover scaling is active.
-        let cover_monitor = if self.config.transcode_crop_to_cover
-            && self.config.scale_mode == ScaleMode::Cover
-        {
-            self.telemetry
+        let jobs = if kind == VideoJob::Adaptive {
+            paths.into_iter().map(|path| (path, Default::default())).collect()
+        } else {
+            let display = self.telemetry
                 .as_ref()
                 .and_then(|t| t.primary.as_ref())
                 .filter(|m| m.width > 1 && m.height > 1)
-                .map(|m| (m.width as u32, m.height as u32))
-                .or_else(|| {
-                    crate::desktop::primary_monitor()
-                        .map(|m| (m.width().max(2) as u32, m.height().max(2) as u32))
-                })
-        } else {
-            None
+                .map(|m| (m.width as u32, m.height as u32));
+            crate::player::transcode::TranscodeOptions::for_batch(&self.config, paths, display)
         };
-        let bitrate_percent = self.config.transcode_bitrate_percent;
-        let jobs: Vec<(String, crate::player::transcode::TranscodeOptions)> = paths
-            .into_iter()
-            .map(|p| {
-                let crop = cover_monitor.map(|(mw, mh)| {
-                    crate::player::transcode::TranscodeCropSpec {
-                        monitor_w: mw,
-                        monitor_h: mh,
-                        cover_offset_x: self.config.cover_offset_for(&p),
-                        cover_offset_y: self.config.cover_offset_y_for(&p),
-                    }
-                });
-                let opts = crate::player::transcode::TranscodeOptions {
-                    crop,
-                    bitrate_percent,
-                };
-                (p, opts)
-            })
-            .collect();
-
+        let initial_mode = self.config.playback_mode;
+        let initial_selection = self.config.playback_selection();
+        let prefer_igpu = self.config.prefer_igpu;
         let hwnd_raw = self.hwnd.0 as isize;
         std::thread::spawn(move || {
+            let results = match kind {
+                VideoJob::Import => {
+                    crate::player::transcode::import_videos(&jobs, prefer_igpu, None, Some(&progress))
+                }
+                VideoJob::Adaptive => jobs.iter()
+                    .map(|(path, _)| {
+                        crate::player::transcode::optimize_adaptive(
+                            path, initial_mode, prefer_igpu, Some(&progress),
+                        )
+                    })
+                    .collect(),
+                VideoJob::Export(preset) => jobs.iter()
+                    .enumerate()
+                    .map(|(idx, (path, opts))| {
+                        crate::player::transcode::transcode_to_mp4_with_options(
+                            path,
+                            preset,
+                            *opts,
+                            Some(&progress),
+                            idx as u32,
+                        )
+                    })
+                    .collect(),
+            };
             let mut converted = Vec::new();
-            let mut errors = Vec::new();
-            for (idx, (p, opts)) in jobs.iter().enumerate() {
-                match crate::player::transcode::transcode_to_mp4_with_options(
-                    p,
-                    preset,
-                    *opts,
-                    Some(&progress),
-                    idx as u32,
-                ) {
+            for ((path, _), result) in jobs.iter().zip(results) {
+                match result {
                     Ok(out) => converted.push(out),
-                    Err(e) => errors.push(e),
+                    Err(e) => errors.push(video_error(path, &e)),
                 }
             }
+            let adaptive_source = if kind == VideoJob::Adaptive {
+                jobs.into_iter().next().map(|(path, _)| path)
+            } else {
+                None
+            };
             let _ = tx.send(TranscodeJobResult {
+                ready_count,
+                adaptive_source,
                 converted,
                 errors,
                 apply_first,
-                was_import,
+                initial_selection,
+                kind,
             });
             unsafe {
                 let _ = PostMessageW(
@@ -784,7 +953,7 @@ impl SettingsApp {
     pub(super) fn handle_optimize_done(&mut self) {
         self.jobs.optimizing = false;
         self.jobs.optimize_progress = None;
-        self.jobs.optimize_label.clear();
+        self.jobs.optimize_labels.clear();
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_WAVE_ANIM);
         }
@@ -792,76 +961,58 @@ impl SettingsApp {
             return;
         };
         if let Ok(job) = rx.try_recv() {
-            let mut first_out: Option<String> = None;
-            for out_path in job.converted {
-                let out_str = out_path.to_string_lossy().to_string();
-                self.copy_meta.remove(&out_str.to_ascii_lowercase());
-                self.missing_paths
-                    .retain(|m| !m.eq_ignore_ascii_case(&out_str));
-                self.config.add_to_library(&out_str);
-                self.thumbs.request(&out_str);
-                if first_out.is_none() {
-                    first_out = Some(out_str);
+            if let Some(first) = job.converted.first() {
+                let mut current = false;
+                let result = AppConfig::update_on_disk(|disk| {
+                    if let Some(source) = &job.adaptive_source {
+                        current = disk.finish_adaptive_job(source, &job.converted, &job.initial_selection);
+                        return;
+                    }
+                    if job.kind == VideoJob::Export(ImportResolution::Original) {
+                        disk.forget_adaptive_choices(first);
+                    }
+                    current = disk.finish_video_job(
+                        &job.converted, &job.initial_selection, job.apply_first,
+                    );
+                });
+                match result {
+                    Ok(config) => self.adopt_job_config(config),
+                    Err(err) => {
+                        self.report_save_error(err);
+                        return;
+                    }
                 }
-            }
-            if let Some(first) = first_out {
+                for path in &job.converted {
+                    self.refresh_imported_path(&path.to_string_lossy());
+                }
                 let s = tr(self.lang);
-                let ok_msg = if job.was_import {
-                    s.toast_converted_ok
-                } else {
-                    s.toast_optimized_ok
-                };
-                // If an imported non-MP4 was just converted at Original resolution and is oversized
-                // (e.g., 4K > 2K or >= 120 MB), gently prompt whether to also create a 2K copy.
-                let prompt_after = if job.was_import {
-                    let cap_preset = if self.config.import_resolution == ImportResolution::Original {
-                        ImportResolution::P1440
+                if job.apply_first && current {
+                    if job.kind == VideoJob::Import {
+                        self.check_imported_wallpaper();
                     } else {
-                        self.config.import_resolution
+                        self.overlays.oversize_prompt = None;
+                    }
+                    self.notify_video_applied();
+                    let msg = match job.kind {
+                        VideoJob::Import => is_mp4_file(first).then_some(s.toast_converted_ok),
+                        VideoJob::Export(_) => Some(s.toast_optimized_ok),
+                        VideoJob::Adaptive => {
+                            if job.adaptive_source.as_deref().map(Path::new) == Some(first.as_path()) {
+                                Some(s.toast_adaptive_source)
+                            } else {
+                                Some(s.toast_adaptive_copy)
+                            }
+                        }
                     };
-                    if crate::player::transcode::existing_copy_for_preset(
-                        Path::new(&first),
-                        cap_preset,
-                    )
-                    .is_some()
-                    {
-                        None
-                    } else {
-                        crate::player::transcode::inspect_mp4_oversize(&first, cap_preset)
-                            .map(|info| OversizePrompt {
-                                path: first.clone(),
-                                info,
-                            })
+                    if let Some(msg) = msg {
+                        self.show_toast(msg);
                     }
                 } else {
-                    None
-                };
-                if job.apply_first {
-                    self.apply_video_to_target(first);
-                    self.overlays.oversize_prompt = prompt_after;
-                    self.overlays.toast = Some(ok_msg.to_string());
-                    self.request_repaint();
-                } else {
-                    self.overlays.oversize_prompt = prompt_after;
-                    self.save_and_reload(ok_msg);
+                    self.reload_after_save(s.toast_saved);
                 }
-            } else if let Some(err) = job.errors.into_iter().next() {
-                self.overlays.toast = Some(err);
-                self.request_repaint();
             }
+            self.report_video_errors(job.ready_count + job.converted.len(), &job.errors);
         }
-    }
-
-    pub(super) fn get_copy_hover_meta(&mut self, path: &str) -> String {
-        let key = path.to_ascii_lowercase();
-        if let Some(cached) = self.copy_meta.get(&key) {
-            return cached.clone();
-        }
-        let size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        let (w, h) = crate::player::transcode::probe_video_dimensions(path).unwrap_or((0, 0));
-        let formatted = crate::player::transcode::format_copy_meta(w, h, size_bytes);
-        self.copy_meta.insert(key, formatted.clone());
-        formatted
     }
 
     pub(super) fn active_video_for_selected(&self) -> &str {
@@ -953,9 +1104,12 @@ impl SettingsApp {
                     let to_y = nav_tab_item_y(body_top, tab);
                     self.anims.nav_pill = Some((from_y, to_y, std::time::Instant::now()));
                     self.ensure_ui_anim_timer();
+                    self.viewport.tab_scroll[self.tab as usize] = self.viewport.scroll_y;
                     self.tab = tab;
-                    self.viewport.scroll_y = 0.0;
-                    self.overlays.toast = None;
+                    self.viewport.scroll_y = self.viewport.tab_scroll[tab as usize];
+                    self.overlays.active_info = None;
+                    self.overlays.card_menu = None;
+                    self.last_hover_idx = None;
                     if tab == Tab::Power {
                         self.running_apps = enumerate_running_window_apps();
                     }
@@ -997,9 +1151,14 @@ impl SettingsApp {
             Action::SetUiLayout(layout) => {
                 if self.config.ui_layout != layout {
                     self.config.ui_layout = layout;
-                    self.viewport.scroll_y = 0.0;
-                    self.overlays.card_menu = None;
-                    self.save_and_reload(s.toast_saved);
+                    if self.save_ui_config() {
+                        self.viewport.tab_scroll[Tab::Wallpapers as usize] = 0.0;
+                        if self.tab == Tab::Wallpapers {
+                            self.viewport.scroll_y = 0.0;
+                        }
+                        self.overlays.card_menu = None;
+                        self.request_repaint();
+                    }
                 }
             }
             Action::ImportVideo => {
@@ -1008,7 +1167,7 @@ impl SettingsApp {
                     lang: self.lang,
                 });
             }
-            Action::ApplyVideo(path) => self.apply_video_to_target(path),
+            Action::ApplyVideo(path) => self.apply_family_video(path),
             Action::CreateGroup => {
                 self.config.create_group(s.lbl_group_prefix);
                 self.editing_group = true;
@@ -1082,7 +1241,7 @@ impl SettingsApp {
                 let pool = self.config.active_playlist_pool();
                 if pool.is_empty() {
                     self.editing_group = true;
-                    self.overlays.toast = Some(s.toast_group_empty.to_string());
+                    self.show_error(s.toast_group_empty);
                     self.request_repaint();
                 } else {
                     self.editing_group = false;
@@ -1119,18 +1278,18 @@ impl SettingsApp {
                 let cur = self.active_video_for_selected().to_string();
                 let mut sched = PlaylistScheduler::new();
                 if let Some(next) = sched.pick_next(&pool, &cur, self.config.playlist_order) {
-                    self.apply_video_to_target(next);
-                    self.overlays.toast = Some(s.toast_switched_next.to_string());
-                    self.request_repaint();
+                    if self.apply_video_to_target(next) {
+                        self.show_toast(s.toast_switched_next);
+                        self.request_repaint();
+                    }
                 } else {
                     self.send_ipc_async_and_refresh("NEXT", false);
-                    self.overlays.toast = Some(s.toast_switched_next.to_string());
                     self.request_repaint();
                 }
             }
             Action::RemoveLibraryVideo(path) => {
                 self.config.remove_from_library(&path);
-                self.copy_meta.remove(&path.to_ascii_lowercase());
+                self.media.invalidate(&path);
                 self.missing_paths.retain(|m| !m.eq_ignore_ascii_case(&path));
                 self.renderer
                     .prune_thumbnails(&self.config.library, BRAND_ICON_KEY);
@@ -1150,13 +1309,24 @@ impl SettingsApp {
                 }
             }
             Action::ConfirmCompressPrompt => {
+                if self.video_job_busy() {
+                    self.show_error(s.toast_video_busy);
+                    return None;
+                }
                 if let Some(prompt) = self.overlays.oversize_prompt.take() {
-                    let target = if self.config.import_resolution == ImportResolution::Original {
-                        ImportResolution::P1440
-                    } else {
-                        self.config.import_resolution
-                    };
-                    self.start_mp4_convert_batch(vec![prompt.path], target, true, false);
+                    // A tray action can switch the active wallpaper while this banner is up.
+                    if self.editing_group || !prompt.applies_to(&self.config)
+                        || !prompt.applies_to(&AppConfig::load())
+                    {
+                        self.request_repaint();
+                        return None;
+                    }
+                    if !Path::new(&prompt.path).is_file() {
+                        self.refresh_missing_paths();
+                        self.show_error(s.toast_missing_file);
+                        return None;
+                    }
+                    self.start_video_job(VideoBatch::single(prompt.path), VideoJob::Export(prompt.preset), true);
                 }
             }
             Action::DismissCompressPrompt => {
@@ -1179,6 +1349,20 @@ impl SettingsApp {
                 if !active_path.is_empty() {
                     self.config.set_cover_offset_y_for(&active_path, v);
                     self.save_and_reload(s.toast_saved);
+                }
+            }
+            Action::SetPlaybackMode(mode) => {
+                // A tray action or playlist advance may have changed the active wallpaper.
+                match AppConfig::update_on_disk(|disk| disk.select_playback_mode(mode)) {
+                    Ok(config) => {
+                        self.last_saved_config = config.clone();
+                        self.config = config;
+                        self.overlays.oversize_prompt = None;
+                        self.reload_after_save(s.toast_saved);
+                    }
+                    Err(err) => {
+                        self.report_save_error(err);
+                    }
                 }
             }
             Action::SetFpsCap(fps) => {
@@ -1302,30 +1486,21 @@ impl SettingsApp {
                     self.config.autostart = target;
                     self.start_toggle_anim(TOGGLE_ID_AUTOSTART, target);
                     self.save_and_reload(s.toast_saved);
-                }
-            }
-            Action::ToggleManualPause => {
-                if self.telemetry.is_none() {
-                    self.config.manual_paused = false;
-                    self.save_ui_config();
-                    if self.ensure_daemon_running() {
-                        self.overlays.toast = Some(s.toast_engine_started.to_string());
-                    }
-                    self.request_repaint();
                 } else {
-                    self.config.manual_paused = !self.config.manual_paused;
-                    self.save_and_reload(s.toast_saved);
+                    self.config.autostart = crate::config::is_autostart_enabled();
+                    self.show_error(format!("{} · {}", s.tog_autostart, s.toast_save_failed));
                 }
             }
-            Action::StartDaemon => {
+            Action::ToggleManualPause if self.telemetry.is_some() => {
+                self.config.manual_paused = !self.config.manual_paused;
+                self.save_and_reload(s.toast_saved);
+            }
+            Action::ToggleManualPause | Action::StartDaemon => {
                 self.config.manual_paused = false;
-                self.save_ui_config();
-                if self.ensure_daemon_running() {
-                    self.overlays.toast = Some(s.toast_engine_started.to_string());
-                } else {
-                    self.overlays.toast = Some(s.toast_saved_offline.to_string());
+                if self.save_ui_config() {
+                    self.overlays.toast = None;
+                    self.send_ipc_async_and_refresh("RELOAD", true);
                 }
-                self.request_repaint();
             }
             Action::InstallToMachine => {
                 if !self.jobs.installing {
@@ -1366,7 +1541,7 @@ impl SettingsApp {
             }
             Action::ShareProject => {
                 if copy_text_to_clipboard(GITHUB_REPO_URL) {
-                    self.overlays.toast = Some(s.toast_share_copied.to_string());
+                    self.show_toast(s.toast_share_copied);
                     self.request_repaint();
                 }
             }
@@ -1382,21 +1557,31 @@ impl SettingsApp {
                     .filter(|c| !c.trim().is_empty());
                 append_diagnostics_extras(&mut report, flight.as_deref(), last_crash.as_deref());
                 if copy_text_to_clipboard(&report) {
-                    self.overlays.toast = Some(s.toast_diag_copied.to_string());
+                    self.show_toast(s.toast_diag_copied);
                     self.request_repaint();
                 }
             }
-            Action::WindowMinimize => unsafe {
-                let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
-            },
-            Action::WindowToggleMaximize => unsafe {
-                let cmd = if IsZoomed(self.hwnd).as_bool() {
-                    SW_RESTORE
-                } else {
-                    SW_MAXIMIZE
+            Action::WindowMinimize => {
+                self.mouse_down = false;
+                return Some(DeferredUiTask::ShowWindowCmd {
+                    hwnd: self.hwnd,
+                    cmd: SW_MINIMIZE,
+                });
+            }
+            Action::WindowToggleMaximize => {
+                self.mouse_down = false;
+                let cmd = unsafe {
+                    if IsZoomed(self.hwnd).as_bool() {
+                        SW_RESTORE
+                    } else {
+                        SW_MAXIMIZE
+                    }
                 };
-                let _ = ShowWindow(self.hwnd, cmd);
-            },
+                return Some(DeferredUiTask::ShowWindowCmd {
+                    hwnd: self.hwnd,
+                    cmd,
+                });
+            }
             Action::WindowClose => unsafe {
                 let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
             },
@@ -1405,12 +1590,10 @@ impl SettingsApp {
             }
             Action::ReattachDesktop => {
                 self.send_ipc_async_and_refresh("REATTACH", false);
-                self.overlays.toast = Some(s.toast_reattached.to_string());
                 self.request_repaint();
             }
             Action::TrimVram => {
                 self.send_ipc_async_and_refresh("TRIM", false);
-                self.overlays.toast = Some(s.toast_trimmed.to_string());
                 self.request_repaint();
             }
             Action::QuitDaemon => {
@@ -1466,8 +1649,9 @@ impl SettingsApp {
                 self.overlays.star_prompt_open = false;
                 self.overlays.star_modal_rect = None;
                 self.last_hover_idx = None;
-                self.save_ui_config();
-                self.send_ipc_async_and_refresh("RELOAD", false);
+                if self.save_ui_config() {
+                    self.send_ipc_async_and_refresh("RELOAD", false);
+                }
                 self.request_repaint();
             }
             Action::StarPromptDismiss => {
@@ -1476,8 +1660,9 @@ impl SettingsApp {
                 self.overlays.star_prompt_open = false;
                 self.overlays.star_modal_rect = None;
                 self.last_hover_idx = None;
-                self.save_ui_config();
-                self.send_ipc_async_and_refresh("RELOAD", false);
+                if self.save_ui_config() {
+                    self.send_ipc_async_and_refresh("RELOAD", false);
+                }
                 self.request_repaint();
             }
             _ => {}
@@ -1486,11 +1671,37 @@ impl SettingsApp {
 
 }
 
+impl RecycleResult {
+    fn apply_to(&self, config: &mut AppConfig) {
+        if let Some((original, temporary)) = &self.playback_switch {
+            if config.video_path.eq_ignore_ascii_case(temporary)
+                && self.failed.iter().any(|p| p.eq_ignore_ascii_case(original))
+                && config.library.iter().any(|p| p.eq_ignore_ascii_case(original))
+            {
+                config.video_path.clone_from(original);
+            }
+        }
+        // Every job is scoped to one family, which shares both framing coordinates.
+        let Some(first) = self.removed.first() else { return };
+        let x = config.cover_offset_for(first);
+        let y = config.cover_offset_y_for(first);
+        for path in &self.removed {
+            config.remove_from_library(path);
+        }
+        if x != 50 || y != 50 {
+            if let Some(survivor) = crate::player::transcode::preferred_sibling(config, first) {
+                config.set_cover_offset_for(&survivor, x);
+                config.set_cover_offset_y_for(&survivor, y);
+            }
+        }
+    }
+}
+
 /// Safely moves a local wallpaper file into the Windows Recycle Bin (`FOF_ALLOWUNDO`) without
 /// showing system dialogs. Must run on a background worker thread, never on the UI thread.
 fn move_file_to_recycle_bin(path: &str) -> Result<(), String> {
-    if !Path::new(path).exists() {
-        return Ok(());
+    if !Path::new(path).is_file() {
+        return Err("Expected a wallpaper file".into());
     }
     let mut wide: Vec<u16> = path.encode_utf16().collect();
     wide.push(0);
@@ -1509,10 +1720,61 @@ fn move_file_to_recycle_bin(path: &str) -> Result<(), String> {
         if com_ok {
             CoUninitialize();
         }
-        if rc == 0 && !aborted && !Path::new(path).exists() {
+        if rc == 0 && !aborted && matches!(Path::new(path).try_exists(), Ok(false)) {
             Ok(())
         } else {
             Err(format!("SHFileOperationW failed (code={})", rc))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_recycle_keeps_failed_members_and_family_framing() {
+        let source = "assets/default_sunset_waves_2k.mp4";
+        let removed = "assets/default_sunset_waves_720p.mp4";
+        let busy = "assets/default_sunset_waves_1080p.mp4";
+        let mut config = AppConfig {
+            video_path: source.into(),
+            library: vec![source.into(), removed.into(), busy.into()],
+            ..AppConfig::default()
+        };
+        config.create_group("Playlist");
+        config.toggle_video_in_active_group(removed);
+        config.toggle_video_in_active_group(busy);
+        config.set_cover_offset_for(removed, 35);
+        config.set_cover_offset_y_for(removed, 62);
+        let result = RecycleResult {
+            removed: vec![removed.into()],
+            failed: vec![busy.into()],
+            cleanup: true,
+            playback_switch: Some((busy.into(), source.into())),
+        };
+        result.apply_to(&mut config);
+        assert_eq!(config.library, [source, busy]);
+        assert_eq!(config.active_playlist_pool(), [busy]);
+        assert_eq!(config.video_path, busy);
+        assert_eq!(config.active_cover_offset_x(), 35);
+        assert_eq!(config.active_cover_offset_y(), 62);
+    }
+
+    #[test]
+    fn failed_recycle_respects_a_new_playback_selection() {
+        let mut config = AppConfig {
+            video_path: "new.mp4".into(),
+            library: vec!["old.mp4".into(), "temp.mp4".into(), "new.mp4".into()],
+            ..AppConfig::default()
+        };
+        let result = RecycleResult {
+            failed: vec!["old.mp4".into()],
+            playback_switch: Some(("old.mp4".into(), "temp.mp4".into())),
+            ..RecycleResult::default()
+        };
+        result.apply_to(&mut config);
+        assert_eq!(config.video_path, "new.mp4");
+        assert_eq!(config.library.len(), 3);
     }
 }

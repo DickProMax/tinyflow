@@ -121,7 +121,7 @@ fn build_menu_rows(
         chevron: None,
     });
 
-    let families = crate::player::transcode::fold_library_families(library, active_video);
+    let families = crate::player::transcode::fold_library_families(library, active_video, Default::default());
     if !families.is_empty() {
         rows.push(MenuRow {
             label: s.tray_recent.to_string(),

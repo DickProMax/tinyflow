@@ -1,32 +1,34 @@
+mod adaptive;
 pub mod encoder;
 pub mod family;
 pub mod mp4_probe;
 pub mod plan;
+mod quality;
 
-pub use encoder::{
-    transcode_to_mp4, transcode_to_mp4_with_options,
-};
+pub use adaptive::optimize_adaptive;
+pub use encoder::transcode_to_mp4_with_options;
 pub use family::{
     classify_copy_variant, existing_copy_for_preset, fold_library_families, format_copy_meta,
-    lower_compression_presets, reorder_library_family, wallpaper_family_key, CopyVariantKind,
+    lower_compression_presets, preferred_sibling, reorder_library_family, wallpaper_family_key, CopyVariantKind,
     WallpaperFamily,
 };
-pub use mp4_probe::{inspect_mp4_oversize, probe_video_dimensions, OversizeInfo};
+pub use mp4_probe::{import_videos, VideoInfo};
 pub use plan::{
-    needs_mp4_conversion, TranscodeCropSpec, TranscodeOptions, TranscodeProgress,
+    TranscodeCropSpec, TranscodeOptions, TranscodeProgress,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
-    use crate::config::ImportResolution;
+    use crate::config::{ImportResolution, PlaybackMode};
+    use crate::player::decoder::FrameRate;
     use super::family::{compute_output_path, is_compressed_copy_path, strip_resolution_suffix};
     use super::mp4_probe::parse_mp4_tkhd_dimensions;
     use super::plan::{
         choose_encoder_dpb_profile, choose_transcode_fps, compute_original_matched_bitrate,
         compute_target_size_for_preset, compute_transcode_crop_rect, resolve_downward_bitrate,
-        should_keep_transcode_frame, should_suggest_compression,
+        should_suggest_compression, transcode_timestamp,
     };
 
     #[test]
@@ -55,9 +57,11 @@ mod tests {
             compute_target_size_for_preset(3840, 2160, ImportResolution::Original),
             (3840, 2160, 36_000_000)
         );
-        assert_eq!(choose_encoder_dpb_profile(2560, 1440), (3, 2));
-        assert_eq!(choose_encoder_dpb_profile(1920, 1080), (3, 2));
-        assert_eq!(choose_encoder_dpb_profile(3840, 2160), (2, 1));
+        assert_eq!(choose_encoder_dpb_profile(2560, 1440, false), (3, 2));
+        assert_eq!(choose_encoder_dpb_profile(1920, 1080, false), (3, 2));
+        assert_eq!(choose_encoder_dpb_profile(3840, 2160, false), (2, 1));
+
+        assert_eq!(choose_encoder_dpb_profile(2560, 1440, true), (1, 0));
 
         // High-bitrate 4K 50 Mbps source (62.5 MB over 10s) receives 1.25x (62.5 Mbps) headroom
         // during HQ B-frame + multi-ref remastering so fine textures never smear!
@@ -94,57 +98,34 @@ mod tests {
 
     #[test]
     fn oversize_prompt_only_triggers_when_compression_has_real_benefit() {
-        assert!(!should_suggest_compression(
-            1920,
-            1080,
-            15 * 1024 * 1024,
-            2560,
-            1440
-        ));
-        assert!(!should_suggest_compression(
-            2560,
-            1440,
-            35 * 1024 * 1024,
-            2560,
-            1440
-        ));
-        assert!(!should_suggest_compression(
-            1440,
-            2560,
-            30 * 1024 * 1024,
-            2560,
-            1440
-        ));
-        // Lightweight standard 4K MP4 (40 MB) plays comfortably under 256 MB -> no nag!
-        assert!(!should_suggest_compression(
-            3840,
-            2160,
-            40 * 1024 * 1024,
-            2560,
-            1440
-        ));
-        // Heavy 4K (>= 80 MB), over-spec 5K (> 4096px wide), or >= 200 MB file -> suggest!
-        assert!(should_suggest_compression(
-            3840,
-            2160,
-            95 * 1024 * 1024,
-            2560,
-            1440
-        ));
-        assert!(should_suggest_compression(
-            5160,
-            2160,
-            50 * 1024 * 1024,
-            2560,
-            1440
-        ));
-        assert!(should_suggest_compression(
-            1920,
-            1080,
-            220 * 1024 * 1024,
-            2560,
-            1440
-        ));
+        use ImportResolution::{P1080, P1440};
+        use PlaybackMode::{Balanced, HighFidelity, LowUsage};
+        let mib = 1024 * 1024;
+        for (w, h) in [(1920, 1080), (2560, 1440), (1440, 2560)] {
+            assert!(!should_suggest_compression(w, h, 220 * mib, P1440, Balanced));
+        }
+        assert!(!should_suggest_compression(1920, 1080, 220 * mib, P1080, LowUsage));
+        assert!(should_suggest_compression(2160, 3840, 40 * mib, P1080, LowUsage));
+        assert!(!should_suggest_compression(3840, 2160, 40 * mib, P1440, Balanced));
+        assert!(should_suggest_compression(3840, 2160, 95 * mib, P1440, Balanced));
+        assert!(should_suggest_compression(5160, 2160, 50 * mib, P1440, Balanced));
+        assert!(!should_suggest_compression(5160, 2160, 250 * mib, P1440, HighFidelity));
+    }
+
+    #[test]
+    fn direct_sources_and_their_copies_keep_distinct_families() {
+        let source = Path::new(r"D:\app\scene_2k.MKV");
+        let remaster = family::compute_copy_path(source, ImportResolution::Original);
+        let smaller = family::compute_copy_path(source, ImportResolution::P720);
+        assert_eq!(remaster, PathBuf::from(r"D:\app\scene_2k.MKV_orig.mp4"));
+        assert_eq!(smaller, PathBuf::from(r"D:\app\scene_2k.MKV_720p.mp4"));
+        assert_eq!(classify_copy_variant(source), CopyVariantKind::Source);
+        assert_eq!(classify_copy_variant(&remaster), CopyVariantKind::OrigLowVram);
+        let key = wallpaper_family_key(source);
+        assert_eq!(key, wallpaper_family_key(&remaster));
+        assert_eq!(key, wallpaper_family_key(&smaller));
+        assert_ne!(key, wallpaper_family_key(Path::new(r"D:\app\scene_2k.mp4")));
+        assert_ne!(key, wallpaper_family_key(Path::new(r"D:\app\scene_2k.mov")));
     }
 
     #[test]
@@ -244,6 +225,25 @@ mod tests {
     }
 
     #[test]
+    fn inactive_cards_follow_mode_but_explicit_video_wins() {
+        let lib = ["s.mp4", "s_2K.mp4", "s_1080p.mp4", "s_720p.mp4"].map(String::from);
+        for (mode, expected) in [
+            (PlaybackMode::LowUsage, "s_1080p.mp4"),
+            (PlaybackMode::Balanced, "s_2K.mp4"),
+            (PlaybackMode::HighFidelity, "s.mp4"),
+        ] {
+            let cards = fold_library_families(&lib, "", mode);
+            assert_eq!(cards.len(), 1);
+            assert_eq!(cards[0].active_path, expected);
+            let active = fold_library_families(&lib, "s_720p.mp4", mode);
+            assert_eq!(active[0].active_path, "s_720p.mp4");
+        }
+        let small_copy = ["s.mp4".into(), "s_720p.mp4".into()];
+        let cards = fold_library_families(&small_copy, "", PlaybackMode::Balanced);
+        assert_eq!(cards[0].active_path, "s.mp4");
+    }
+
+    #[test]
     fn folds_source_and_derived_copies_into_single_family_and_protects_last_playable() {
         let lib = vec![
             r"D:\wall\cyber.mp4".to_string(),
@@ -254,7 +254,7 @@ mod tests {
             r"D:\wall\solo_1080p.mp4".to_string(),
         ];
 
-        let families = fold_library_families(&lib, r"D:\wall\cyber_1080p.mp4");
+        let families = fold_library_families(&lib, r"D:\wall\cyber_1080p.mp4", PlaybackMode::Balanced);
         assert_eq!(families.len(), 3);
 
         // Family 0: cyber source + _orig + _1080p folded into 1 card
@@ -278,7 +278,7 @@ mod tests {
         // Reorder family 2 ("solo") before family 0 ("cyber") -> moves all solo variants together
         let mut reordered = lib.clone();
         assert!(reorder_library_family(&mut reordered, &families, 2, 0));
-        let after = fold_library_families(&reordered, "");
+        let after = fold_library_families(&reordered, "", PlaybackMode::Balanced);
         assert_eq!(after[0].display_path, r"D:\wall\solo_1080p.mp4");
         assert_eq!(after[1].display_path, r"D:\wall\cyber.mp4");
         // Inactive family prefers its highest-tier derived copy (`_orig`) over heavy raw source
@@ -292,7 +292,7 @@ mod tests {
             r"D:\app\robin.mp4".to_string(),
             r"D:\app\robin_2k.mp4".to_string(),
         ];
-        let pair_fam = fold_library_families(&pair, "");
+        let pair_fam = fold_library_families(&pair, "", PlaybackMode::Balanced);
         assert_eq!(pair_fam.len(), 1);
         assert_eq!(pair_fam[0].display_path, r"D:\app\robin.mp4");
         assert_eq!(pair_fam[0].active_path, r"D:\app\robin_2k.mp4");
@@ -301,35 +301,53 @@ mod tests {
 
     #[test]
     fn transcode_fps_and_sampling_preserve_exact_duration_without_slowmo_drift() {
-        assert_eq!(choose_transcode_fps(120.0, ImportResolution::P1440), 60);
-        assert_eq!(choose_transcode_fps(60.0, ImportResolution::P1080), 60);
-        assert_eq!(choose_transcode_fps(30.0, ImportResolution::P1440), 30);
-        assert_eq!(choose_transcode_fps(24.0, ImportResolution::P1440), 24);
-        assert_eq!(choose_transcode_fps(120.0, ImportResolution::P720), 30);
+        for (src, preset, dst) in [
+            (120, ImportResolution::P1440, 60),
+            (120, ImportResolution::P720, 30),
+            (144, ImportResolution::P1080, 60),
+            (50, ImportResolution::P720, 25),
+            (60, ImportResolution::P1080, 60),
+            (30, ImportResolution::P1440, 30),
+            (24, ImportResolution::P1440, 24),
+        ] {
+            let source = FrameRate::new(src, 1);
+            let target = choose_transcode_fps(source, preset);
+            assert_eq!(target.fps(), f64::from(dst));
+            let mut timestamps: Vec<_> = (0..20 * i64::from(src))
+                .map(|i| transcode_timestamp(i * 10_000_000 / i64::from(src), source, target))
+                .collect();
+            timestamps.dedup();
+            assert_eq!(timestamps.len(), 20 * dst as usize);
+            for (i, &ts) in timestamps.iter().enumerate() {
+                assert_eq!(ts, i as i64 * 10_000_000 / i64::from(dst));
+            }
+        }
+    }
 
-        // Simulate 20.000s @ 120fps (2400 frames):
-        // - Downsampling to 60fps MUST keep exactly 1200 frames (20.000s)
-        // - Downsampling to 30fps MUST keep exactly 600 frames (20.000s, never 800!)
-        for (dst_fps, expected) in [(60u32, 1200i64), (30u32, 600i64)] {
-            let mut written = 0i64;
-            for i in 0..2400i64 {
-                let ts = (i * 10_000_000) / 120;
-                if should_keep_transcode_frame(ts, 120.0, dst_fps, written) {
-                    written += 1;
+    #[test]
+    fn transcode_preserves_fractional_rates_and_variable_timestamps() {
+        for (num, den) in [(25, 1), (48, 1), (50, 1), (24000, 1001), (30000, 1001), (60000, 1001)] {
+            let rate = FrameRate::new(num, den);
+            for preset in [ImportResolution::Original, ImportResolution::P1080, ImportResolution::P1440] {
+                let target = choose_transcode_fps(rate, preset);
+                assert_eq!(target, rate);
+                for ts in [0, 160_000, 910_000, 36_000_000_000] {
+                    assert_eq!(transcode_timestamp(ts, rate, target), ts);
                 }
             }
-            assert_eq!(written, expected, "120fps -> {dst_fps}fps frame count mismatch");
         }
+        let source = FrameRate::new(60000, 1001);
+        let target = choose_transcode_fps(source, ImportResolution::P720);
+        assert_eq!(target.fps(), 30000.0 / 1001.0);
+        assert_eq!(transcode_timestamp(10_010_000, source, target), 10_010_000);
+    }
 
-        // Simulate 20.000s @ 144fps (2880 frames) -> 60fps: MUST keep exactly 1200 frames!
-        let mut written_144 = 0i64;
-        for i in 0..2880i64 {
-            let ts = (i * 10_000_000) / 144;
-            if should_keep_transcode_frame(ts, 144.0, 60, written_144) {
-                written_144 += 1;
-            }
-        }
-        assert_eq!(written_144, 1200);
+    #[test]
+    fn missing_or_reset_timestamps_keep_all_source_frames() {
+        let mut timeline = plan::SourceTimeline::default();
+        let positions = [42, 42, 42, 0, 200_000, 600_000].map(|ts| timeline.advance(ts, 200_000));
+        assert_eq!(positions, [0, 200_000, 400_000, 600_000, 800_000, 1_200_000]);
+        assert_eq!(timeline.end, 1_400_000);
     }
 
     #[test]

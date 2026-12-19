@@ -86,7 +86,8 @@ impl Drop for HighResPacer {
     }
 }
 
-use crate::config::ScaleMode;
+use crate::config::{PlaybackMode, ScaleMode};
+use crate::desktop::static_wall::FirstFrameRequest;
 use super::decoder::{format_decode_error, VideoDecoder};
 use super::gpu::GpuContext;
 use super::presenter::DirectCompPresenter;
@@ -121,7 +122,9 @@ impl Default for WorkerTelemetry {
 
 #[derive(Debug, Clone)]
 struct WorkerControl {
-    video_path: String,
+    // A snapshot is taken on every frame. Share the path until the video changes.
+    video_path: Arc<str>,
+    first_frame: Option<FirstFrameRequest>,
     scale_mode: ScaleMode,
     cover_offset_x: u8,
     cover_offset_y: u8,
@@ -129,6 +132,7 @@ struct WorkerControl {
     desired_state: PlaybackState,
     fps_cap: u32,
     speed_percent: u32,
+    playback_mode: PlaybackMode,
     dst_w: u32,
     dst_h: u32,
     notify_eof: bool,
@@ -165,11 +169,14 @@ impl MonitorPlayer {
         initial_state: PlaybackState,
         fps_cap: u32,
         speed_percent: u32,
+        playback_mode: PlaybackMode,
         notify_eof: bool,
+        first_frame: Option<FirstFrameRequest>,
     ) -> Self {
         let control = Arc::new((
             Mutex::new(WorkerControl {
-                video_path: video_path.clone(),
+                video_path: Arc::from(video_path.as_str()),
+                first_frame,
                 scale_mode,
                 cover_offset_x: cover_offset_x.min(100),
                 cover_offset_y: cover_offset_y.min(100),
@@ -177,6 +184,7 @@ impl MonitorPlayer {
                 desired_state: initial_state,
                 fps_cap,
                 speed_percent: speed_percent.clamp(25, 200),
+                playback_mode,
                 dst_w: dst_w.max(2),
                 dst_h: dst_h.max(2),
                 notify_eof,
@@ -247,8 +255,10 @@ impl MonitorPlayer {
         dim_percent: u8,
         fps_cap: u32,
         speed_percent: u32,
+        playback_mode: PlaybackMode,
         dst_w: u32,
         dst_h: u32,
+        first_frame: Option<FirstFrameRequest>,
     ) {
         let (lock, cvar) = &*self.control;
         if let Ok(mut guard) = lock.lock() {
@@ -257,23 +267,29 @@ impl MonitorPlayer {
             let new_offset_y = cover_offset_y.min(100);
             let new_w = dst_w.max(2);
             let new_h = dst_h.max(2);
-            let changed = guard.video_path != video_path
+            let path_changed = guard.video_path.as_ref() != video_path;
+            let changed = path_changed
                 || guard.scale_mode != scale_mode
                 || guard.cover_offset_x != new_offset_x
                 || guard.cover_offset_y != new_offset_y
                 || guard.dim_percent != dim_percent
                 || guard.fps_cap != fps_cap
                 || guard.speed_percent != new_speed
+                || guard.playback_mode != playback_mode
                 || guard.dst_w != new_w
                 || guard.dst_h != new_h;
             if changed {
-                guard.video_path = video_path;
+                if path_changed {
+                    guard.video_path = Arc::from(video_path);
+                    guard.first_frame = first_frame;
+                }
                 guard.scale_mode = scale_mode;
                 guard.cover_offset_x = new_offset_x;
                 guard.cover_offset_y = new_offset_y;
                 guard.dim_percent = dim_percent;
                 guard.fps_cap = fps_cap;
                 guard.speed_percent = new_speed;
+                guard.playback_mode = playback_mode;
                 guard.dst_w = new_w;
                 guard.dst_h = new_h;
                 // Only wake immediately if the worker is not already sleeping in Hibernate;
@@ -421,7 +437,7 @@ fn run_worker_loop(
     let mut fps_window_start = Instant::now();
     let mut fps_frames = 0u32;
     let mut measured_fps = 0.0f32;
-    let mut frame_skip_accum = 0.0f32;
+    let mut cadence = FrameCadence::default();
     let mut failed_path = String::new();
     let mut consecutive_errors = 0u32;
     let mut last_tele_sig: Option<(PlaybackState, RenderPath, bool, u32, u32)> = None;
@@ -432,7 +448,7 @@ fn run_worker_loop(
     let mut ss_fade_started = false;
 
     loop {
-        let cfg = {
+        let mut cfg = {
             let (lock, cvar) = &*control;
             let mut guard = lock.lock().unwrap();
             loop {
@@ -462,11 +478,15 @@ fn run_worker_loop(
                 }
 
                 let effective_state = if guard.video_path.is_empty() {
+                    failed_path.clear();
                     PlaybackState::NoVideo
                 } else {
                     guard.desired_state
                 };
 
+                if !matches!(effective_state, PlaybackState::Active | PlaybackState::EcoThrottled) {
+                    guard.first_frame = None;
+                }
                 match effective_state {
                     PlaybackState::NoVideo | PlaybackState::Hibernated => {
                         let had_resources =
@@ -516,13 +536,9 @@ fn run_worker_loop(
                         );
 
                         if decoder.is_some() {
-                            // Budget-aware pause grace window:
-                            // - Within 256 MB total footprint: keep decoder warm for 10s so brief
-                            //   window switches resume at the exact frame with 0ms reopen latency.
-                            // - Above 256 MB: evict after 1.2s to reclaim DPB RAM/VRAM promptly.
                             let footprint_mb =
                                 crate::player::current_working_set_mb() + gpu.current_vram_mb();
-                            let grace_ms = crate::player::choose_pause_grace_ms(footprint_mb);
+                            let grace_ms = super::choose_pause_grace_ms(guard.playback_mode, footprint_mb);
                             let (next_guard, timeout) = cvar
                                 .wait_timeout(guard, Duration::from_millis(grace_ms))
                                 .unwrap();
@@ -532,19 +548,22 @@ fn run_worker_loop(
                                 && guard.desired_state == PlaybackState::Paused;
                             if timeout.timed_out() && still_paused {
                                 if let Some(mut dec) = decoder.take() {
-                                    if presenter.is_holding_dpb() {
-                                        if let Ok(Some(freeze_frame)) = dec.read_next_frame(&gpu) {
-                                            last_frame_pts_hns = Some(freeze_frame.timestamp_hns);
-                                            presenter.detach_dpb_for_pause_freeze(
-                                                &gpu,
-                                                Some(&freeze_frame),
-                                            );
-                                        }
+                                    let freeze_frame = if presenter.is_holding_dpb() {
+                                        dec.read_next_frame(&gpu).ok().flatten()
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(ref frame) = freeze_frame {
+                                        last_frame_pts_hns = Some(frame.timestamp_hns);
                                     }
+                                    presenter
+                                        .detach_dpb_for_pause_freeze(&gpu, freeze_frame.as_ref());
+                                    drop(freeze_frame);
                                     drop(dec);
-                                    pause_evicted_pts =
-                                        Some((opened_path.clone(), last_frame_pts_hns.unwrap_or(0)));
-                                    opened_path.clear();
+                                    pause_evicted_pts = Some((
+                                        std::mem::take(&mut opened_path),
+                                        last_frame_pts_hns.unwrap_or(0),
+                                    ));
                                     // ClearState + Flush + DXGI Trim immediately drops any deferred
                                     // D3D11 immediate-context references to the evicted DPB array.
                                     gpu.trim_vram();
@@ -556,18 +575,19 @@ fn run_worker_loop(
 
                         next_frame_due = Instant::now();
                         is_first_frame = true;
-                        last_frame_pts_hns = None;
                         dwm_poll_counter = 0;
                         cached_dwm_timing = None;
                         fps_window_start = Instant::now();
                         fps_frames = 0;
                     }
                     PlaybackState::Active | PlaybackState::EcoThrottled => {
-                        if !failed_path.is_empty() && failed_path == guard.video_path {
+                        if !failed_path.is_empty() && failed_path == guard.video_path.as_ref() {
                             guard = cvar.wait(guard).unwrap();
                             continue;
                         }
-                        break guard.clone();
+                        let snapshot = guard.clone();
+                        guard.first_frame = None;
+                        break snapshot;
                     }
                 }
             }
@@ -583,10 +603,17 @@ fn run_worker_loop(
         presenter.resize(&gpu, cfg.dst_w, cfg.dst_h);
         presenter.set_dim_percent(&gpu, cfg.dim_percent);
 
-        if decoder.is_none() || opened_path != cfg.video_path {
+        let path_changed = opened_path != cfg.video_path.as_ref();
+        let mut fresh_open = false;
+        if decoder.is_none() || path_changed {
+            // A reader may open successfully but fail on its first sample. Preserve
+            // the retry count until a frame is presented or the source changes.
+            if path_changed {
+                consecutive_errors = 0;
+            }
             let resume_same_paused = pause_evicted_pts
                 .take()
-                .filter(|(p, _)| p == &cfg.video_path)
+                .filter(|(p, _)| p == cfg.video_path.as_ref())
                 .map(|(_, pts)| pts);
 
             // Capture the frozen last frame onto the DComp crossfade underlay BEFORE dropping
@@ -609,7 +636,6 @@ fn run_worker_loop(
             decoder = None;
             opened_path.clear();
             failed_path.clear();
-            frame_skip_accum = 0.0;
             last_frame_pts_hns = None;
             is_first_frame = true;
             dwm_poll_counter = 0;
@@ -618,22 +644,22 @@ fn run_worker_loop(
                 gpu.trim_caches();
             }
 
-            match VideoDecoder::open(&cfg.video_path, &gpu) {
+            match VideoDecoder::open_paced(&cfg.video_path, &gpu, cfg.fps_cap, cfg.speed_percent) {
                 Ok(mut dec) => {
                     if let Some(pts) = resume_same_paused {
                         if pts > 0 {
-                            let _ = dec.seek_to_pts(pts);
+                            let _ = dec.resume_after_pause(pts, cfg.playback_mode);
                         }
                     } else {
+                        fresh_open = true;
                         presenter.request_fade_in();
                     }
                     cached_video_meta = (dec.width, dec.height, dec.last_hw_decode);
-                    opened_path = cfg.video_path.clone();
+                    cfg.video_path.as_ref().clone_into(&mut opened_path);
                     decoder = Some(dec);
                     frames_since_open = 0;
                     post_open_cold_pages_trimmed = false;
                     last_tele_sig = None;
-                    consecutive_errors = 0;
                     presenter.reset_mpo_blocks();
                     next_frame_due = Instant::now();
                     fps_window_start = Instant::now();
@@ -641,7 +667,7 @@ fn run_worker_loop(
                 }
                 Err(e) => {
                     presenter.clear_underlay(&gpu);
-                    failed_path = cfg.video_path.clone();
+                    cfg.video_path.as_ref().clone_into(&mut failed_path);
                     update_telemetry(
                         &telemetry,
                         PlaybackState::NoVideo,
@@ -664,73 +690,84 @@ fn run_worker_loop(
 
         // Playback speed multiplier (e.g. 0.75x slows motion AND lowers power further!).
         let speed = (cfg.speed_percent as f32 / 100.0).clamp(0.25, 2.0);
-        let native_fps = (dec.native_fps * speed).clamp(1.0, 240.0);
-        let target_fps = if cfg.fps_cap > 0 {
-            (cfg.fps_cap as f32).min(native_fps)
-        } else {
-            native_fps
-        };
+        // Readers can underreport the rate, especially with MKV and VFR sources.
+        // Keep the user's cap independent of the fallback rate for invalid PTS.
+        let source_fps = (dec.frame_rate.fps() as f32).clamp(1.0, 240.0);
+        let nominal_fps = (source_fps * speed).max(1.0);
+        let fps_cap = cfg.fps_cap as f32;
 
         // 1) PRE-DECODE NEXT FRAME BEFORE SLEEPING:
         // Hides 4K/5K demux, keyframe decode, and EOF seek latency inside the inter-frame
         // wait window so `present()` fires at the exact due timestamp with near-zero jitter.
-        let ratio = (native_fps / target_fps).max(1.0);
-        frame_skip_accum += ratio - 1.0;
-        let frames_to_skip = frame_skip_accum.floor() as u32;
-        if frames_to_skip > 0 {
-            frame_skip_accum -= frames_to_skip as f32;
-            for _ in 0..frames_to_skip.min(4) {
-                let _ = dec.skip_one_frame();
-            }
-        }
-
-        let decoded = dec.read_next_frame(&gpu);
+        let mut interval_secs = 0.0;
+        let decoded = dec.read_matching_frame(&gpu, true, |pts, rewound, _| {
+            let Some(interval) = cadence.select(
+                pts, is_first_frame || rewound, nominal_fps, fps_cap, speed,
+            ) else {
+                return false;
+            };
+            interval_secs = interval;
+            true
+        });
         let frame = match decoded {
             Ok(Some(f)) => f,
-            Ok(None) => {
-                failed_path = opened_path.clone();
+            Err(e) if is_device_lost(&e) || gpu.is_device_lost() => {
+                if !notify_ctrl_hwnd.0.is_null() {
+                    unsafe {
+                        let _ = PostMessageW(notify_ctrl_hwnd, gpu_lost_msg, WPARAM(0), LPARAM(0));
+                    }
+                }
+                break;
+            }
+            Err(_) if consecutive_errors < 2 => {
+                consecutive_errors += 1;
+                decoder = None;
+                let (lock, cvar) = &*control;
+                let guard = lock.lock().unwrap();
+                if !guard.stop
+                    && guard.video_path == cfg.video_path
+                    && guard.desired_state == cfg.desired_state
+                {
+                    let _wait = cvar.wait_timeout(guard, Duration::from_millis(200)).unwrap();
+                }
                 continue;
             }
-            Err(e) => {
-                consecutive_errors += 1;
-                if is_device_lost(&e) || gpu.is_device_lost() {
-                    if !notify_ctrl_hwnd.0.is_null() {
-                        unsafe {
-                            let _ = PostMessageW(
-                                notify_ctrl_hwnd,
-                                gpu_lost_msg,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
-                        }
-                    }
-                    break;
-                }
-                if consecutive_errors >= 3 {
-                    // Corrupt or unreadable media file: stop retrying this path instead of
-                    // tearing down & rebuilding the healthy GPU device in an endless loop.
-                    failed_path = opened_path.clone();
-                    decoder = None;
-                    opened_path.clear();
-                    last_tele_sig = None;
-                    update_telemetry(
-                        &telemetry,
-                        PlaybackState::NoVideo,
-                        RenderPath::Idle,
-                        false,
-                        0.0,
-                        0,
-                        0,
-                        &failed_path,
-                        Some(format!("Decode error: {}", format_decode_error(&e))),
-                    );
-                    continue;
-                }
+            failure => {
+                // The looping reader returns None only when it cannot produce any
+                // video frames. Release the failed source before waiting for a change.
+                let message = match failure.err() {
+                    Some(e) => format!("Decode error: {}", format_decode_error(&e)),
+                    None => "Decode error: no video frames available".to_owned(),
+                };
+                failed_path = std::mem::take(&mut opened_path);
                 decoder = None;
-                thread::sleep(Duration::from_millis(200));
+                presenter.release_surfaces(&gpu);
+                attached_ss_hwnd = 0;
+                gpu.trim_vram();
+                cached_video_meta = (0, 0, false);
+                last_tele_sig = None;
+                update_telemetry(
+                    &telemetry,
+                    PlaybackState::NoVideo,
+                    RenderPath::Idle,
+                    false,
+                    0.0,
+                    0,
+                    0,
+                    &failed_path,
+                    Some(message),
+                );
                 continue;
             }
         };
+
+        // A pause or a seek can also reset is_first_frame. Only a newly
+        // opened, unseeked reader provides the source's true first frame.
+        if fresh_open {
+            if let Some(request) = cfg.first_frame.take() {
+                request.capture(&gpu, &frame);
+            }
+        }
 
         let hit_eof = dec.take_eof_reached();
         let frame_ts_hns = frame.timestamp_hns;
@@ -739,16 +776,6 @@ fn run_worker_loop(
         let frame_disp_h = frame.display_height;
         cached_video_meta = (frame_disp_w, frame_disp_h, frame_is_hw);
 
-        let interval_secs = compute_frame_interval_secs(
-            last_frame_pts_hns,
-            frame_ts_hns,
-            hit_eof,
-            target_fps,
-            native_fps,
-            cfg.fps_cap,
-            speed,
-        );
-        last_frame_pts_hns = Some(frame_ts_hns);
         let frame_interval = Duration::from_secs_f64(interval_secs);
 
         // 1.5) PRE-STAGE INTO BACKBUFFER & IMMEDIATELY RELEASE 4K DPB SLICE BEFORE SLEEPING!
@@ -794,7 +821,8 @@ fn run_worker_loop(
 
             // Refresh DWM composition timing every ~15 frames (~0.25-0.5s) to track DRR 60<->120Hz
             // cleanly with negligible overhead, then gently phase-lock inside the VBlank sweet spot.
-            if dwm_poll_counter == 0 || cached_dwm_timing.is_none() {
+            // A missing DWM timing source gets the same retry cadence as a valid one.
+            if dwm_poll_counter == 0 {
                 cached_dwm_timing = query_dwm_vblank_timing();
             }
             dwm_poll_counter = (dwm_poll_counter + 1) % 15;
@@ -810,7 +838,7 @@ fn run_worker_loop(
                             qpc_vblank,
                             refresh_period,
                             wait_ns,
-                            target_fps,
+                            interval_secs.recip() as f32,
                         );
                         if nudge_ns > 0 {
                             next_frame_due += Duration::from_nanos(nudge_ns as u64);
@@ -837,7 +865,7 @@ fn run_worker_loop(
                                     | PlaybackState::Hibernated
                                     | PlaybackState::NoVideo
                             )
-                            || guard.video_path != opened_path
+                            || guard.video_path.as_ref() != opened_path
                             || guard.screensaver_hwnd != attached_ss_hwnd
                             || (guard.screensaver_fade_out && !ss_fade_started);
                         if !stop_or_idle {
@@ -859,7 +887,7 @@ fn run_worker_loop(
                                 | PlaybackState::Hibernated
                                 | PlaybackState::NoVideo
                         )
-                        || guard.video_path != opened_path
+                        || guard.video_path.as_ref() != opened_path
                     {
                         drop(staged);
                         continue;
@@ -895,7 +923,7 @@ fn run_worker_loop(
                                 | PlaybackState::Hibernated
                                 | PlaybackState::NoVideo
                         )
-                        || guard.video_path != opened_path
+                        || guard.video_path.as_ref() != opened_path
                     {
                         drop(staged);
                         continue;
@@ -968,6 +996,8 @@ fn run_worker_loop(
                 Some(format!("Present error: {e}")),
             );
         } else {
+            // A pause can interrupt the wait after staging a frame.
+            last_frame_pts_hns = Some(frame_ts_hns);
             consecutive_errors = 0;
             frames_since_open = frames_since_open.saturating_add(1);
             // Only evict cold working-set pages mid-playback when total footprint actually exceeds
@@ -1017,37 +1047,68 @@ fn run_worker_loop(
     presenter.release_surfaces(&gpu);
 }
 
-/// Computes the exact presentation interval for the current decoded frame using its
-/// Media Foundation PTS (`timestamp_hns`), cleanly handling VFR videos, playback speed,
-/// downsampling, and seamless EOF wrap-around.
-fn compute_frame_interval_secs(
-    prev_pts_hns: Option<i64>,
-    curr_pts_hns: i64,
-    hit_eof: bool,
-    target_fps: f32,
-    native_fps: f32,
-    fps_cap: u32,
-    speed: f32,
-) -> f64 {
-    let nominal = 1.0 / (target_fps.max(1.0) as f64);
-    if hit_eof {
-        return nominal;
-    }
-    if let Some(prev) = prev_pts_hns {
-        if curr_pts_hns > prev {
-            let pts_delta =
-                (curr_pts_hns - prev) as f64 / 10_000_000.0 / (speed.clamp(0.25, 2.0) as f64);
-            let native_cadence = fps_cap == 0 || target_fps >= native_fps - 0.5;
-            if native_cadence {
-                if pts_delta >= nominal * 0.25 && pts_delta <= nominal * 3.0 {
-                    return pts_delta;
-                }
-            } else if pts_delta >= nominal * 0.5 && pts_delta <= nominal * 2.0 {
-                return pts_delta;
-            }
+/// Advance on every source sample, including those skipped before GPU upload.
+/// Keep the fractional remainder so non-integral rates do not drift.
+#[derive(Default)]
+struct FrameCadence {
+    previous_pts: Option<i64>,
+    last_delta_hns: Option<i64>,
+    elapsed: f64,
+}
+
+impl FrameCadence {
+    fn select(
+        &mut self,
+        pts: i64,
+        restart: bool,
+        nominal_fps: f32,
+        fps_cap: f32,
+        speed: f32,
+    ) -> Option<f64> {
+        let source_period = 1.0 / f64::from(nominal_fps);
+        let period = if fps_cap > 0.0 {
+            1.0 / f64::from(fps_cap)
+        } else {
+            0.0
+        };
+        let ticks_per_second = 10_000_000.0 * f64::from(speed);
+        let Some(prev) = self.previous_pts.replace(pts).filter(|_| !restart) else {
+            // At EOF the PTS wraps. Estimate the last frame's duration from the
+            // previous valid gap so a bad nominal rate cannot stall every loop.
+            let last_step = self
+                .last_delta_hns
+                .take()
+                .map_or(source_period, |delta| delta as f64 / ticks_per_second);
+            self.elapsed = 0.0;
+            return Some(period.max(last_step));
+        };
+
+        let delta_hns = pts.saturating_sub(prev);
+        let delta = delta_hns as f64 / ticks_per_second;
+        let max_delta = (period.max(source_period) * 3.0).max(1.0);
+        let step = if (source_period * 0.05..=max_delta).contains(&delta) {
+            self.last_delta_hns = Some(delta_hns);
+            delta
+        } else {
+            source_period
+        };
+        self.elapsed += step;
+        if step >= period {
+            // Uncapped playback and slow VFR sections keep their actual timing.
+            return Some(std::mem::take(&mut self.elapsed).max(step * 0.5));
         }
+
+        // Round to the nearest sampled frame. Allow for 100 ns timestamp ticks.
+        let tolerance = step * 0.5 + 0.000_001;
+        if self.elapsed + tolerance < period {
+            return None;
+        }
+        if self.elapsed > period + tolerance {
+            return Some(std::mem::take(&mut self.elapsed));
+        }
+        self.elapsed -= period;
+        Some(period)
     }
-    nominal
 }
 
 fn query_qpc_now() -> Option<i64> {
@@ -1144,7 +1205,7 @@ fn update_telemetry(
         t.fps = fps;
         t.video_w = video_w;
         t.video_h = video_h;
-        t.video_path = video_path.to_string();
+        video_path.clone_into(&mut t.video_path);
         t.last_error = last_error;
     }
 }
@@ -1180,19 +1241,95 @@ mod tests {
 
     #[test]
     fn pts_interval_respects_vfr_speed_and_eof_wrap() {
-        // 30fps native VFR frame with 40ms PTS delta (400_000 hns) at 1.0x speed
-        let dt = compute_frame_interval_secs(Some(1_000_000), 1_400_000, false, 30.0, 30.0, 0, 1.0);
+        let mut cadence = FrameCadence::default();
+        cadence.select(1_000_000, true, 30.0, 30.0, 1.0);
+        let dt = cadence.select(1_400_000, false, 30.0, 30.0, 1.0).unwrap();
         assert!((dt - 0.040).abs() < 1e-6);
 
-        // 0.5x playback speed doubles the frame display duration (33.33ms -> 66.67ms)
-        let dt_half =
-            compute_frame_interval_secs(Some(0), 333_333, false, 15.0, 15.0, 0, 0.5);
-        assert!((dt_half - 0.0666666).abs() < 1e-4);
+        cadence.select(0, true, 15.0, 15.0, 0.5);
+        let dt_half = cadence.select(333_333, false, 15.0, 15.0, 0.5).unwrap();
+        assert!((dt_half - 0.0666666).abs() < 1e-6);
 
-        // Seamless EOF wrap falls back cleanly to nominal interval (no backwards PTS jump)
-        let dt_eof =
-            compute_frame_interval_secs(Some(99_000_000), 0, true, 30.0, 30.0, 0, 1.0);
-        assert!((dt_eof - (1.0 / 30.0)).abs() < 1e-6);
+        assert_eq!(cadence.select(0, true, 60.0, 24.0, 1.0), Some(1.0 / 24.0));
+    }
+
+    #[test]
+    fn capped_playback_starts_at_zero_and_tracks_source_time() {
+        for fps in [60_i64, 144, 240, 480] {
+            let mut cadence = FrameCadence::default();
+            let mut ticks = 0;
+            for frame in 0..fps * 60 {
+                let pts = frame * 10_000_000 / fps;
+                if let Some(dt) = cadence.select(pts, frame == 0, fps as f32, 24.0, 1.0) {
+                    assert!((dt - 1.0 / 24.0).abs() < 1e-9);
+                    assert!((frame * 24 - ticks * fps).abs() <= 12);
+                    ticks += 1;
+                }
+            }
+            assert_eq!(ticks, 24 * 60);
+        }
+    }
+
+    #[test]
+    fn actual_pts_control_capping_when_nominal_rate_is_too_low() {
+        // The MKV reader can report 30 fps for a 60 fps stream with millisecond PTS.
+        for (speed, cap, expected) in [
+            (0.75, 24.0, 320),
+            (0.75, 30.0, 400),
+            (1.25, 60.0, 480),
+            (1.0, 30.0, 300),
+            (0.75, 60.0, 600),
+            (1.0, 0.0, 600),
+        ] {
+            let mut cadence = FrameCadence::default();
+            let mut kept = 0;
+            let mut elapsed = 0.0;
+            for i in 0..600 {
+                let pts = (i * 1000 + 30) / 60 * 10_000;
+                if let Some(dt) = cadence.select(pts, i == 0, 30.0 * speed, cap, speed) {
+                    if i > 0 {
+                        elapsed += dt;
+                    }
+                    kept += 1;
+                }
+            }
+            assert_eq!(kept, expected, "speed={speed} cap={cap}");
+            let last_due = if expected < 600 {
+                f64::from(expected - 1) / f64::from(cap)
+            } else {
+                9.983 / f64::from(speed)
+            };
+            assert!((elapsed - last_due).abs() < 1e-6, "speed={speed} cap={cap}");
+            let wrap = cadence.select(0, true, 30.0 * speed, cap, speed).unwrap();
+            // Millisecond rounding can shift the inferred final gap by one tick.
+            let duration = (elapsed + wrap) * f64::from(speed);
+            assert!((duration - 10.0).abs() < 0.0011, "loop duration={duration}");
+        }
+    }
+
+    #[test]
+    fn capped_playback_respects_slower_sections_of_variable_rate_video() {
+        let mut cadence = FrameCadence::default();
+        let mut elapsed = 0.0;
+        let mut kept = 0;
+        for i in 0..25 {
+            if let Some(dt) = cadence.select(i * 400_000, i == 0, 60.0, 24.0, 1.0) {
+                elapsed += dt;
+                kept += 1;
+            }
+        }
+        assert_eq!(kept, 24);
+        assert!((elapsed - 1.0).abs() < 1e-6);
+        for i in 1..=15 {
+            let pts = 9_600_000 + i * 10_000_000 / 15;
+            let dt = cadence.select(pts, false, 60.0, 24.0, 1.0).unwrap();
+            // The first interval also carries the remainder from the 25 fps section.
+            elapsed += dt;
+            assert!((elapsed - 1.0 / 24.0 - pts as f64 / 10_000_000.0).abs() < 1e-6);
+        }
+        for pts in [i64::MIN, 800_000, 800_000, i64::MAX] {
+            assert_eq!(cadence.select(pts, false, 30.0, 30.0, 1.0), Some(1.0 / 30.0));
+        }
     }
 
     #[test]

@@ -1,4 +1,16 @@
 use super::*;
+use windows::Win32::UI::WindowsAndMessaging::{USER_TIMER_MAXIMUM, USER_TIMER_MINIMUM};
+
+fn hibernate_deadline(
+    config: &AppConfig,
+    desired: PlaybackState,
+    occluded_since: Option<Instant>,
+) -> Option<Instant> {
+    if desired != PlaybackState::Paused || config.manual_paused || config.hibernate_delay_secs == 0 {
+        return None;
+    }
+    occluded_since?.checked_add(Duration::from_secs(u64::from(config.hibernate_delay_secs)))
+}
 
 impl DaemonState {
     pub(super) fn schedule_occlusion_eval(&mut self) {
@@ -26,6 +38,28 @@ impl DaemonState {
             self.mf_started = true;
         }
         ok
+    }
+
+    pub(super) fn sync_hibernate_timer(&mut self, deadline: Option<Instant>) {
+        // Geometry checks and WinEvents leave the original occlusion deadline intact.
+        if self.hibernate_deadline == deadline {
+            return;
+        }
+        if self.hibernate_deadline.take().is_some() {
+            unsafe {
+                let _ = KillTimer(self.ctrl_hwnd, TIMER_HIBERNATE_CHECK);
+            }
+        }
+        if let Some(due) = deadline {
+            let delay_ms = due
+                .saturating_duration_since(Instant::now())
+                .as_nanos()
+                .div_ceil(1_000_000)
+                .clamp(USER_TIMER_MINIMUM.into(), USER_TIMER_MAXIMUM.into()) as u32;
+            if unsafe { SetTimer(self.ctrl_hwnd, TIMER_HIBERNATE_CHECK, delay_ms, None) } != 0 {
+                self.hibernate_deadline = Some(due);
+            }
+        }
     }
 
     pub(super) fn disarm_deep_sleep_timer(&mut self) {
@@ -162,6 +196,8 @@ impl DaemonState {
     pub(super) fn enter_deep_sleep(&mut self) {
         self.finish_exit_screensaver();
         self.screensaver_active = false;
+        self.sync_screensaver_idle_timer();
+        self.sync_hibernate_timer(None);
         self.disarm_deep_sleep_timer();
         let keep_guard = self.occlusion_guard_needed();
         self.sync_active_fs_guard(keep_guard);
@@ -224,7 +260,7 @@ impl DaemonState {
         };
 
         let (topology, slot) =
-            build_primary_slot(&gpu, &self.config, self.ctrl_hwnd, desired, fps_cap);
+            build_primary_slot(&gpu, &self.config, self.ctrl_hwnd, desired, fps_cap, None);
         self.topology = topology;
         if let Some(ref s) = slot {
             self.last_primary_desc = Some(s.desc.clone());
@@ -238,7 +274,6 @@ impl DaemonState {
     pub(super) fn evaluate_primary_monitor(&mut self) {
         let now = Instant::now();
         let power = self.power_watcher.state;
-        let mut waiting_hibernate = false;
 
         let desc = self
             .slot
@@ -248,6 +283,7 @@ impl DaemonState {
             .or_else(primary_monitor);
 
         let Some(primary_desc) = desc else {
+            self.sync_hibernate_timer(None);
             self.sync_active_fs_guard(false);
             return;
         };
@@ -290,36 +326,22 @@ impl DaemonState {
             now,
         );
 
-        if desired == PlaybackState::Paused
-            && occ.occluded
-            && self.config.hibernate_delay_secs > 0
-            && !self.config.manual_paused
-        {
-            waiting_hibernate = true;
-        }
-
         if self.screensaver_active {
-            // While the macOS-style seamless screensaver is visible, keep the shared timeline
-            // active unless a fullscreen game, blacklisted app, lock, or display-off interrupts.
-            let interrupt = occ.any_fullscreen
-                || occ.force_hibernate
-                || power.display_off
-                || power.session_locked
-                || power.system_suspended
-                || power.remote_session
-                || !has_video;
-            if interrupt {
-                self.exit_screensaver();
-            } else {
+            // The screensaver covers other windows but still follows power policy.
+            if let Some((state, limit)) = visible_playback(&self.config, power)
+                .filter(|_| has_video && !occ.any_fullscreen && !occ.force_hibernate)
+            {
+                self.sync_hibernate_timer(None);
                 self.disarm_deep_sleep_timer();
                 if let Some(ref slot) = self.slot {
-                    slot.player
-                        .set_state(PlaybackState::Active, self.config.fps_cap);
+                    slot.player.set_state(state, limit);
                 }
                 self.sync_effective_eco_qos();
                 self.sync_screensaver_idle_timer();
                 return;
             }
+            self.exit_screensaver();
+            return; // exit_screensaver re-evaluates desktop visibility.
         }
 
         let is_dormant = matches!(desired, PlaybackState::Hibernated | PlaybackState::NoVideo);
@@ -385,17 +407,8 @@ impl DaemonState {
         self.sync_screensaver_idle_timer();
         self.sync_effective_eco_qos();
 
-        if waiting_hibernate && !self.hibernate_timer_armed {
-            self.hibernate_timer_armed = true;
-            unsafe {
-                let _ = SetTimer(self.ctrl_hwnd, TIMER_HIBERNATE_CHECK, 1000, None);
-            }
-        } else if !waiting_hibernate && self.hibernate_timer_armed {
-            self.hibernate_timer_armed = false;
-            unsafe {
-                let _ = KillTimer(self.ctrl_hwnd, TIMER_HIBERNATE_CHECK);
-            }
-        }
+        let deadline = hibernate_deadline(&self.config, desired, self.occluded_since);
+        self.sync_hibernate_timer(deadline);
     }
 
     pub(super) fn apply_config(&mut self, mut new_cfg: AppConfig) {
@@ -436,6 +449,7 @@ impl DaemonState {
             return;
         }
 
+        let first_frame = self.maybe_sync_static_wallpaper();
         if let Some(ref slot) = self.slot {
             slot.player.update_config(
                 self.config.video_path.clone(),
@@ -445,11 +459,12 @@ impl DaemonState {
                 self.config.dim_percent,
                 self.config.fps_cap,
                 self.config.speed_percent,
+                self.config.playback_mode,
                 slot.desc.width() as u32,
                 slot.desc.height() as u32,
+                first_frame,
             );
         }
-        self.maybe_sync_static_wallpaper();
         self.evaluate_primary_monitor();
         self.refresh_telemetry();
     }
@@ -458,21 +473,22 @@ impl DaemonState {
         self.finish_exit_screensaver();
         self.screensaver_active = false;
         self.slot = None;
+        let first_frame = self.maybe_sync_static_wallpaper();
         if let Some(ref gpu) = self.gpu {
             let init_state = if self.config.manual_paused {
                 PlaybackState::Paused
             } else {
                 PlaybackState::Active
             };
-            let (topology, slot) =
-                build_primary_slot(gpu, &self.config, self.ctrl_hwnd, init_state, self.config.fps_cap);
+            let (topology, slot) = build_primary_slot(
+                gpu, &self.config, self.ctrl_hwnd, init_state, self.config.fps_cap, first_frame,
+            );
             self.topology = topology;
             if let Some(ref s) = slot {
                 self.last_primary_desc = Some(s.desc.clone());
             }
             self.slot = slot;
         }
-        self.maybe_sync_static_wallpaper();
         self.evaluate_primary_monitor();
         self.refresh_telemetry();
     }
@@ -544,13 +560,15 @@ impl DaemonState {
                 self.config.dim_percent,
                 self.config.fps_cap,
                 self.config.speed_percent,
+                self.config.playback_mode,
                 slot.desc.width() as u32,
                 slot.desc.height() as u32,
+                None,
             );
         }
 
         if geom_changed {
-            self.maybe_sync_static_wallpaper();
+            drop(self.maybe_sync_static_wallpaper());
         }
         self.evaluate_primary_monitor();
         self.refresh_telemetry();
@@ -635,14 +653,16 @@ impl DaemonState {
                     self.config.dim_percent,
                     self.config.fps_cap,
                     self.config.speed_percent,
+                    self.config.playback_mode,
                     slot.desc.width() as u32,
                     slot.desc.height() as u32,
+                    None,
                 );
             }
         }
 
         if geom_changed {
-            self.maybe_sync_static_wallpaper();
+            drop(self.maybe_sync_static_wallpaper());
         }
         self.evaluate_primary_monitor();
         if repaired || geom_changed {
@@ -682,20 +702,21 @@ impl DaemonState {
                 } else {
                     PlaybackState::Active
                 };
+                self.gpu = Some(Arc::clone(&gpu_arc));
+                let first_frame = self.maybe_sync_static_wallpaper();
                 let (topology, slot) = build_primary_slot(
                     &gpu_arc,
                     &self.config,
                     self.ctrl_hwnd,
                     init_state,
                     self.config.fps_cap,
+                    first_frame,
                 );
-                self.gpu = Some(gpu_arc);
                 self.topology = topology;
                 if let Some(ref s) = slot {
                     self.last_primary_desc = Some(s.desc.clone());
                 }
                 self.slot = slot;
-                self.maybe_sync_static_wallpaper();
                 self.evaluate_primary_monitor();
                 self.refresh_telemetry();
             }
@@ -706,5 +727,49 @@ impl DaemonState {
             }
         }
     }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::monitor::occlusion::OcclusionResult;
+
+    #[test]
+    fn occlusion_deadline_survives_guard_checks_and_tracks_policy_changes() {
+        let mut config = AppConfig {
+            hibernate_delay_secs: 15,
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let occluded = OcclusionResult {
+            occluded: true,
+            any_fullscreen: false,
+            force_hibernate: false,
+        };
+        for elapsed in [0, 2, 14, 15] {
+            let (desired, _) = evaluate_eco_state(
+                &config,
+                true,
+                Default::default(),
+                occluded,
+                Some(start),
+                start + Duration::from_secs(elapsed),
+            );
+            let expected = (elapsed < 15).then_some(start + Duration::from_secs(15));
+            assert_eq!(hibernate_deadline(&config, desired, Some(start)), expected);
+        }
+
+        let paused = PlaybackState::Paused;
+        config.hibernate_delay_secs = 30;
+        assert_eq!(
+            hibernate_deadline(&config, paused, Some(start)),
+            Some(start + Duration::from_secs(30))
+        );
+        assert_eq!(hibernate_deadline(&config, paused, None), None);
+        config.manual_paused = true;
+        assert_eq!(hibernate_deadline(&config, paused, Some(start)), None);
+        config.manual_paused = false;
+        config.hibernate_delay_secs = 0;
+        assert_eq!(hibernate_deadline(&config, paused, Some(start)), None);
+    }
 }

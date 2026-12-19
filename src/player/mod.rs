@@ -4,6 +4,7 @@ pub mod presenter;
 pub mod transcode;
 pub mod worker;
 
+use crate::config::PlaybackMode;
 use windows::Win32::System::Memory::{SetProcessWorkingSetSizeEx, SETPROCESSWORKINGSETSIZEEX_FLAGS};
 use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::{
@@ -149,9 +150,9 @@ pub const MEMORY_BUDGET_MB: f32 = 256.0;
 /// Chooses the `Paused` decoder retention grace window before evicting `VideoDecoder`:
 /// - Within the 256 MiB budget: keep the decoder warm for `10s` so brief Alt+Tab / messaging
 ///   returns to the exact same frame with 0ms reopen latency and zero keyframe jump.
-/// - Above 256 MiB: evict rapidly after `1.2s` to reclaim DPB memory immediately.
-pub fn choose_pause_grace_ms(footprint_mb: f32) -> u64 {
-    if footprint_mb > MEMORY_BUDGET_MB {
+/// - In Low Usage mode or above 256 MiB: evict rapidly after `1.2s` to reclaim DPB memory immediately.
+pub fn choose_pause_grace_ms(mode: PlaybackMode, footprint_mb: f32) -> u64 {
+    if mode == PlaybackMode::LowUsage || footprint_mb > MEMORY_BUDGET_MB {
         1_200
     } else {
         10_000
@@ -192,9 +193,10 @@ mod tests {
 
     #[test]
     fn memory_budget_tiers_prioritize_continuity_under_256mb_and_reclaim_above() {
-        assert_eq!(choose_pause_grace_ms(120.0), 10_000);
-        assert_eq!(choose_pause_grace_ms(256.0), 10_000);
-        assert_eq!(choose_pause_grace_ms(256.1), 1_200);
+        assert_eq!(choose_pause_grace_ms(PlaybackMode::LowUsage, 120.0), 1_200);
+        assert_eq!(choose_pause_grace_ms(PlaybackMode::HighFidelity, 120.0), 10_000);
+        assert_eq!(choose_pause_grace_ms(PlaybackMode::Balanced, 256.0), 10_000);
+        assert_eq!(choose_pause_grace_ms(PlaybackMode::Balanced, 256.1), 1_200);
 
         assert_eq!(choose_deep_sleep_delay_ms(true, 80.0), 1_200);
         assert_eq!(choose_deep_sleep_delay_ms(false, 160.0), 30_000);

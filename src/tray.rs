@@ -163,7 +163,7 @@ pub fn show_tray_context_menu(
         );
 
         // Quick-switch cascading submenu for up to 6 recent folded wallpaper families
-        let families = crate::player::transcode::fold_library_families(library, active_video);
+        let families = crate::player::transcode::fold_library_families(library, active_video, Default::default());
         if !families.is_empty() {
             if let Ok(sub) = CreatePopupMenu() {
                 for (i, fam) in families.iter().take(CMD_RECENT_MAX).enumerate() {

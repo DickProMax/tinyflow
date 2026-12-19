@@ -13,7 +13,7 @@ use crate::i18n::LanguageSetting;
 use super::autostart::is_autostart_enabled;
 use super::model::{
     format_hex_rgb, parse_hex_rgb, AppConfig, BatteryPolicy, CustomThemeMode, ImportResolution,
-    OcclusionMode, PlaylistOrder, ScaleMode, UiLayout, UiThemeStyle, VideoGroup, PLAYLIST_ON_BOOT,
+    OcclusionMode, PlaybackMode, PlaylistOrder, ScaleMode, UiLayout, UiThemeStyle, VideoGroup, PLAYLIST_ON_BOOT,
     PLAYLIST_ON_VIDEO_END, STAR_PROMPT_USAGE_THRESHOLD_SECS,
 };
 
@@ -89,6 +89,8 @@ impl AppConfig {
         let mut ignore_loaded = false;
         let mut legacy_cover_offset_x: Option<u8> = None;
         let mut screensaver_secs_loaded = false;
+        let mut fps_cap = None;
+        let mut battery_policy = None;
         if let Some(text) = read_config_text_with_recovery(path) {
             let clean = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
             for raw_line in clean.lines() {
@@ -146,7 +148,16 @@ impl AppConfig {
                             }
                         }
                     }
-                    "fps_cap" => cfg.fps_cap = val.parse().unwrap_or(30),
+                    "playback_mode" => cfg.playback_mode = PlaybackMode::from_str(val),
+                    "adaptive_choice" => {
+                        if let Some((name, selected)) = val.split_once('|') {
+                            let mode = PlaybackMode::from_str(name);
+                            if name == mode.as_str() && !selected.is_empty() {
+                                cfg.remember_adaptive_choice(mode, selected);
+                            }
+                        }
+                    }
+                    "fps_cap" => fps_cap = val.parse().ok(),
                     "speed_percent" => cfg.speed_percent = val.parse().unwrap_or(100).clamp(25, 200),
                     "dim_percent" => cfg.dim_percent = val.parse().unwrap_or(0).min(60),
                     "screensaver_idle_secs" => {
@@ -170,7 +181,7 @@ impl AppConfig {
                         let v: u8 = val.parse().unwrap_or(0);
                         cfg.transcode_bitrate_percent = if v == 0 { 0 } else { v.clamp(10, 95) };
                     }
-                    "battery_policy" => cfg.battery_policy = BatteryPolicy::from_str(val),
+                    "battery_policy" => battery_policy = Some(BatteryPolicy::from_str(val)),
                     "occlusion_mode" => cfg.occlusion_mode = OcclusionMode::from_str(val),
                     "hibernate_delay_secs" => cfg.hibernate_delay_secs = val.parse().unwrap_or(15),
                     "hibernate_on_fullscreen" => {
@@ -286,6 +297,8 @@ impl AppConfig {
                 }
             }
         }
+        cfg.fps_cap = fps_cap.unwrap_or_else(|| cfg.playback_mode.fps_cap());
+        cfg.battery_policy = battery_policy.unwrap_or_else(|| cfg.playback_mode.battery_policy());
         if !ignore_loaded && cfg.ignore_occlusion_apps.is_empty() {
             cfg.ignore_occlusion_apps = vec![
                 "rainmeter.exe".to_string(),
@@ -352,6 +365,16 @@ impl AppConfig {
         if self.library != base.library {
             target.library = self.library.clone();
         }
+        for key in base.adaptive_choices.keys() {
+            if !self.adaptive_choices.contains_key(key) {
+                target.adaptive_choices.remove(key);
+            }
+        }
+        for (key, choices) in &self.adaptive_choices {
+            if base.adaptive_choices.get(key) != Some(choices) {
+                target.adaptive_choices.insert(key.clone(), choices.clone());
+            }
+        }
         if self.scale_mode != base.scale_mode {
             target.scale_mode = self.scale_mode;
         }
@@ -360,6 +383,9 @@ impl AppConfig {
         }
         if self.video_cover_offsets_y != base.video_cover_offsets_y {
             target.video_cover_offsets_y = self.video_cover_offsets_y.clone();
+        }
+        if self.playback_mode != base.playback_mode {
+            target.playback_mode = self.playback_mode;
         }
         if self.fps_cap != base.fps_cap {
             target.fps_cap = self.fps_cap;
@@ -509,6 +535,7 @@ impl AppConfig {
         out.push_str(&format!("ui_layout={}\n", self.ui_layout.as_str()));
         out.push_str(&format!("video_path={}\n", self.video_path));
         out.push_str(&format!("scale_mode={}\n", self.scale_mode.as_str()));
+        out.push_str(&format!("playback_mode={}\n", self.playback_mode.as_str()));
         out.push_str(&format!("fps_cap={}\n", self.fps_cap));
         out.push_str(&format!("speed_percent={}\n", self.speed_percent));
         out.push_str(&format!("dim_percent={}\n", self.dim_percent));
@@ -616,6 +643,11 @@ impl AppConfig {
 
         for item in &self.library {
             out.push_str(&format!("library={}\n", item));
+        }
+        for choices in self.adaptive_choices.values() {
+            for (mode, selected) in choices {
+                out.push_str(&format!("adaptive_choice={}|{}\n", mode.as_str(), selected));
+            }
         }
         for (vpath, off) in &self.video_cover_offsets {
             if !vpath.is_empty() && *off != 50 {

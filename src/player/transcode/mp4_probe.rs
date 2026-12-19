@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use windows::core::HSTRING;
 use windows::Win32::Media::MediaFoundation::{
@@ -7,9 +8,12 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
-use crate::config::{is_mp4_file, ImportResolution};
+use crate::config::{is_mp4_file, ImportResolution, PlaybackMode};
+use crate::player::decoder::VideoDecoder;
+use crate::player::gpu::GpuContext;
 
-use super::plan::should_suggest_compression;
+use super::encoder::convert_for_import;
+use super::plan::{should_suggest_compression, TranscodeOptions, TranscodeProgress};
 
 /// Fast, zero-COM, zero-MediaFoundation video dimension probe:
 /// 1. For `.mp4` files, parses the ISO BMFF `tkhd` box directly from head/tail bytes (< 0.1 ms,
@@ -22,21 +26,134 @@ pub fn probe_video_dimensions(input_path: &str) -> Option<(u32, u32)> {
             return Some(dims);
         }
     }
+    with_media_foundation(|| unsafe { probe_dimensions_inner(input_path) })
+}
+
+fn with_media_foundation<T>(probe: impl FnOnce() -> Option<T>) -> Option<T> {
     unsafe {
         let com_inited = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         let mf_ok = MFStartup(MF_VERSION, MFSTARTUP_LITE).is_ok();
-        let dims = if mf_ok {
-            let d = probe_dimensions_inner(input_path);
+        let result = if mf_ok {
+            let result = probe();
             let _ = MFShutdown();
-            d
+            result
         } else {
             None
         };
         if com_inited {
             CoUninitialize();
         }
-        dims
+        result
     }
+}
+
+fn direct_import_candidate(path: &str, options: TranscodeOptions) -> bool {
+    options.crop.is_none()
+        && options.bitrate_percent == 0
+        && Path::new(path)
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| {
+                ["mov", "m4v", "mkv"]
+                    .iter()
+                    .any(|e| ext.eq_ignore_ascii_case(e))
+            })
+}
+
+/// Verify actual decoder-backed surfaces, forward progress, resume and loop seeks.
+/// Media Foundation's reported frame rate can differ from a Matroska track's real cadence.
+fn probe_playback(path: &str, gpu: &GpuContext) -> Option<()> {
+    let mut decoder = VideoDecoder::open_for_playback(path, gpu).ok()?;
+    if !decoder.last_hw_decode {
+        return None;
+    }
+    decoder.duration_hns()?;
+    let next_pts = |decoder: &mut VideoDecoder| {
+        let frame = decoder
+            .read_matching_frame(gpu, false, |_, _, _| true)
+            .ok()??;
+        frame.is_hw_decode.then_some(frame.timestamp_hns)
+    };
+    let first = next_pts(&mut decoder)?;
+    let mut last = first;
+    for _ in 0..3 {
+        let next = next_pts(&mut decoder)?;
+        if next <= last {
+            return None;
+        }
+        last = next;
+    }
+    decoder.seek_to_pts(last).ok()?;
+    if next_pts(&mut decoder)? != last {
+        return None;
+    }
+    decoder.seek_to_start().ok()?;
+    (next_pts(&mut decoder)? == first).then_some(())
+}
+
+/// Run off the UI thread. Share the tray's device or create one temporary device for the
+/// batch. Drop all probe resources before a compatibility conversion allocates its own.
+pub fn import_videos(
+    jobs: &[(String, TranscodeOptions)],
+    prefer_igpu: bool,
+    active_gpu: Option<Arc<GpuContext>>,
+    progress: Option<&Arc<TranscodeProgress>>,
+) -> Vec<Result<PathBuf, String>> {
+    let mut direct: Vec<_> = jobs
+        .iter()
+        .map(|(path, opts)| direct_import_candidate(path, *opts))
+        .collect();
+    // A later file may pass its probe before an earlier file needs conversion.
+    // Only advance the percentage for consecutive completed files at the front.
+    let mut completed_prefix = 0;
+    if direct.contains(&true) {
+        let probed = with_media_foundation(|| {
+            let gpu = active_gpu.or_else(|| GpuContext::new(prefer_igpu).ok().map(Arc::new))?;
+            if !gpu.has_video_support {
+                return None;
+            }
+            for (idx, ((path, _), keep)) in jobs.iter().zip(&mut direct).enumerate() {
+                if !*keep {
+                    continue;
+                }
+                if let Some(progress) = progress {
+                    progress.file_idx.store(idx as u32 + 1, std::sync::atomic::Ordering::Relaxed);
+                }
+                *keep = probe_playback(path, &gpu).is_some();
+                if *keep && idx == completed_prefix {
+                    completed_prefix += 1;
+                    if let Some(progress) = progress {
+                        progress.set_file_progress(idx as u32, 1.0);
+                    }
+                }
+            }
+            Some(())
+        });
+        if probed.is_none() {
+            direct.fill(false);
+        }
+    }
+    jobs.iter()
+        .zip(direct)
+        .enumerate()
+        .map(|(idx, ((path, options), keep))| {
+            if idx < completed_prefix {
+                return Ok(PathBuf::from(path));
+            }
+            if let Some(progress) = progress {
+                progress.set_file_progress(idx as u32, 0.0);
+            }
+            let result = if keep {
+                Ok(PathBuf::from(path))
+            } else {
+                convert_for_import(path, *options, progress, idx as u32)
+            };
+            if let Some(progress) = progress {
+                progress.set_file_progress(idx as u32, 1.0);
+            }
+            result
+        })
+        .collect()
 }
 
 /// Pure-Rust ISO BMFF `tkhd` box parser (< 0.1 ms, zero COM/MF).
@@ -128,37 +245,40 @@ unsafe fn probe_dimensions_inner(input_path: &str) -> Option<(u32, u32)> {
     }
 }
 
-/// Details returned when an imported `.mp4` is detected as oversized / heavy enough that
-/// creating a compressed copy would meaningfully reduce GPU/memory overhead.
-#[derive(Debug, Clone)]
-pub struct OversizeInfo {
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VideoInfo {
     pub width: u32,
     pub height: u32,
-    pub size_mb: f64,
+    pub size_bytes: u64,
 }
 
-/// Inspects an `.mp4` file and returns `Some(OversizeInfo)` ONLY when the video is oversized
-/// enough to risk noticeably higher GPU/RAM usage and compressing to `preset` yields a real reduction:
-/// - Resolution exceeds the chosen preset cap (default `2K` = `2560×1440`, e.g. 4K `3840×2160`), OR
-/// - File size exceeds `120 MB` (very high bitrate for a looping desktop wallpaper).
-///
-/// Returns `None` when `preset == ImportResolution::Original` or the file is already lightweight.
-pub fn inspect_mp4_oversize(input_path: &str, preset: ImportResolution) -> Option<OversizeInfo> {
-    if !is_mp4_file(Path::new(input_path)) {
-        return None;
+impl VideoInfo {
+    pub fn read(path: &str) -> Self {
+        let size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let (width, height) = probe_video_dimensions(path).unwrap_or_default();
+        Self { width, height, size_bytes }
     }
-    let (cap_long, cap_short) = preset.caps()?;
-    let size_bytes = std::fs::metadata(input_path).map(|m| m.len()).unwrap_or(0);
-    let size_mb = size_bytes as f64 / (1024.0 * 1024.0);
-    let (w, h) = probe_video_dimensions(input_path)?;
-    if should_suggest_compression(w, h, size_bytes, cap_long, cap_short) {
-        Some(OversizeInfo {
-            width: w,
-            height: h,
-            size_mb,
-        })
-    } else {
-        None
+
+    pub fn suggests_copy(&self, preset: ImportResolution, mode: PlaybackMode) -> bool {
+        should_suggest_compression(self.width, self.height, self.size_bytes, preset, mode)
     }
 }
 
+#[test]
+fn automatic_import_respects_explicit_transcode_options() {
+    let mut options = TranscodeOptions::default();
+    assert!(direct_import_candidate("scene.MOV", options));
+    assert!(direct_import_candidate("scene.m4v", options));
+    assert!(direct_import_candidate("scene.mkv", options));
+    assert!(!direct_import_candidate("scene.wmv", options));
+    options.bitrate_percent = 70;
+    assert!(!direct_import_candidate("scene.mkv", options));
+    options.bitrate_percent = 0;
+    options.crop = Some(super::TranscodeCropSpec {
+        monitor_w: 1600,
+        monitor_h: 1200,
+        cover_offset_x: 25,
+        cover_offset_y: 50,
+    });
+    assert!(!direct_import_candidate("scene.mov", options));
+}

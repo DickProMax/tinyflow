@@ -7,10 +7,11 @@ impl SettingsApp {
         let s = tr(self.lang);
 
         // 1. Running Status (2x2 KPI grid + Monitor card or Offline InfoBar)
-        let diag_w = (estimate_text_width_dip(s.btn_copy_diag) + 38.0).clamp(112.0, 188.0);
+        // Include the glyph, gap and both insets even with full-width CJK labels.
+        let diag_w = (estimate_text_width_dip(s.btn_copy_diag) + 56.0).max(132.0);
         self.renderer.draw_text(
             s.sec_telemetry,
-            rect(x, y, (x + w - diag_w - SP_2).max(x + 80.0), y + 28.0),
+            rect(x, y, x + w - diag_w - SP_2, y + H_CTRL),
             &self.renderer.font_heading,
             p.text_primary,
             false,
@@ -18,18 +19,18 @@ impl SettingsApp {
             true,
         );
         self.draw_button_v2(
-            rect(x + w - diag_w, y - 1.0, x + w, y + 27.0),
+            rect(x + w - diag_w, y, x + w, y + H_CTRL),
             Some("\u{E8C8}"),
             s.btn_copy_diag,
             ButtonKind::Secondary,
             Action::CopyDiagnostics,
         );
-        y += 32.0;
-        if let Some(tele) = self.telemetry.clone() {
+        y += H_CTRL + SP_2;
+        if let Some(tele) = &self.telemetry {
             let kpis = [
                 (
                     s.kpi_mem,
-                    format!("{:.1} / VRAM {:.0}M", tele.working_set_mb, tele.vram_mb),
+                    format!("RAM {:.1} MiB  ·  VRAM {:.1} MiB", tele.working_set_mb, tele.vram_mb),
                 ),
                 (s.kpi_gpu, short_gpu_name(&tele.adapter_name)),
                 (
@@ -55,7 +56,7 @@ impl SettingsApp {
                 ),
             ];
 
-            let cols = if w < 520.0 { 1usize } else { 2usize };
+            let cols = if w < 480.0 { 1usize } else { 2usize };
             let kw = if cols == 1 { w } else { (w - SP_2) * 0.5 };
             let kh = 56.0;
             let kpi_rows = if cols == 1 { 4 } else { 2 };
@@ -78,7 +79,11 @@ impl SettingsApp {
                 self.renderer.draw_text_tabular(
                     val,
                     rect(kx + SP_3, ky + 26.0, kx + kw - SP_3, ky + 48.0),
-                    &self.renderer.font_body_semi,
+                    if estimate_text_width_dip(val) + SP_4 > kw - SP_3 * 2.0 {
+                        &self.renderer.font_small
+                    } else {
+                        &self.renderer.font_body_semi
+                    },
                     p.text_primary,
                     false,
                     false,
@@ -87,83 +92,95 @@ impl SettingsApp {
             }
             y += kpi_rows as f32 * kh + (kpi_rows - 1) as f32 * SP_2 + SP_3;
 
-            if let Some(ref m) = tele.primary {
-                let b_reattach_w = (estimate_text_width_dip(s.btn_reattach) + 24.0).clamp(96.0, 156.0);
-                let b_trim_w = (estimate_text_width_dip(s.btn_trim) + 24.0).clamp(84.0, 146.0);
-                let stack_btns = w < 620.0;
-                let mon_h = if stack_btns { 56.0 + H_CTRL + SP_3 } else { 60.0 };
-                let mrc = rect(x, y, x + w, y + mon_h);
-                self.draw_card(mrc);
+            if let Some(m) = &tele.primary {
+                // Keep the buttons stationary when the daemon goes to sleep or resumes.
+                let left = x + SP_4;
+                let right = x + w - SP_4;
+                let btn_y = y + 54.0;
+                let btn_bottom = btn_y + H_CTRL;
+                let trim_x = right - (estimate_text_width_dip(s.btn_trim) + 24.0).max(84.0);
+                let reset_x = trim_x - SP_2 - (estimate_text_width_dip(s.btn_reattach) + 24.0).max(96.0);
+                self.draw_card(rect(x, y, x + w, btn_bottom + SP_3));
 
-                let dot_col = state_color(&p, &m.state);
-                self.renderer
-                    .fill_circle(x + SP_4 + 4.0, y + 19.0, 3.8, dot_col);
-
-                let hw = if m.state == "Hibernated" || m.state == "NoVideo" {
-                    s.state_sleeping
-                } else if m.hw_decode {
-                    s.hw_decode_ok
-                } else {
-                    s.sw_decode_warn
-                };
-                let state_lbl = localized_engine_state(self.lang, &m.state);
-                let l1 = format!(
-                    "{}×{}  ·  {}  ·  {}  ·  {}  ·  {:.1} fps",
-                    m.width, m.height, state_lbl, m.render_path, hw, m.fps
-                );
-                let text_right = if stack_btns {
-                    x + w - SP_4
-                } else {
-                    x + w - SP_4 - b_reattach_w - b_trim_w - SP_2 * 2.0
-                };
-                self.renderer.draw_text(
-                    &l1,
-                    rect(x + SP_4 + 14.0, y + 9.0, text_right, y + 29.0),
-                    &self.renderer.font_body_semi,
+                let active = matches!(m.state.as_str(), "Active" | "EcoThrottled");
+                let has_size = m.video_w > 0 && m.video_h > 0;
+                let mut status = localized_engine_state(self.lang, &m.state).to_owned();
+                if m.width > 0 && m.height > 0 {
+                    status.push_str(&format!("  ·  {}×{}", m.width, m.height));
+                }
+                if active && m.fps > 0.0 {
+                    status.push_str(&format!("  ·  {:.1} fps", m.fps));
+                }
+                if active && has_size {
+                    status.push_str("  ·  ");
+                    status.push_str(if m.hw_decode { s.hw_decode_ok } else { s.sw_decode_warn });
+                }
+                self.renderer.fill_circle(left + 4.0, y + 19.0, 3.8, state_color(&p, &m.state));
+                let text_x = left + 14.0;
+                self.renderer.draw_text_tabular(
+                    &status,
+                    rect(text_x, y + 9.0, right, y + 29.0),
+                    if estimate_text_width_dip(&status) + SP_4 > right - text_x {
+                        &self.renderer.font_small
+                    } else {
+                        &self.renderer.font_body_semi
+                    },
                     p.text_primary,
                     false,
                     false,
                     true,
                 );
-                let src_line = if m.video_path.is_empty() {
-                    s.no_video_selected.to_string()
+                let mut src_line = String::new();
+                if m.video_path.is_empty() {
+                    src_line.push_str(s.no_video_selected);
                 } else {
-                    format!("{}×{}  ·  {}", m.video_w, m.video_h, m.video_path)
-                };
+                    if has_size {
+                        src_line.push_str(&format!("{}×{}  ·  ", m.video_w, m.video_h));
+                    }
+                    let name = Path::new(&m.video_path).file_name().and_then(|n| n.to_str());
+                    let available = right - text_x - estimate_text_width_dip(&src_line);
+                    if estimate_text_width_dip(&m.video_path) > available {
+                        src_line.push_str(name.unwrap_or(&m.video_path));
+                    } else {
+                        src_line.push_str(&m.video_path);
+                    }
+                }
                 self.renderer.draw_text(
                     &src_line,
-                    rect(x + SP_4 + 14.0, y + 31.0, text_right, y + 49.0),
-                    &self.renderer.font_caption,
+                    rect(text_x, y + 29.0, right, y + 49.0),
+                    &self.renderer.font_small,
                     p.text_secondary,
                     false,
                     false,
                     true,
                 );
 
-                let (btn_y, rx_reattach, rx_trim) = if stack_btns {
-                    (y + 54.0, x + SP_4, x + SP_4 + b_reattach_w + SP_2)
-                } else {
-                    (
-                        y + (mon_h - H_CTRL) * 0.5,
-                        x + w - SP_4 - b_trim_w - SP_2 - b_reattach_w,
-                        x + w - SP_4 - b_trim_w,
-                    )
-                };
+                if active && m.render_path != "Idle" {
+                    self.renderer.draw_text(
+                        &m.render_path,
+                        rect(text_x, btn_y, reset_x - SP_2, btn_bottom),
+                        &self.renderer.font_caption,
+                        p.text_secondary,
+                        false,
+                        false,
+                        true,
+                    );
+                }
                 self.draw_button_v2(
-                    rect(rx_reattach, btn_y, rx_reattach + b_reattach_w, btn_y + H_CTRL),
+                    rect(reset_x, btn_y, trim_x - SP_2, btn_bottom),
                     None,
                     s.btn_reattach,
                     ButtonKind::Secondary,
                     Action::ReattachDesktop,
                 );
                 self.draw_button_v2(
-                    rect(rx_trim, btn_y, rx_trim + b_trim_w, btn_y + H_CTRL),
+                    rect(trim_x, btn_y, right, btn_bottom),
                     None,
                     s.btn_trim,
                     ButtonKind::Secondary,
                     Action::TrimVram,
                 );
-                y += mon_h;
+                y = btn_bottom + SP_3;
             }
         } else {
             y = self.draw_info_bar(
@@ -306,76 +323,101 @@ impl SettingsApp {
 
         // 3. Installation Card
         y = self.draw_section_label_v2(x, y, w, s.sec_install);
-        let (status_dot, status_text, is_installed) = match &self.install_status {
+        let (status_dot, status_text, install_path, is_installed) = match &self.install_status {
             InstallStatus::InstalledAndRunningFromInstallDir => (
                 p.status_active,
-                format!(
-                    "{}  ·  {}",
-                    s.st_installed,
-                    crate::install::installed_exe_path().display()
-                ),
+                s.st_installed,
+                Some(crate::install::installed_exe_path().display().to_string()),
                 true,
             ),
             InstallStatus::InstalledElsewhere(p_exe) => (
                 p.status_eco,
-                format!("{}  ·  {}", s.st_installed_elsewhere, p_exe.display()),
+                s.st_installed_elsewhere,
+                Some(p_exe.display().to_string()),
                 false,
             ),
-            InstallStatus::PortableInDownloads => (p.status_eco, s.st_portable_dl.to_string(), false),
-            InstallStatus::Portable => (p.status_paused, s.st_portable.to_string(), false),
+            InstallStatus::PortableInDownloads => (p.status_eco, s.st_portable_dl, None, false),
+            InstallStatus::Portable => (p.status_paused, s.st_portable, None, false),
         };
         let inst_lbl = if is_installed {
             s.btn_repair_shortcuts
         } else {
             s.btn_install_now
         };
-        let b_inst_w = (estimate_text_width_dip(inst_lbl) + 26.0).clamp(96.0, 168.0);
+        let b_inst_w = (estimate_text_width_dip(inst_lbl) + 32.0).max(96.0);
         let b_open_w = (estimate_text_width_dip(s.btn_open_folder) + 24.0).clamp(88.0, 156.0);
         let b_rel_w = (estimate_text_width_dip(s.btn_check_update) + 24.0).clamp(88.0, 156.0);
         let btns_total_w = b_inst_w + b_open_w + b_rel_w + SP_2 * 2.0;
-        let inst_two_rows = w < 680.0 || btns_total_w + 240.0 > w;
+        let label_w = estimate_text_width_dip(status_text)
+            .max(install_path.as_deref().map_or(0.0, estimate_text_width_dip));
+        let inst_two_rows = label_w + SP_4 * 2.0 + 14.0 + SP_5 + btns_total_w > w;
+        let status_h = if install_path.is_some() { 56.0 } else { H_ROW_COMPACT };
         let inst_h = if inst_two_rows {
-            H_ROW_COMPACT + H_CTRL + SP_3
+            status_h + H_CTRL + SP_3
         } else {
-            54.0
+            status_h.max(54.0)
         };
 
         self.draw_card(rect(x, y, x + w, y + inst_h));
-        let status_row_h = if inst_two_rows { H_ROW_COMPACT } else { inst_h };
+        let title_cy = if install_path.is_some() {
+            y + 18.0
+        } else if inst_two_rows {
+            y + status_h * 0.5
+        } else {
+            y + inst_h * 0.5
+        };
         self.renderer
-            .fill_circle(x + SP_4 + 4.0, y + status_row_h * 0.5, 3.8, status_dot);
+            .fill_circle(x + SP_4 + 4.0, title_cy, 3.8, status_dot);
         let status_r = if inst_two_rows {
             x + w - SP_4
         } else {
             x + w - SP_4 - btns_total_w - SP_3
         };
         self.renderer.draw_text(
-            &status_text,
-            rect(x + SP_4 + 14.0, y, status_r, y + status_row_h),
+            status_text,
+            rect(x + SP_4 + 14.0, title_cy - 10.0, status_r, title_cy + 10.0),
             &self.renderer.font_body,
             p.text_primary,
             false,
             false,
             true,
         );
-        let (inst_by, b1_x) = if inst_two_rows {
-            (y + H_ROW_COMPACT, x + SP_4)
-        } else {
-            (y + (inst_h - H_CTRL) * 0.5, x + w - SP_4 - btns_total_w)
-        };
+        if let Some(path) = install_path {
+            self.renderer.draw_text(
+                &path,
+                rect(x + SP_4 + 14.0, y + 28.0, status_r, y + 48.0),
+                &self.renderer.font_small,
+                p.text_secondary,
+                false,
+                false,
+                true,
+            );
+        }
+        let inst_by = if inst_two_rows { y + status_h } else { y + (inst_h - H_CTRL) * 0.5 };
+        let b1_x = x + w - SP_4 - btns_total_w;
         let b2_x = b1_x + b_inst_w + SP_2;
         let b3_x = b2_x + b_open_w + SP_2;
-        self.draw_button_v2(
-            rect(b1_x, inst_by, b1_x + b_inst_w, inst_by + H_CTRL),
-            None,
-            inst_lbl,
-            if is_installed {
-                ButtonKind::Secondary
-            } else {
-                ButtonKind::Primary
-            },
-            Action::InstallToMachine,
-        );
+        let install_button = rect(b1_x, inst_by, b1_x + b_inst_w, inst_by + H_CTRL);
+        if self.jobs.installing {
+            self.renderer.fill_round_rect(install_button, R_CTRL, p.control_bg);
+            self.renderer.draw_text(
+                &format!("{inst_lbl}…"),
+                install_button,
+                &self.renderer.font_body,
+                p.text_secondary,
+                true,
+                false,
+                true,
+            );
+        } else {
+            self.draw_button_v2(
+                install_button,
+                None,
+                inst_lbl,
+                if is_installed { ButtonKind::Secondary } else { ButtonKind::Primary },
+                Action::InstallToMachine,
+            );
+        }
         self.draw_button_v2(
             rect(b2_x, inst_by, b2_x + b_open_w, inst_by + H_CTRL),
             None,

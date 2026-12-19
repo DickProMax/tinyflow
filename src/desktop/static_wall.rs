@@ -1,16 +1,16 @@
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use windows::core::{HSTRING, Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice,
-    D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_BIND_RENDER_TARGET, D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
     D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
     D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
     D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
@@ -43,7 +43,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::{AppConfig, ScaleMode};
-use crate::player::decoder::VideoDecoder;
+use crate::player::decoder::{DecodedFrame, VideoColorSpace, VideoDecoder};
 use crate::player::gpu::GpuContext;
 
 const MAX_FRAME_CACHE_FILES: usize = 12;
@@ -114,6 +114,7 @@ pub fn capture_original_wallpaper() -> Option<(String, i32)> {
 
 /// Restores the user's previously backed-up Windows static desktop wallpaper & position.
 pub fn restore_original_wallpaper(original_path: &str, original_pos: i32) {
+    let generation = SYNC_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     if original_path.is_empty()
         || is_tinyflow_fallback_path(original_path)
         || !Path::new(original_path).exists()
@@ -124,7 +125,12 @@ pub fn restore_original_wallpaper(original_path: &str, original_pos: i32) {
     thread::Builder::new()
         .name("tinyflow-static-restore".to_string())
         .spawn(move || {
-            restore_original_wallpaper_blocking(&path_owned, original_pos);
+            let Ok(_guard) = SYNC_LOCK.lock() else {
+                return;
+            };
+            if generation == SYNC_GEN.load(Ordering::Acquire) {
+                restore_original_wallpaper_blocking(&path_owned, original_pos);
+            }
         })
         .ok();
 }
@@ -178,23 +184,147 @@ pub fn restore_original_wallpaper_blocking(original_path: &str, original_pos: i3
 static SYNC_GEN: AtomicU64 = AtomicU64::new(0);
 static SYNC_LOCK: Mutex<()> = Mutex::new(());
 
+pub(crate) fn cancel_pending_sync() {
+    SYNC_GEN.fetch_add(1, Ordering::AcqRel);
+}
+
+// A single independent texture keeps the decoder's entire surface array out
+// of the queue. A frame borrowed for the legacy path stays on its own thread.
+struct StaticFrame {
+    texture: ID3D11Texture2D,
+    texture_desc: D3D11_TEXTURE2D_DESC,
+    subresource_index: u32,
+    display_offset_x: u32,
+    display_offset_y: u32,
+    display_width: u32,
+    display_height: u32,
+    par_num: u32,
+    par_den: u32,
+    color_space: VideoColorSpace,
+}
+
+impl StaticFrame {
+    fn from_frame(frame: &DecodedFrame) -> Self {
+        Self {
+            texture: frame.texture.clone(),
+            texture_desc: frame.texture_desc,
+            subresource_index: frame.subresource_index,
+            display_offset_x: frame.display_offset_x,
+            display_offset_y: frame.display_offset_y,
+            display_width: frame.display_width,
+            display_height: frame.display_height,
+            par_num: frame.par_num,
+            par_den: frame.par_den,
+            color_space: frame.color_space,
+        }
+    }
+
+    fn snapshot(gpu: &GpuContext, frame: &DecodedFrame) -> Option<Self> {
+        // CopySubresourceRegion cannot report an invalid source slice.
+        if frame.texture_desc.MipLevels != 1
+            || frame.texture_desc.SampleDesc.Count != 1
+            || frame.subresource_index >= frame.texture_desc.ArraySize
+        {
+            return None;
+        }
+        let desc = D3D11_TEXTURE2D_DESC {
+            ArraySize: 1,
+            MipLevels: 1,
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: 0,
+            MiscFlags: 0,
+            CPUAccessFlags: 0,
+            ..frame.texture_desc
+        };
+        let mut texture = None;
+        unsafe {
+            gpu.device.CreateTexture2D(&desc, None, Some(&mut texture)).ok()?;
+            let texture = texture?;
+            gpu.context.CopySubresourceRegion(
+                &texture, 0, 0, 0, 0, &frame.texture, frame.subresource_index, None,
+            );
+            Some(Self {
+                texture,
+                texture_desc: desc,
+                subresource_index: 0,
+                ..Self::from_frame(frame)
+            })
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FirstFrameRequest {
+    generation: u64,
+    requested: Arc<AtomicBool>,
+    sender: mpsc::SyncSender<StaticFrame>,
+}
+
+impl FirstFrameRequest {
+    pub(crate) fn capture(self, gpu: &GpuContext, frame: &DecodedFrame) {
+        if self.requested.swap(false, Ordering::AcqRel)
+            && self.generation == SYNC_GEN.load(Ordering::Acquire)
+        {
+            if let Some(snapshot) = StaticFrame::snapshot(gpu, frame) {
+                let _ = self.sender.try_send(snapshot);
+            }
+        }
+    }
+}
+
+struct StaticSync {
+    generation: u64,
+    requested: Arc<AtomicBool>,
+    receiver: Option<mpsc::Receiver<StaticFrame>>,
+}
+
+impl StaticSync {
+    fn channel(generation: u64) -> (Self, FirstFrameRequest) {
+        let requested = Arc::new(AtomicBool::new(false));
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let sync = Self {
+            generation,
+            requested: Arc::clone(&requested),
+            receiver: Some(receiver),
+        };
+        (sync, FirstFrameRequest { generation, requested, sender })
+    }
+
+    fn current(&self) -> bool {
+        self.generation == SYNC_GEN.load(Ordering::Acquire)
+    }
+
+    fn wait_for_frame(&mut self) -> Option<StaticFrame> {
+        // Only the background exporter waits. A paused, already playing or
+        // unavailable player drops the sender and goes straight to fallback.
+        // Disconnect on timeout so late copies cannot queue behind a fallback.
+        let receiver = self.receiver.take()?;
+        self.requested.store(true, Ordering::Release);
+        let frame = receiver.recv_timeout(Duration::from_millis(250)).ok();
+        self.requested.store(false, Ordering::Release);
+        frame
+    }
+}
+
 /// Asynchronously extracts frame 0 of `video_path` into a content-addressed, dim-premultiplied
 /// 24-bit BMP cache (using D3D11VA hardware decode + VideoProcessor HDR10->SDR tone-mapping when
 /// available, with Media Foundation CPU fallback) and applies it to the primary monitor's Windows
 /// static desktop wallpaper so Hibernate / Deep Sleep / wake / exit never flashes.
 /// Serialized with a generation counter so rapid wallpaper switching skips stale jobs cleanly.
-pub fn sync_first_frame_async(
+pub(crate) fn sync_first_frame_async(
     video_path: String,
     scale_mode: ScaleMode,
     cover_offset_x: u8,
     cover_offset_y: u8,
     dim_percent: u8,
     gpu: Option<Arc<GpuContext>>,
-) {
+) -> Option<FirstFrameRequest> {
     if video_path.is_empty() {
-        return;
+        return None;
     }
-    let my_gen = SYNC_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let generation = SYNC_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let (mut sync, request) = StaticSync::channel(generation);
+    let gpu = gpu.as_ref().filter(|g| g.has_video_support).map(Arc::downgrade);
     let clamped_offset_x = cover_offset_x.min(100);
     let clamped_offset_y = cover_offset_y.min(100);
     let clamped_dim = dim_percent.min(60);
@@ -202,10 +332,7 @@ pub fn sync_first_frame_async(
         .name("tinyflow-static-sync".to_string())
         .stack_size(256 * 1024)
         .spawn(move || {
-            let Ok(_guard) = SYNC_LOCK.lock() else {
-                return;
-            };
-            if SYNC_GEN.load(Ordering::Acquire) != my_gen {
+            if !sync.current() {
                 return;
             };
             let _ = sync_first_frame_blocking(
@@ -214,10 +341,12 @@ pub fn sync_first_frame_async(
                 clamped_offset_x,
                 clamped_offset_y,
                 clamped_dim,
-                gpu.as_deref(),
+                gpu,
+                &mut sync,
             );
         })
-        .ok();
+        .ok()?;
+    Some(request)
 }
 
 fn sync_first_frame_blocking(
@@ -226,7 +355,8 @@ fn sync_first_frame_blocking(
     cover_offset_x: u8,
     cover_offset_y: u8,
     dim_percent: u8,
-    gpu: Option<&GpuContext>,
+    gpu: Option<Weak<GpuContext>>,
+    sync: &mut StaticSync,
 ) -> Result<(), String> {
     unsafe {
         let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
@@ -237,13 +367,17 @@ fn sync_first_frame_blocking(
             cover_offset_y,
             dim_percent,
             gpu,
+            sync,
         );
         if com_ok {
             CoUninitialize();
         }
-        crate::player::trim_working_set();
         res
     }
+}
+
+fn frame_cached(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.len() > 54)
 }
 
 fn frame_cache_dir() -> PathBuf {
@@ -287,19 +421,15 @@ fn compute_frame_cache_key(
     h
 }
 
-fn file_meta_signature(path: &Path) -> (u64, u64) {
-    match std::fs::metadata(path) {
-        Ok(m) => {
-            let secs = m
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            (m.len(), secs)
-        }
-        Err(_) => (0, 0),
-    }
+fn file_meta_signature(path: &Path) -> Option<(u64, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    let secs = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some((m.len(), secs))
 }
 
 /// Evicts oldest cached BMP frames beyond `max_files` or `max_bytes`, always keeping `keep_path`.
@@ -376,12 +506,12 @@ unsafe fn extract_and_apply(
     cover_offset_x: u8,
     cover_offset_y: u8,
     dim_percent: u8,
-    gpu: Option<&GpuContext>,
+    gpu: Option<Weak<GpuContext>>,
+    sync: &mut StaticSync,
 ) -> Result<(), String> {
-    let src_path = Path::new(video_path);
-    if video_path.is_empty() || !src_path.exists() {
+    let Some((file_len, mtime_secs)) = file_meta_signature(Path::new(video_path)) else {
         return Ok(());
-    }
+    };
     let pos = match scale_mode {
         ScaleMode::Cover => DWPOS_FILL,
         ScaleMode::Contain => DWPOS_FIT,
@@ -390,7 +520,6 @@ unsafe fn extract_and_apply(
 
     let mon_dims = crate::desktop::primary_monitor()
         .map(|m| (m.width().max(2) as u32, m.height().max(2) as u32));
-    let (file_len, mtime_secs) = file_meta_signature(src_path);
     let cache_key = compute_frame_cache_key(
         video_path,
         file_len,
@@ -404,62 +533,81 @@ unsafe fn extract_and_apply(
     let cache_dir = frame_cache_dir();
     let bmp_path = cache_dir.join(format!("frame_{cache_key:016x}.bmp"));
 
-    let dw = CoCreateInstance::<_, IDesktopWallpaper>(&DesktopWallpaper, None, CLSCTX_ALL).ok();
-
-    // Fast path: content-addressed cache hit (<1ms, zero MF/GPU decode spike)
-    if let Ok(meta) = std::fs::metadata(&bmp_path) {
-        if meta.len() > 54 {
-            apply_wallpaper_bmp(dw.as_ref(), &bmp_path, pos);
-            return Ok(());
-        }
+    // The player offers frame zero only once. Request it while an older export
+    // may still be finishing, before serializing GPU readback and Explorer calls.
+    let snapshot = if gpu.is_some() && !frame_cached(&bmp_path) && sync.current() {
+        sync.wait_for_frame()
+    } else {
+        None
+    };
+    let Ok(_guard) = SYNC_LOCK.lock() else {
+        return Ok(());
+    };
+    if !sync.current() {
+        return Ok(());
     }
+    // The previous exporter may have populated or pruned the cache in the meantime.
+    let cached = frame_cached(&bmp_path);
+    if cached {
+        drop(snapshot);
+    } else {
+        let device = gpu.and_then(|weak| weak.upgrade());
+        let gpu = device.as_deref();
+        let reused = gpu.is_some_and(|g| {
+            snapshot.is_some_and(|frame| {
+                export_gpu_frame(
+                    g, &frame, &bmp_path, scale_mode, cover_offset_x, cover_offset_y,
+                    dim_percent, mon_dims,
+                ).is_ok()
+            })
+        });
 
-    // Cache miss: start Media Foundation for this extraction pass and prefer GPU D3D11VA +
-    // VideoProcessor (HDR10->SDR tone mapping + zero CPU 4K decode spike), falling back to CPU MF.
-    let mf_ok = MFStartup(MF_VERSION, MFSTARTUP_LITE).is_ok();
-    if !mf_ok {
-        return Err("MFStartup failed".to_string());
-    }
-    let extract_res = (|| {
-        if let Some(g) = gpu {
-            if g.has_video_support
-                && extract_first_frame_bmp_gpu(
-                    g,
-                    video_path,
-                    &bmp_path,
-                    scale_mode,
-                    cover_offset_x,
-                    cover_offset_y,
-                    dim_percent,
-                    mon_dims,
+        if !reused && sync.current() {
+            // A missing frame, unsupported texture or late worker still has
+            // the independent hardware path and ultimately the CPU reader.
+            MFStartup(MF_VERSION, MFSTARTUP_LITE).map_err(|e| e.to_string())?;
+            let result = if gpu.is_some_and(|g| {
+                extract_first_frame_bmp_gpu(
+                    g, video_path, &bmp_path, scale_mode, cover_offset_x, cover_offset_y,
+                    dim_percent, mon_dims,
+                ).is_ok()
+            }) {
+                Ok(())
+            } else {
+                extract_first_frame_bmp_cpu(
+                    video_path, &bmp_path, scale_mode, cover_offset_x, cover_offset_y,
+                    dim_percent, mon_dims,
                 )
-                .is_ok()
-            {
-                return Ok(());
-            }
+            };
+            let _ = MFShutdown();
+            crate::player::trim_working_set();
+            result?;
         }
-        extract_first_frame_bmp_cpu(
-            video_path,
-            &bmp_path,
-            scale_mode,
-            cover_offset_x,
-            cover_offset_y,
-            dim_percent,
-            mon_dims,
-        )
-    })();
-    let _ = MFShutdown();
-    extract_res?;
+    }
 
-    apply_wallpaper_bmp(dw.as_ref(), &bmp_path, pos);
-    prune_frame_cache(
-        &cache_dir,
-        &bmp_path,
-        MAX_FRAME_CACHE_FILES,
-        MAX_FRAME_CACHE_BYTES,
-    );
-
+    if !sync.current() {
+        return Ok(());
+    }
+    let dw = CoCreateInstance::<_, IDesktopWallpaper>(&DesktopWallpaper, None, CLSCTX_ALL).ok();
+    if sync.current() {
+        apply_wallpaper_bmp(dw.as_ref(), &bmp_path, pos);
+        if !cached {
+            prune_frame_cache(&cache_dir, &bmp_path, MAX_FRAME_CACHE_FILES, MAX_FRAME_CACHE_BYTES);
+        }
+    }
     Ok(())
+}
+
+fn decode_first_gpu_frame(
+    gpu: &GpuContext,
+    video_path: &str,
+) -> Result<(VideoDecoder, DecodedFrame), String> {
+    let mut decoder = VideoDecoder::open(video_path, gpu).map_err(|e| e.to_string())?;
+    let frame = decoder
+        .read_next_frame(gpu)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "no GPU frame decoded".to_string())?;
+    Ok((decoder, frame))
 }
 
 /// Hardware-accelerated Frame-0 extractor: decodes via `VideoDecoder` (D3D11VA) and converts
@@ -476,14 +624,80 @@ unsafe fn extract_first_frame_bmp_gpu(
     dim_percent: u8,
     mon_dims: Option<(u32, u32)>,
 ) -> Result<(), String> {
-    let mut decoder = VideoDecoder::open(video_path, gpu).map_err(|e| e.to_string())?;
-    let frame = decoder
-        .read_next_frame(gpu)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "no GPU frame decoded".to_string())?;
+    let export = |input: &StaticFrame| {
+        export_gpu_frame(
+            gpu, input, bmp_path, scale_mode, cover_offset_x, cover_offset_y, dim_percent, mon_dims,
+        )
+    };
+    let (decoder, frame) = decode_first_gpu_frame(gpu, video_path)?;
+    if frame.texture_desc.ArraySize > 1 {
+        if let Some(snapshot) = StaticFrame::snapshot(gpu, &frame) {
+            // Submit the copy and release the decoder pool before allocating
+            // the full-size BGRA render target and readback texture.
+            drop(frame);
+            drop(decoder);
+            gpu.context.Flush();
+            let result = export(&snapshot);
+            if !matches!(result, Err(FrameExportError::RejectedInput(_))) || gpu.is_device_lost() {
+                return result.map_err(String::from);
+            }
+            // Some drivers accept the copy but require a decoder-bound
+            // texture for video processing. Retry directly once.
+            drop(snapshot);
+            let (_decoder, frame) = decode_first_gpu_frame(gpu, video_path)?;
+            return export(&StaticFrame::from_frame(&frame)).map_err(String::from);
+        }
+    }
+    export(&StaticFrame::from_frame(&frame)).map_err(String::from)
+}
 
-    let mut src_desc = D3D11_TEXTURE2D_DESC::default();
-    frame.texture.GetDesc(&mut src_desc);
+#[derive(Debug)]
+enum FrameExportError {
+    RejectedInput(String),
+    Other(String),
+}
+
+impl From<String> for FrameExportError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<FrameExportError> for String {
+    fn from(error: FrameExportError) -> Self {
+        match error {
+            FrameExportError::RejectedInput(message) | FrameExportError::Other(message) => message,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn export_gpu_frame(
+    gpu: &GpuContext,
+    frame: &StaticFrame,
+    bmp_path: &Path,
+    scale_mode: ScaleMode,
+    cover_offset_x: u8,
+    cover_offset_y: u8,
+    dim_percent: u8,
+    mon_dims: Option<(u32, u32)>,
+) -> Result<(), FrameExportError> {
+    let (rt_tex, desc) = render_gpu_frame(
+        gpu, frame, scale_mode, cover_offset_x, cover_offset_y, mon_dims,
+    )?;
+    // A 4K BGRA readback now needs 3.75 MiB instead of another 31.6 MiB.
+    write_gpu_bmp(gpu, &rt_tex, desc, bmp_path, dim_percent, 256)
+}
+
+unsafe fn render_gpu_frame(
+    gpu: &GpuContext,
+    frame: &StaticFrame,
+    scale_mode: ScaleMode,
+    cover_offset_x: u8,
+    cover_offset_y: u8,
+    mon_dims: Option<(u32, u32)>,
+) -> Result<(ID3D11Texture2D, D3D11_TEXTURE2D_DESC), FrameExportError> {
+    let src_desc = frame.texture_desc;
     let par = if frame.par_num > 0 && frame.par_den > 0 {
         frame.par_num as f64 / frame.par_den as f64
     } else {
@@ -577,8 +791,10 @@ unsafe fn extract_first_frame_bmp_gpu(
             &in_view_desc,
             Some(&mut in_view),
         )
-        .map_err(|e| e.to_string())?;
-    let in_view = in_view.ok_or_else(|| "CreateVideoProcessorInputView failed".to_string())?;
+        .map_err(|e| FrameExportError::RejectedInput(e.to_string()))?;
+    let in_view = in_view.ok_or_else(|| {
+        FrameExportError::RejectedInput("CreateVideoProcessorInputView failed".to_string())
+    })?;
 
     let src_rect = RECT {
         left: crop_x as i32,
@@ -611,9 +827,20 @@ unsafe fn extract_first_frame_bmp_gpu(
     }];
     let blt_res = video_context.VideoProcessorBlt(&processor, &out_view, 0, &streams);
     std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface);
-    blt_res.map_err(|e| e.to_string())?;
+    blt_res.map_err(|e| FrameExportError::RejectedInput(e.to_string()))?;
+    Ok((rt_tex, rt_desc))
+}
 
+unsafe fn write_gpu_bmp(
+    gpu: &GpuContext,
+    rt_tex: &ID3D11Texture2D,
+    rt_desc: D3D11_TEXTURE2D_DESC,
+    bmp_path: &Path,
+    dim_percent: u8,
+    strip_height: u32,
+) -> Result<(), FrameExportError> {
     let mut stage_desc = rt_desc;
+    stage_desc.Height = rt_desc.Height.min(strip_height.max(1));
     stage_desc.Usage = D3D11_USAGE_STAGING;
     stage_desc.BindFlags = 0;
     stage_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
@@ -623,33 +850,52 @@ unsafe fn extract_first_frame_bmp_gpu(
         .map_err(|e| e.to_string())?;
     let stage_tex = stage_tex.ok_or_else(|| "CreateTexture2D staging failed".to_string())?;
 
-    gpu.context.CopyResource(&stage_tex, &rt_tex);
-
     if let Some(parent) = bmp_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
 
-    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-    gpu.context
-        .Map(&stage_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-        .map_err(|e| e.to_string())?;
-    let write_res = if !mapped.pData.is_null() && mapped.RowPitch > 0 {
-        write_bgra_bmp_region(
-            bmp_path,
-            out_w,
-            out_h,
-            mapped.pData as *const u8,
-            mapped.RowPitch as i32,
-            0,
-            0,
-            dim_percent,
-        )
-        .map_err(|e| e.to_string())
-    } else {
-        Err("mapped staging surface invalid".to_string())
-    };
-    gpu.context.Unmap(&stage_tex, 0);
-    write_res
+    let width = rt_desc.Width;
+    let height = rt_desc.Height;
+    write_bmp(bmp_path, width, height, |writer, row| {
+        // BMP stores rows bottom-up. Reuse one staging texture and only read
+        // the copied rows in the final, potentially shorter, top strip.
+        let mut bottom = height;
+        while bottom > 0 {
+            let top = bottom.saturating_sub(stage_desc.Height);
+            if stage_desc.Height == height {
+                gpu.context.CopyResource(&stage_tex, rt_tex);
+            } else {
+                let region = D3D11_BOX {
+                    left: 0,
+                    top,
+                    front: 0,
+                    right: width,
+                    bottom,
+                    back: 1,
+                };
+                gpu.context.CopySubresourceRegion(
+                    &stage_tex, 0, 0, 0, 0, rt_tex, 0, Some(&region),
+                );
+            }
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            gpu.context
+                .Map(&stage_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .map_err(std::io::Error::other)?;
+            let result = if !mapped.pData.is_null() && mapped.RowPitch >= width * 4 {
+                write_bgra_rows(
+                    writer, row, width, bottom - top, mapped.pData.cast(), mapped.RowPitch as i32,
+                    dim_percent,
+                )
+            } else {
+                Err(std::io::Error::other("mapped staging surface invalid"))
+            };
+            gpu.context.Unmap(&stage_tex, 0);
+            result?;
+            bottom = top;
+        }
+        Ok(())
+    })
+    .map_err(|e| FrameExportError::Other(e.to_string()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -756,13 +1002,13 @@ unsafe fn extract_first_frame_bmp_cpu(
         let _ = std::fs::create_dir_all(parent);
     }
 
-    let mut written = false;
+    let mut written = None;
     if let Ok(buf2d) = buffer.cast::<IMF2DBuffer>() {
         let mut scan0 = std::ptr::null_mut();
         let mut pitch = 0i32;
         if buf2d.Lock2D(&mut scan0, &mut pitch).is_ok() {
             if !scan0.is_null() && pitch != 0 {
-                let _ = write_bgra_bmp_region(
+                written = Some(write_bgra_bmp_region(
                     bmp_path,
                     out_w,
                     out_h,
@@ -771,19 +1017,18 @@ unsafe fn extract_first_frame_bmp_cpu(
                     crop_x,
                     crop_y,
                     dim_percent,
-                );
-                written = true;
+                ));
             }
             let _ = buf2d.Unlock2D();
         }
     }
-    if !written {
+    if written.is_none() {
         let mut ptr = std::ptr::null_mut();
         let mut cur_len = 0u32;
         if buffer.Lock(&mut ptr, None, Some(&mut cur_len)).is_ok() {
             let stride = (width * 4) as i32;
             if !ptr.is_null() && cur_len >= width * height * 4 {
-                let _ = write_bgra_bmp_region(
+                written = Some(write_bgra_bmp_region(
                     bmp_path,
                     out_w,
                     out_h,
@@ -792,16 +1037,14 @@ unsafe fn extract_first_frame_bmp_cpu(
                     crop_x,
                     crop_y,
                     dim_percent,
-                );
-                written = true;
+                ));
             }
             let _ = buffer.Unlock();
         }
     }
-    if !written {
-        return Err("failed to read RGB32 buffer".to_string());
-    }
-    Ok(())
+    written
+        .ok_or_else(|| "failed to read RGB32 buffer".to_string())?
+        .map_err(|e| e.to_string())
 }
 
 /// Removes TinyFlow's temporary `static_fallback*.bmp` and cached `frames/*.bmp` files (used during uninstall).
@@ -947,6 +1190,20 @@ unsafe fn write_bgra_bmp_region(
     crop_y: u32,
     dim_percent: u8,
 ) -> std::io::Result<()> {
+    let origin = scan0
+        .offset(crop_y as isize * pitch as isize)
+        .add(crop_x as usize * 4);
+    write_bmp(path, width, height, |writer, row| {
+        write_bgra_rows(writer, row, width, height, origin, pitch, dim_percent)
+    })
+}
+
+fn write_bmp(
+    path: &Path,
+    width: u32,
+    height: u32,
+    write_rows: impl FnOnce(&mut BufWriter<File>, &mut [u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let row_bytes = ((width * 3 + 3) & !3) as usize;
     let img_size = row_bytes * height as usize;
     let file_size = 54 + img_size;
@@ -967,15 +1224,30 @@ unsafe fn write_bgra_bmp_region(
     let tmp = path.with_extension(format!("bmp.{}.tmp", std::process::id()));
     let f = File::create(&tmp)?;
     let mut writer = BufWriter::with_capacity(256 * 1024, f);
-    writer.write_all(&header)?;
-
-    let clamped_dim = dim_percent.min(60);
     let mut row = vec![0u8; row_bytes];
-    let x_byte_off = crop_x as usize * 4;
+    let result = writer.write_all(&header)
+        .and_then(|_| write_rows(&mut writer, &mut row))
+        .and_then(|_| writer.flush());
+    drop(writer);
+    let result = result.and_then(|_| crate::config::atomic_replace_file(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+unsafe fn write_bgra_rows(
+    writer: &mut BufWriter<File>,
+    row: &mut [u8],
+    width: u32,
+    height: u32,
+    scan0: *const u8,
+    pitch: i32,
+    dim_percent: u8,
+) -> std::io::Result<()> {
+    let clamped_dim = dim_percent.min(60);
     for y in (0..height as isize).rev() {
-        let src_row = scan0
-            .offset((crop_y as isize + y) * pitch as isize)
-            .add(x_byte_off);
+        let src_row = scan0.offset(y * pitch as isize);
         if clamped_dim == 0 {
             for x in 0..width as usize {
                 let p = src_row.add(x * 4);
@@ -991,17 +1263,112 @@ unsafe fn write_bgra_bmp_region(
                 row[x * 3 + 2] = apply_dim_channel(*p.add(2), clamped_dim);
             }
         }
-        writer.write_all(&row)?;
+        writer.write_all(row)?;
     }
-    writer.flush()?;
-    drop(writer);
-    crate::config::atomic_replace_file(&tmp, path)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_snapshot_falls_back_if_player_drops_request() {
+        let (mut sync, request) = StaticSync::channel(SYNC_GEN.load(Ordering::Acquire));
+        assert!(!request.requested.load(Ordering::Acquire));
+        drop(request);
+        assert!(sync.wait_for_frame().is_none());
+        assert!(!sync.requested.load(Ordering::Acquire));
+        assert!(sync.receiver.is_none());
+    }
+
+    #[test]
+    fn failed_readback_preserves_previous_bitmap() {
+        let path = std::env::temp_dir().join(format!("tinyflow_strips_{}.bmp", std::process::id()));
+        std::fs::write(&path, b"previous").unwrap();
+        let result = write_bmp(&path, 2, 2, |writer, row| {
+            writer.write_all(row)?;
+            Err(std::io::Error::other("second strip failed"))
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+        assert!(!path.with_extension(format!("bmp.{}.tmp", std::process::id())).exists());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires Windows D3D11 video support and a local H.264 test clip"]
+    fn static_snapshot_matches_independent_decode() {
+        let path = std::env::var("TINYFLOW_TEST_VIDEO").unwrap_or_else(|_| {
+            concat!(env!("CARGO_MANIFEST_DIR"), "/assets/default_sunset_waves_2k.mp4").to_owned()
+        });
+        assert!(Path::new(&path).is_file(), "missing video fixture: {path}");
+        let base = std::env::temp_dir().join(format!("tinyflow_snapshot_{}", std::process::id()));
+        let shared = base.with_extension("shared.bmp");
+        let separate = base.with_extension("separate.bmp");
+        let direct = base.with_extension("direct.bmp");
+        let dims = Some((3200, 2000));
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            MFStartup(MF_VERSION, MFSTARTUP_LITE).unwrap();
+            {
+                let gpu = GpuContext::new_for_display(true, None).expect("D3D11 GPU unavailable");
+                assert!(gpu.has_video_support, "D3D11 video processing unavailable");
+                let mut decoder = VideoDecoder::open_for_playback(&path, &gpu).unwrap();
+                let frame = decoder.read_next_frame(&gpu).unwrap().expect("missing first frame");
+                let (mut sync, request) = StaticSync::channel(SYNC_GEN.load(Ordering::Acquire));
+                let original_texture = frame.texture.as_raw() as usize;
+                thread::scope(|scope| {
+                    let gpu_ref = &gpu;
+                    let output = &shared;
+                    let receiver = scope.spawn(move || {
+                        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+                        assert!(!frame_cached(output));
+                        let snapshot = sync.wait_for_frame().expect("first-frame handoff failed");
+                        assert_ne!(snapshot.texture.as_raw() as usize, original_texture);
+                        assert_eq!(snapshot.texture_desc.ArraySize, 1);
+                        export_gpu_frame(
+                            gpu_ref, &snapshot, output, ScaleMode::Cover, 50, 50, 20, dims,
+                        ).unwrap();
+                        drop(snapshot);
+                        assert!(frame_cached(output));
+                        CoUninitialize();
+                    });
+                    let start = std::time::Instant::now();
+                    while !request.requested.load(Ordering::Acquire) {
+                        assert!(start.elapsed() < Duration::from_secs(2), "exporter did not start");
+                        thread::yield_now();
+                    }
+                    request.capture(&gpu, &frame);
+                    drop(frame);
+                    drop(decoder);
+                    receiver.join().unwrap();
+                });
+                extract_first_frame_bmp_gpu(
+                    &gpu, &path, &separate, ScaleMode::Cover, 50, 50, 20, dims,
+                ).unwrap();
+                // Reference the decoder's original slice directly so a bad
+                // snapshot copy cannot pass by matching another bad copy.
+                let (_decoder, frame) = decode_first_gpu_frame(&gpu, &path).unwrap();
+                let (target, desc) = render_gpu_frame(
+                    &gpu, &StaticFrame::from_frame(&frame), ScaleMode::Cover, 50, 50, dims,
+                ).unwrap();
+                // Exercise the full CopyResource path as the reference for
+                // the two strip-based exports, including a partial top strip.
+                write_gpu_bmp(&gpu, &target, desc, &direct, 20, desc.Height).unwrap();
+            }
+            MFShutdown().unwrap();
+            CoUninitialize();
+        }
+        let reference = std::fs::read(&direct).unwrap();
+        std::fs::remove_file(direct).unwrap();
+        assert!(reference.len() > 54);
+        for output in [shared, separate] {
+            let actual = std::fs::read(&output).unwrap();
+            std::fs::remove_file(&output).unwrap();
+            assert!(actual == reference, "first-frame BMP differs from direct decode: {output:?}");
+        }
+    }
 
     #[test]
     fn detects_tinyflow_fallback_bmp_paths() {

@@ -68,11 +68,11 @@ pub fn run_self_test(video_path: &str) {
     );
 
     if !video_path.is_empty() {
-        match player::decoder::VideoDecoder::open(video_path, &gpu) {
+        match player::decoder::VideoDecoder::open_for_playback(video_path, &gpu) {
             Ok(mut dec) => {
                 println!(
                     "Video opened   : {}x{} @ {:.2} fps ({:?})",
-                    dec.width, dec.height, dec.native_fps, dec.color_space
+                    dec.width, dec.height, dec.frame_rate.fps(), dec.color_space
                 );
                 unsafe {
                     let hinst = GetModuleHandleW(None).unwrap_or_default();
@@ -103,36 +103,63 @@ pub fn run_self_test(video_path: &str) {
                             let mut sw_frames = 0u32;
                             let mut dpb_slices = 0u32;
                             let mut dpb_bind = 0u32;
-                            let mut last_sample = None;
+                            let mut presented = 0;
+                            let mut backend = dec.backend_name();
+                            println!("Decoder backend: {backend}");
                             for i in 0..75 {
-                                if let Ok(Some(frame)) = dec.read_next_frame(&gpu) {
-                                    if dpb_slices == 0 {
-                                        let mut td = windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC::default();
-                                        frame.texture.GetDesc(&mut td);
-                                        dpb_slices = td.ArraySize;
-                                        dpb_bind = td.BindFlags;
+                                let frame = match dec.read_next_frame(&gpu) {
+                                    Ok(Some(frame)) => frame,
+                                    Ok(None) => {
+                                        eprintln!("No frame available at sample {i}");
+                                        break;
                                     }
-                                    if frame.is_hw_decode {
-                                        hw_frames += 1;
-                                    } else {
-                                        sw_frames += 1;
+                                    Err(e) => {
+                                        eprintln!("Decode failed at sample {i}: {e}");
+                                        break;
                                     }
-                                    let _ = pres.present(&gpu, &frame);
-                                    if i == 14 {
+                                };
+                                if backend != dec.backend_name() {
+                                    backend = dec.backend_name();
+                                    println!("Decoder changed: {backend} at frame {i}");
+                                    dpb_slices = 0;
+                                }
+                                if dpb_slices != frame.texture_desc.ArraySize {
+                                    dpb_slices = frame.texture_desc.ArraySize;
+                                    dpb_bind = frame.texture_desc.BindFlags;
+                                    if let Some(bytes) = player::decoder::decoder_array_bytes(&frame.texture_desc) {
                                         println!(
-                                            "Cold-Open Peak : RAM {:.1} MB | VRAM {:.1} MB (DPB ArraySize={}, bind=0x{:X})",
-                                            current_working_set_mb(),
-                                            gpu.current_vram_mb(),
+                                            "Decoder array  : {}x{} x {} slices, {:.1} MiB payload",
+                                            frame.texture_desc.Width,
+                                            frame.texture_desc.Height,
                                             dpb_slices,
-                                            dpb_bind
+                                            bytes as f64 / 1_048_576.0,
                                         );
-                                        player::trim_working_set();
-                                    }
-                                    if i == 74 {
-                                        last_sample = Some(frame);
                                     }
                                 }
+                                if frame.is_hw_decode {
+                                    hw_frames += 1;
+                                } else {
+                                    sw_frames += 1;
+                                }
+                                let result = pres.stage_frame(&gpu, frame)
+                                    .and_then(|staged| pres.commit_staged(&gpu, staged));
+                                if let Err(e) = result {
+                                    eprintln!("Presentation failed at sample {i}: {e}");
+                                    break;
+                                }
+                                presented += 1;
+                                if i == 14 {
+                                    println!(
+                                        "Cold-Open Peak : RAM {:.1} MB | VRAM {:.1} MB (DPB ArraySize={}, bind=0x{:X})",
+                                        current_working_set_mb(),
+                                        gpu.current_vram_mb(),
+                                        dpb_slices,
+                                        dpb_bind
+                                    );
+                                    player::trim_working_set();
+                                }
                             }
+                            println!("Presented      : {presented}/75");
                             println!("Decoded frames : hw={hw_frames}, sw={sw_frames}");
                             println!("Render path    : {}", pres.active_path().label());
                             if let Some(ref reason) = pres.last_mpo_fallback_reason {
@@ -144,6 +171,11 @@ pub fn run_self_test(video_path: &str) {
                                 gpu.current_vram_mb()
                             );
                             // Simulate Pause Freeze-Frame Decoder Eviction (screen holds frame, decoder dropped)
+                            let last_sample = if pres.is_holding_dpb() {
+                                dec.read_next_frame(&gpu).ok().flatten()
+                            } else {
+                                None
+                            };
                             pres.detach_dpb_for_pause_freeze(&gpu, last_sample.as_ref());
                             drop(last_sample);
                             drop(dec);
@@ -172,7 +204,7 @@ pub fn run_self_test(video_path: &str) {
                     }
                 }
             }
-            Err(e) => eprintln!("VideoDecoder::open failed: {e}"),
+            Err(e) => eprintln!("VideoDecoder::open_for_playback failed: {e}"),
         }
     }
 

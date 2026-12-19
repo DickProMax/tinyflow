@@ -1,6 +1,51 @@
 use super::*;
 
+fn menu_focus_index(
+    items: &[CardMenuItem],
+    selected: Option<usize>,
+    key: u16,
+    busy: impl Fn(CardMenuCmd) -> bool,
+) -> Option<usize> {
+    let mut enabled = (0..items.len()).filter(|&i| {
+        let item = &items[i];
+        !item.disabled && item.cmd.is_some_and(|cmd| !busy(cmd))
+    });
+    match key {
+        k if k == VK_HOME.0 => enabled.next(),
+        k if k == VK_END.0 => enabled.next_back(),
+        k if k == VK_UP.0 => enabled.clone()
+            .rfind(|&i| selected.is_none_or(|cur| i < cur))
+            .or_else(|| enabled.next_back()),
+        k if k == VK_DOWN.0 => enabled.clone()
+            .find(|&i| selected.is_none_or(|cur| i > cur))
+            .or_else(|| enabled.next()),
+        _ => selected,
+    }
+}
+
 impl SettingsApp {
+    pub(super) fn handle_menu_key(&mut self, vk: u16, repeated: bool) {
+        let Some(menu) = self.overlays.card_menu.as_ref() else { return };
+        if vk == VK_ESCAPE.0 {
+            self.overlays.card_menu = None;
+            self.last_hover_idx = None;
+        } else if vk == VK_RETURN.0 && !repeated {
+            let selected = menu.selected.and_then(|i| menu.items.get(i));
+            if let Some(cmd) = selected.filter(|item| !item.disabled).and_then(|item| item.cmd) {
+                self.handle_card_menu_cmd(cmd);
+            }
+        } else if [VK_UP.0, VK_DOWN.0, VK_HOME.0, VK_END.0].contains(&vk) {
+            let next = menu_focus_index(&menu.items, menu.selected, vk, |cmd| self.card_command_busy(cmd));
+            if let Some(menu) = self.overlays.card_menu.as_mut() {
+                menu.selected = next;
+                menu.confirm_cmd = None;
+            }
+        } else {
+            return;
+        }
+        self.request_repaint();
+    }
+
     /// Floating frosted popover anchored to the clicked `i` icon, rendered above all scrolled content.
     pub(super) fn draw_info_popover(&self, w: f32, h: f32) {
         let Some((ref text, ax, ay)) = self.overlays.active_info else {
@@ -53,32 +98,65 @@ impl SettingsApp {
         const PAD_Y: f32 = 5.0;
         const ROW_H: f32 = 30.0;
         const SEP_H: f32 = 9.0;
+        const FILE_H: f32 = 17.0;
+
+        // Keep the extension and the variant suffix visible even on long names.
+        let filename = Path::new(&menu.target_path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        let short_name;
+        let filename = if estimate_text_width_dip(filename) > 270.0 {
+            let prefix: String = filename.chars().take(8).collect();
+            let tail = filename.char_indices().rev().nth(11).map_or(0, |(i, _)| i);
+            short_name = format!("{prefix}…{}", &filename[tail..]);
+            short_name.as_str()
+        } else {
+            filename
+        };
+        let confirmation = |cmd| match cmd {
+            Some(CardMenuCmd::DeleteFile) => s.ctx_confirm_delete_file,
+            Some(CardMenuCmd::DeleteGroup) => s.ctx_confirm_delete_group,
+            Some(CardMenuCmd::CleanDerivedCopies) => s.ctx_confirm_clean_derived,
+            _ => "",
+        };
 
         let mut max_label_w = 0.0f32;
         let mut total_h = PAD_Y * 2.0;
-        for item in &menu.items {
+        let mut focused_row = None;
+        for (idx, item) in menu.items.iter().enumerate() {
+            let row_start = total_h - PAD_Y * 2.0;
             if item.label.is_empty() {
                 total_h += SEP_H;
             } else {
                 total_h += ROW_H;
-                let is_conf = menu.confirm_cmd.is_some() && menu.confirm_cmd == item.cmd;
-                let text = if is_conf && item.cmd == Some(CardMenuCmd::DeleteFile) {
-                    s.ctx_confirm_delete_file
-                } else if is_conf && item.cmd == Some(CardMenuCmd::DeleteGroup) {
-                    s.ctx_confirm_delete_group
-                } else if is_conf && item.cmd == Some(CardMenuCmd::CleanDerivedCopies) {
-                    s.ctx_confirm_clean_derived
-                } else {
-                    item.label.as_str()
-                };
-                max_label_w = max_label_w.max(estimate_text_width_dip(text));
+                // Keep the same target under the pointer on the second click.
+                max_label_w = max_label_w
+                    .max(estimate_text_width_dip(&item.label))
+                    .max(estimate_text_width_dip(confirmation(item.cmd)));
+                if item.cmd == Some(CardMenuCmd::DeleteFile) {
+                    total_h += FILE_H;
+                    max_label_w = max_label_w.max(estimate_text_width_dip(filename));
+                }
+            }
+            if menu.selected == Some(idx) {
+                focused_row = Some((row_start, total_h - PAD_Y * 2.0));
             }
         }
         let menu_w = (max_label_w + 30.0).clamp(168.0, (w - 20.0).min(316.0));
-        let menu_rc = compute_card_menu_rect(menu.anchor_x, menu.anchor_y, menu_w, total_h, w, h);
+        let visible_h = total_h.min((h - H_TITLEBAR - H_STATUS - 10.0).max(64.0));
+        let menu_rc = compute_card_menu_rect(menu.anchor_x, menu.anchor_y, menu_w, visible_h, w, h);
+        let max_scroll = total_h - visible_h;
+        let view_h = visible_h - 2.0 * PAD_Y;
+        let mut scroll = menu.scroll_y.min(max_scroll);
+        if let Some((start, end)) = focused_row {
+            scroll = scroll.min(start).max(end - view_h).clamp(0.0, max_scroll);
+        }
 
         if let Some(m) = self.overlays.card_menu.as_mut() {
             m.rect = menu_rc;
+            m.scroll_y = scroll;
+            m.max_scroll = max_scroll;
         }
 
         // Layered soft ambient drop shadow + glassmorphic themed card shell
@@ -131,8 +209,15 @@ impl SettingsApp {
             );
         }
 
-        let mut cy = menu_rc.top + PAD_Y;
-        for item in &menu.items {
+        let view = rect(menu_rc.left, menu_rc.top + PAD_Y, menu_rc.right, menu_rc.bottom - PAD_Y);
+        let first_hit = self.hits.len();
+        unsafe {
+            self.renderer.dc.PushAxisAlignedClip(
+                &view, windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED,
+            );
+        }
+        let mut cy = view.top - scroll;
+        for (idx, item) in menu.items.iter().enumerate() {
             if item.label.is_empty() {
                 let ly = cy + SEP_H * 0.5;
                 self.renderer.draw_line(
@@ -147,16 +232,21 @@ impl SettingsApp {
                 continue;
             }
 
+            let file_h = if item.cmd == Some(CardMenuCmd::DeleteFile) { FILE_H } else { 0.0 };
             let row_rc = rect(
                 menu_rc.left + PAD_X,
                 cy + 1.0,
                 menu_rc.right - PAD_X,
-                cy + ROW_H - 1.0,
+                cy + ROW_H + file_h - 1.0,
             );
             let is_confirm_del = menu.confirm_cmd.is_some() && menu.confirm_cmd == item.cmd;
-            let hov = !item.disabled && pt_in_rect(self.mouse_x, self.mouse_y, row_rc);
+            let disabled = item.disabled || item.cmd.is_some_and(|cmd| self.card_command_busy(cmd));
+            let hov = !disabled && menu.selected.map_or_else(
+                || pt_in_rect(self.mouse_x, self.mouse_y, row_rc),
+                |selected| selected == idx,
+            );
 
-            let text_color = if item.disabled {
+            let text_color = if disabled {
                 D2D1_COLOR_F {
                     a: 0.46,
                     ..p.text_secondary
@@ -190,18 +280,17 @@ impl SettingsApp {
                 p.text_primary
             };
 
-            let display_label = if is_confirm_del && item.cmd == Some(CardMenuCmd::DeleteFile) {
-                s.ctx_confirm_delete_file
-            } else if is_confirm_del && item.cmd == Some(CardMenuCmd::DeleteGroup) {
-                s.ctx_confirm_delete_group
-            } else if is_confirm_del && item.cmd == Some(CardMenuCmd::CleanDerivedCopies) {
-                s.ctx_confirm_clean_derived
+            let display_label = if is_confirm_del {
+                confirmation(item.cmd)
             } else {
                 item.label.as_str()
             };
+            if menu.selected == Some(idx) && !disabled {
+                self.renderer.stroke_round_rect(row_rc, R_CTRL, p.accent, 1.2);
+            }
             self.renderer.draw_text(
                 display_label,
-                rect(row_rc.left + 9.0, row_rc.top, row_rc.right - 9.0, row_rc.bottom),
+                rect(row_rc.left + 9.0, row_rc.top, row_rc.right - 9.0, row_rc.bottom - file_h),
                 if is_confirm_del || (hov && !item.danger) {
                     &self.renderer.font_caption
                 } else {
@@ -213,7 +302,18 @@ impl SettingsApp {
                 true,
             );
 
-            if !item.disabled {
+            if file_h > 0.0 {
+                self.renderer.draw_text(
+                    filename,
+                    rect(row_rc.left + 9.0, cy + ROW_H - 5.0, row_rc.right - 9.0, row_rc.bottom - 2.0),
+                    &self.renderer.font_caption,
+                    if disabled || is_confirm_del { text_color } else { p.text_secondary },
+                    false,
+                    false,
+                    true,
+                );
+            }
+            if !disabled {
                 if let Some(cmd) = item.cmd {
                     self.hits.push(HitRegion {
                         rect: row_rc,
@@ -221,7 +321,19 @@ impl SettingsApp {
                     });
                 }
             }
-            cy += ROW_H;
+            cy += ROW_H + file_h;
+        }
+        unsafe { self.renderer.dc.PopAxisAlignedClip(); }
+        clip_hit_regions_to_viewport(
+            &mut self.hits, first_hit, view.left, view.top, view.right, view.bottom,
+        );
+        if max_scroll > 0.0 {
+            let thumb_h = view_h * view_h / (total_h - 2.0 * PAD_Y);
+            let top = view.top + scroll / max_scroll * (view_h - thumb_h);
+            self.renderer.fill_round_rect(
+                rect(view.right - 5.0, top, view.right - 2.0, top + thumb_h),
+                1.5, p.text_tertiary,
+            );
         }
     }
 
@@ -490,9 +602,9 @@ impl SettingsApp {
             let total = t.working_set_mb + t.vram_mb;
             let over = total > crate::player::MEMORY_BUDGET_MB;
             let txt = if over {
-                format!("RAM {:.0}M · VRAM {:.0}M (>256M)", t.working_set_mb, t.vram_mb)
+                format!("RAM {:.0} MiB · VRAM {:.0} MiB (>256 MiB)", t.working_set_mb, t.vram_mb)
             } else {
-                format!("RAM {:.0}M · VRAM {:.0}M", t.working_set_mb, t.vram_mb)
+                format!("RAM {:.0} MiB · VRAM {:.0} MiB", t.working_set_mb, t.vram_mb)
             };
             (txt, over)
         } else {
@@ -506,17 +618,17 @@ impl SettingsApp {
         let left_max = (w - right_w - 16.0).max(160.0);
 
         if let Some(ref toast) = self.overlays.toast {
-            self.renderer.fill_circle(
-                17.0,
-                top + H_STATUS * 0.5,
-                3.6,
-                p.mint_text,
+            let color = if self.overlays.toast_error { p.danger } else { p.mint_text };
+            let icon = if self.overlays.toast_error { "\u{E7BA}" } else { "\u{E73E}" };
+            self.renderer.draw_text(
+                icon, rect(10.0, top, 26.0, h), &self.renderer.font_icon_sm,
+                color, true, false, true,
             );
             self.renderer.draw_text(
                 toast,
-                rect(28.0, top, left_max, h),
+                rect(32.0, top, if self.overlays.toast_error { w - SP_4 } else { left_max }, h),
                 &self.renderer.font_small,
-                p.mint_text,
+                color,
                 false,
                 false,
                 true,
@@ -539,17 +651,11 @@ impl SettingsApp {
                     state_color(&p, st)
                 };
                 let sw_tag = if sw_fallback { " · SW" } else { "" };
-                (
-                    dot,
-                    format!(
-                        "{} · {} · {} · {:.0}fps{}",
-                        localized_engine_state(self.lang, st),
-                        short_gpu_name(&t.adapter_name),
-                        path,
-                        fps,
-                        sw_tag
-                    ),
-                )
+                let mut label = format!("{} · {}", localized_engine_state(self.lang, st), short_gpu_name(&t.adapter_name));
+                if matches!(st, "Active" | "EcoThrottled") && fps > 0.0 {
+                    label.push_str(&format!(" · {path} · {fps:.0} fps{sw_tag}"));
+                }
+                (dot, label)
             } else {
                 (p.text_secondary, s.status_offline_bar.to_string())
             };
@@ -574,7 +680,7 @@ impl SettingsApp {
             );
         }
 
-        if !right_text.is_empty() {
+        if !right_text.is_empty() && !(self.overlays.toast.is_some() && self.overlays.toast_error) {
             self.renderer.draw_text_tabular(
                 &right_text,
                 rect(left_max + 8.0, top, w - SP_4, h),
@@ -589,5 +695,37 @@ impl SettingsApp {
                 true,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arrow_keys_wrap_around_separators_and_unavailable_commands() {
+        let item = |cmd, disabled| CardMenuItem {
+            label: String::new(),
+            cmd,
+            disabled,
+            danger: false,
+        };
+        let items = [
+            item(Some(CardMenuCmd::Apply), true),
+            item(Some(CardMenuCmd::Reveal), false),
+            item(None, false),
+            item(Some(CardMenuCmd::DeleteFile), false),
+            item(Some(CardMenuCmd::RemoveFromLibrary), false),
+        ];
+        let next = |selected, key| {
+            menu_focus_index(&items, selected, key, |cmd| cmd == CardMenuCmd::DeleteFile)
+        };
+        assert_eq!(next(None, VK_DOWN.0), Some(1));
+        assert_eq!(next(Some(1), VK_DOWN.0), Some(4));
+        assert_eq!(next(Some(4), VK_DOWN.0), Some(1));
+        assert_eq!(next(Some(1), VK_UP.0), Some(4));
+        assert_eq!(next(Some(4), VK_HOME.0), Some(1));
+        assert_eq!(next(None, VK_END.0), Some(4));
+        assert_eq!(menu_focus_index(&items, None, VK_UP.0, |_| true), None);
     }
 }

@@ -20,6 +20,7 @@ pub(crate) enum CustomColorField {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CardMenuCmd {
+    OptimizeAdaptive,
     Compress(ImportResolution),
     ApplyVariant(usize),
     Apply,
@@ -41,8 +42,11 @@ pub(super) struct CardMenuItem {
 
 #[derive(Clone)]
 pub(super) struct CardContextMenu {
-    pub path: String,
-    pub apply_path: String,
+    pub loading: bool,
+    /// Only export and adaptive optimization read the original file.
+    pub source_path: Option<String>,
+    /// The file identified by this card when its menu was opened.
+    pub target_path: String,
     pub variant_paths: Vec<String>,
     pub family_members: Vec<String>,
     pub cleanable_copies: Vec<String>,
@@ -52,19 +56,42 @@ pub(super) struct CardContextMenu {
     pub rect: D2D_RECT_F,
     pub items: Vec<CardMenuItem>,
     pub confirm_cmd: Option<CardMenuCmd>,
+    pub selected: Option<usize>,
+    pub scroll_y: f32,
+    pub max_scroll: f32,
 }
 
 #[derive(Clone)]
 pub(super) struct OversizePrompt {
+    pub mode: crate::config::PlaybackMode,
+    pub preset: ImportResolution,
     pub path: String,
-    pub info: crate::player::transcode::OversizeInfo,
+    pub info: crate::player::transcode::VideoInfo,
+}
+
+impl OversizePrompt {
+    pub fn applies_to(&self, config: &crate::config::AppConfig) -> bool {
+        self.path.eq_ignore_ascii_case(&config.video_path)
+            && self.mode == config.playback_mode
+            && Some(self.preset) == config.suggested_resolution()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum VideoJob {
+    Import,
+    Export(ImportResolution),
+    Adaptive,
 }
 
 pub(super) struct TranscodeJobResult {
+    pub ready_count: usize,
     pub converted: Vec<PathBuf>,
     pub errors: Vec<String>,
     pub apply_first: bool,
-    pub was_import: bool,
+    pub initial_selection: crate::config::PlaybackSelection,
+    pub kind: VideoJob,
+    pub adaptive_source: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -131,8 +158,8 @@ pub(super) struct CoverFramingState {
     pub input_replace_on_type: bool,
     pub dragging: bool,
     pub drag_grab: f32,
+    pub initial_offset: u8,
     pub last_push: Option<Instant>,
-    pub active_video_dims: Option<(String, u32, u32)>,
 }
 
 /// Custom theme RGB sliders & Hex color text editor state.
@@ -164,6 +191,7 @@ pub(super) struct SliderInteractionState {
 #[derive(Default)]
 pub(super) struct OverlayState {
     pub toast: Option<String>,
+    pub toast_error: bool,
     pub oversize_prompt: Option<OversizePrompt>,
     pub active_info: Option<(String, f32, f32)>,
     pub card_menu: Option<CardContextMenu>,
@@ -172,19 +200,40 @@ pub(super) struct OverlayState {
     pub star_modal_rect: Option<D2D_RECT_F>,
 }
 
+pub(super) struct EngineReply {
+    pub telemetry: Option<DaemonTelemetry>,
+    pub command: &'static str,
+    pub accepted: bool,
+    pub auto_start: bool,
+}
+
+#[derive(Default)]
+pub(super) struct RecycleResult {
+    pub removed: Vec<String>,
+    pub failed: Vec<String>,
+    pub cleanup: bool,
+    pub playback_switch: Option<(String, String)>,
+}
+
 /// Non-blocking background worker channels (telemetry, transcode, install, recycle-bin delete).
 #[derive(Default)]
 pub(super) struct AsyncJobsState {
     pub optimizing: bool,
     pub optimize_rx: Option<Receiver<TranscodeJobResult>>,
     pub optimize_progress: Option<Arc<crate::player::transcode::TranscodeProgress>>,
-    pub optimize_label: String,
+    pub optimize_labels: Vec<String>,
     pub wave_phase: f32,
-    pub telemetry_rx: Option<Receiver<Option<DaemonTelemetry>>>,
-    pub telemetry_in_flight: bool,
+    pub telemetry_rx: Option<Receiver<EngineReply>>,
     pub installing: bool,
     pub install_rx: Option<Receiver<Result<PathBuf, String>>>,
-    pub delete_rx: Option<Receiver<Result<String, String>>>,
+    pub delete_rx: Option<Receiver<RecycleResult>>,
+    pub close_after_work: bool,
+}
+
+impl AsyncJobsState {
+    pub fn writing_files(&self) -> bool {
+        self.optimizing || self.delete_rx.is_some() || self.installing
+    }
 }
 
 /// Short-lived UI micro-interaction spring/tween timers (0% CPU when idle).
@@ -198,6 +247,7 @@ pub(super) struct UiAnimState {
 /// Body scroll viewport, custom scrollbar drag, and wallpaper card drag-to-reorder state.
 pub(super) struct ScrollDragState {
     pub scroll_y: f32,
+    pub tab_scroll: [f32; 4],
     pub max_scroll: f32,
     pub body_bounds: (f32, f32),
     pub scrollbar: Option<ScrollbarGeom>,
@@ -212,6 +262,7 @@ impl Default for ScrollDragState {
     fn default() -> Self {
         Self {
             scroll_y: 0.0,
+            tab_scroll: [0.0; 4],
             max_scroll: 0.0,
             body_bounds: (H_TITLEBAR, DEFAULT_H_DIP as f32 - H_STATUS),
             scrollbar: None,
